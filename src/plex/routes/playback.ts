@@ -1,0 +1,1048 @@
+import fs from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
+import { createLogger } from '../../logger.js';
+import type { JellyfinItem, JellyfinMediaSource } from '../../jellyfin/types.js';
+import type { PlexRequestContext } from '../auth.js';
+import {
+  estimateMediaSize,
+  mapJellyfinItemToPlex,
+  mapJellyfinStreamsToPlex,
+  normalizeAudioCodec,
+  normalizeContainer,
+  normalizeSubtitleCodec,
+  normalizeVideoCodec,
+  parseStreamId,
+  ticksToMs,
+} from '../mapper.js';
+import { sanitizeSessionId } from '../playback/dashManager.js';
+import { classifyClient, decidePlayback, type PlaybackDecision } from '../playback/decision.js';
+import {
+  buildTimelineDashMpd,
+  extractMasterCodecs,
+  JellyfinDashManager,
+  parseJellyfinHlsPlaylist,
+} from '../playback/jellyfinDash.js';
+import { sendEmptyOk, sendHttpError, sendPlex, type PlexNode } from '../serializer.js';
+import { PLEX_LIBRARY_IDENTIFIER, type PlexDeps } from '../types.js';
+
+const log = createLogger('playback');
+
+interface HlsProxySession {
+  sessionId: string;
+  jellyfinId: string;
+  mediaSourceId: string;
+  deviceId: string;
+  playSessionId: string;
+  upstreamBaseUrl: string;
+  upstreamMasterUrl: string;
+  apiKey: string;
+  lastAccess: number;
+}
+
+interface StoredPlayDecision {
+  ratingKey: string;
+  itemId: string;
+  mediaSourceId: string;
+  decision: PlaybackDecision;
+  audioStreamIndex?: number;
+  audioRelativeIndex?: number;
+  subtitleStreamIndex?: number;
+  createdAt: number;
+}
+
+const hlsSessions = new Map<string, HlsProxySession>();
+const sessionDecisions = new Map<string, StoredPlayDecision>();
+let sharedJellyfinDash: JellyfinDashManager | null = null;
+
+export function getJellyfinDashManager(): JellyfinDashManager {
+  if (!sharedJellyfinDash) {
+    sharedJellyfinDash = new JellyfinDashManager();
+  }
+  return sharedJellyfinDash;
+}
+
+export function disposePlaybackManagers(): void {
+  sharedJellyfinDash?.dispose();
+  sharedJellyfinDash = null;
+  hlsSessions.clear();
+  sessionDecisions.clear();
+}
+
+/**
+ * Cleans ASS override tags (e.g. {\fad(1000,0)\pos(960,20)}) when serving SRT/VTT sidecar subtitles,
+ * while preserving raw ASS content untouched.
+ */
+export function cleanSubtitleText(raw: string, format: 'srt' | 'vtt' | 'ass'): string {
+  if (format === 'ass') return raw;
+  return raw
+    .replace(/\{\\[^}]*\}/g, '')
+    .replace(/\\N/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\\h/g, ' ');
+}
+
+function getSelectedStreams(item: JellyfinItem, source: JellyfinMediaSource, ratingKey: string, deps: PlexDeps) {
+  const streams = source.MediaStreams ?? item.MediaStreams ?? [];
+  const audioStreams = streams.filter((s) => s.Type === 'Audio');
+  const sel = deps.store.getTrackSelection(ratingKey);
+  const audio =
+    (sel.audioStreamIndex !== undefined
+      ? audioStreams.find((s) => s.Index === sel.audioStreamIndex)
+      : undefined) ??
+    audioStreams.find((s) => s.IsDefault) ??
+    audioStreams[0];
+  const audioRelativeIndex = audio ? Math.max(0, audioStreams.indexOf(audio)) : 0;
+  const selectedSub =
+    sel.subtitleStreamIndex !== undefined && sel.subtitleStreamIndex >= 0
+      ? streams.find((s) => s.Type === 'Subtitle' && s.Index === sel.subtitleStreamIndex)
+      : undefined;
+  return { streams, audio, audioRelativeIndex, selectedSub, sel };
+}
+
+function parseRatingKeyFromPlayPath(rawPath: string): string | null {
+  if (!rawPath) return null;
+  const decoded = decodeURIComponent(rawPath);
+  const m = decoded.match(/\/library\/metadata\/(\d+|[0-9a-f]{32})/i);
+  if (m) return m[1];
+  if (/^\d+$/.test(decoded) || /^[0-9a-f]{32}$/i.test(decoded)) return decoded;
+  return null;
+}
+
+async function resolvePlayItem(ctx: PlexRequestContext, deps: PlexDeps): Promise<{
+  ratingKey: string;
+  item: JellyfinItem;
+  source: JellyfinMediaSource;
+} | null> {
+  const pathParam = ctx.url.searchParams.get('path') ?? ctx.url.searchParams.get('key') ?? '';
+  const ratingKey = parseRatingKeyFromPlayPath(pathParam);
+  if (!ratingKey) return null;
+  const jfId = deps.store.getJellyfinId(ratingKey);
+  if (!jfId) return null;
+  const item = await deps.jellyfin.getItem(jfId);
+  const source = item.MediaSources?.[0];
+  if (!source) return null;
+  return { ratingKey, item, source };
+}
+
+function pipeWebStream(res: ServerResponse, webBody: ReadableStream<Uint8Array> | null): void {
+  if (!webBody) {
+    res.end();
+    return;
+  }
+  const nodeStream = Readable.fromWeb(webBody as WebReadableStream<Uint8Array>);
+  nodeStream.on('error', () => {
+    if (!res.destroyed) res.destroy();
+  });
+  res.on('close', () => {
+    nodeStream.destroy();
+  });
+  nodeStream.pipe(res);
+}
+
+/**
+ * Strips api_key from Jellyfin playlist URLs and rewrites relative HLS links
+ * so clients always fetch through our proxy endpoint with NO leaked Jellyfin secret.
+ */
+export function rewriteHlsPlaylist(content: string, sessionId: string, subDirPrefix = ''): string {
+  const safeId = encodeURIComponent(sessionId);
+  return content
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        // Rewrite URI="..." inside tags like #EXT-X-MAP:URI="..."
+        return line.replace(/URI="([^"]+)"/g, (_match, uri: string) => {
+          const clean = stripApiKeyFromPath(uri, subDirPrefix);
+          return `URI="/video/:/transcode/universal/session/${safeId}/${clean}"`;
+        });
+      }
+      const clean = stripApiKeyFromPath(trimmed, subDirPrefix);
+      return `/video/:/transcode/universal/session/${safeId}/${clean}`;
+    })
+    .join('\n');
+}
+
+function stripApiKeyFromPath(rawUri: string, subDirPrefix: string): string {
+  const [rawPath, rawQuery] = rawUri.split('?');
+  const normalizedPath = rawPath.replace(/^\/+/, '');
+  const fullPath =
+    subDirPrefix && !normalizedPath.startsWith(subDirPrefix) && !normalizedPath.includes('/')
+      ? `${subDirPrefix}${normalizedPath}`
+      : normalizedPath;
+  if (!rawQuery) return fullPath;
+  const qs = new URLSearchParams(rawQuery);
+  qs.delete('api_key');
+  qs.delete('ApiKey');
+  const qStr = qs.toString();
+  return qStr ? `${fullPath}?${qStr}` : fullPath;
+}
+
+export async function handleDecision(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+): Promise<void> {
+  const resolved = await resolvePlayItem(ctx, deps);
+  if (!resolved) {
+    sendHttpError(res, 404, 'Media item not found');
+    return;
+  }
+  const { ratingKey, item, source } = resolved;
+  const sec = await deps.jellyfin.findSectionForItem(item);
+  const { streams, audio, audioRelativeIndex, selectedSub, sel } = getSelectedStreams(item, source, ratingKey, deps);
+  const video = streams.find((s) => s.Type === 'Video');
+
+  const container = normalizeContainer(source.Container ?? item.Container, source.Path ?? item.Path);
+  const videoCodec = normalizeVideoCodec(video?.Codec);
+  const audioCodec = normalizeAudioCodec(audio?.Codec);
+  const durationMs = ticksToMs(source.RunTimeTicks ?? item.RunTimeTicks) ?? 0;
+  const sourceBitrateKbps = source.Bitrate ? Math.round(source.Bitrate / 1000) : 4000;
+
+  const protoParam = (ctx.url.searchParams.get('protocol') ?? 'hls').toLowerCase();
+  const protocol: 'http' | 'hls' | 'dash' =
+    protoParam === 'dash' ? 'dash' : protoParam === 'http' ? 'http' : 'hls';
+  const maxBitrateRaw = ctx.url.searchParams.get('maxVideoBitrate') ?? ctx.url.searchParams.get('videoBitrate');
+  const maxVideoBitrateKbps = maxBitrateRaw ? Number.parseInt(maxBitrateRaw, 10) || undefined : undefined;
+  const clientKind = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName);
+
+  const decision = decidePlayback({
+    container,
+    videoCodec,
+    audioCodec,
+    audioChannels: audio?.Channels ?? 2,
+    selectedSubtitleCodec: selectedSub ? normalizeSubtitleCodec(selectedSub.Codec) : undefined,
+    selectedSubtitleIsExternal: Boolean(selectedSub?.IsExternal),
+    directPlayRequested: ctx.url.searchParams.get('directPlay') !== '0',
+    directStreamRequested: ctx.url.searchParams.get('directStream') !== '0',
+    protocol,
+    subtitlesMode: (ctx.url.searchParams.get('subtitles') ?? 'auto').toLowerCase(),
+    maxVideoBitrateKbps,
+    sourceBitrateKbps,
+    platform: ctx.platform,
+    product: ctx.product,
+    device: ctx.device,
+    profileName: ctx.profileName,
+  });
+
+  const metaNode = mapJellyfinItemToPlex(item, deps.store, sec, {
+    includeMedia: true,
+    includeFullStreams: true,
+    includeDetails: true,
+  });
+
+  const sessionId = sanitizeSessionId(ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
+  const stored: StoredPlayDecision = {
+    ratingKey,
+    itemId: item.Id,
+    mediaSourceId: source.Id ?? item.Id,
+    decision,
+    audioStreamIndex: audio?.Index,
+    audioRelativeIndex,
+    subtitleStreamIndex: selectedSub?.Index,
+    createdAt: Date.now(),
+  };
+  sessionDecisions.set(sessionId, stored);
+  sessionDecisions.set(`${ctx.clientId}:${ratingKey}`, stored);
+
+  const mediaList = metaNode.Media as PlexNode[] | undefined;
+  const mediaNode = mediaList?.[0];
+  const partNode = (mediaNode?.Part as PlexNode[] | undefined)?.[0];
+
+  if (mediaNode && partNode) {
+    mediaNode.selected = true;
+    partNode.selected = true;
+
+    if (decision.kind === 'directplay') {
+      partNode.decision = 'directplay';
+      const mappedStreams = partNode.Stream as PlexNode[] | undefined;
+      if (mappedStreams) {
+        for (const st of mappedStreams) {
+          st.location = st.key ? 'sidecar' : 'direct';
+        }
+      }
+    } else {
+      mediaNode.container = decision.targetContainer;
+      mediaNode.protocol = decision.targetProtocol;
+      mediaNode.videoCodec = decision.targetVideoCodec;
+      mediaNode.audioCodec = decision.targetAudioCodec;
+
+      partNode.container = decision.targetContainer;
+      partNode.protocol = decision.targetProtocol;
+      partNode.decision = 'transcode';
+      delete partNode.key;
+      delete partNode.file;
+      delete partNode.size;
+
+      const outStreams = mapJellyfinStreamsToPlex(
+        streams,
+        Number(ratingKey),
+        source,
+        sel.audioStreamIndex,
+        sel.subtitleStreamIndex,
+      );
+      for (const st of outStreams) {
+        if (st.streamType === 1) {
+          st.codec = decision.targetVideoCodec;
+          st.decision = decision.videoDecision;
+          st.location = 'segments-video';
+        } else if (st.streamType === 2 && st.selected) {
+          st.codec = decision.targetAudioCodec;
+          st.decision = decision.audioDecision;
+          st.location = 'segments-audio';
+        } else if (st.streamType === 3 && st.selected) {
+          if (decision.burnSubtitles) {
+            st.decision = 'burn';
+            st.location = 'burn';
+            st.burn = true;
+            delete st.key;
+            delete st.format;
+          } else {
+            st.decision = 'copy';
+            st.location = 'sidecar';
+            const fmt = clientKind === 'native' && st.codec === 'ass' ? 'ass' : 'srt';
+            st.key = `/library/streams/${st.id}?format=${fmt}`;
+            st.format = fmt;
+          }
+        }
+      }
+      partNode.Stream = outStreams;
+    }
+  }
+
+  const mc: Record<string, unknown> = {
+    size: 1,
+    allowSync: false,
+    identifier: PLEX_LIBRARY_IDENTIFIER,
+    librarySectionID: sec?.sectionId,
+    librarySectionTitle: sec?.title,
+    librarySectionUUID: sec?.uuid,
+    resourceSession: sessionId,
+    Metadata: [metaNode],
+  };
+
+  if (decision.kind === 'directplay') {
+    mc.mdeDecisionCode = 1000;
+    mc.mdeDecisionText = 'Direct play OK.';
+  } else {
+    mc.directPlayDecisionCode = decision.directPlayDecisionCode ?? 3000;
+    mc.directPlayDecisionText = decision.directPlayDecisionText ?? 'Direct play not available.';
+    mc.generalDecisionCode = decision.generalDecisionCode;
+    mc.generalDecisionText = decision.generalDecisionText;
+    mc.transcodeDecisionCode = decision.transcodeDecisionCode ?? 1001;
+    mc.transcodeDecisionText = decision.transcodeDecisionText ?? 'Conversion OK.';
+  }
+
+  log.info('Playback decision', {
+    ratingKey,
+    title: item.Name,
+    client: `${ctx.product}/${ctx.platform}/${ctx.profileName}`,
+    container,
+    videoCodec,
+    audioCodec,
+    protocol,
+    kind: decision.kind,
+    videoDecision: decision.videoDecision,
+    audioDecision: decision.audioDecision,
+    reasons: decision.reasons,
+    durationMs,
+  });
+
+  sendPlex(req, res, mc);
+}
+
+export async function handleDirectPart(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+  partId: string,
+): Promise<void> {
+  const jfId = deps.store.getJellyfinId(partId);
+  if (!jfId) {
+    sendHttpError(res, 404, 'Part not found');
+    return;
+  }
+
+  const item = await deps.jellyfin.getItem(jfId);
+  const source = item.MediaSources?.[0];
+  const mediaSourceId = source?.Id ?? jfId;
+  const container = normalizeContainer(source?.Container ?? item.Container, source?.Path ?? item.Path);
+  const contentType =
+    container === 'mp4'
+      ? 'video/mp4'
+      : container === 'mkv'
+        ? 'video/x-matroska'
+        : container === 'webm'
+          ? 'video/webm'
+          : 'application/octet-stream';
+
+  const durationMs = ticksToMs(source?.RunTimeTicks ?? item.RunTimeTicks) ?? 0;
+  const isRemoteStrm = Boolean(source?.IsRemote && source?.Protocol === 'Http' && source?.Path?.startsWith('http'));
+
+  // Handle HEAD safely without hanging on slow remote STRM servers.
+  if (req.method === 'HEAD') {
+    if (isRemoteStrm) {
+      const estSize = estimateMediaSize(source!, durationMs);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Length', estSize);
+      res.end();
+      return;
+    }
+    const streamUrl = deps.jellyfin.buildUrl(`/Videos/${jfId}/stream`, {
+      static: true,
+      MediaSourceId: mediaSourceId,
+    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const upstream = await fetch(streamUrl, {
+        method: 'HEAD',
+        headers: deps.jellyfin.authHeaders(),
+        signal: controller.signal,
+      });
+      res.statusCode = upstream.ok ? 200 : upstream.status;
+      res.setHeader('Content-Type', upstream.headers.get('content-type') ?? contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      const len = upstream.headers.get('content-length');
+      if (len) res.setHeader('Content-Length', len);
+      res.end();
+    } catch {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      if (source?.Size && source.Size >= 100_000) res.setHeader('Content-Length', source.Size);
+      res.end();
+    } finally {
+      clearTimeout(timer);
+    }
+    return;
+  }
+
+  // Handle remote STRM modes
+  if (isRemoteStrm && deps.config.strmMode === 'redirect' && source?.Path) {
+    res.statusCode = 302;
+    res.setHeader('Location', source.Path);
+    res.end();
+    return;
+  }
+
+  const targetUrl =
+    isRemoteStrm && deps.config.strmMode === 'proxy' && source?.Path
+      ? source.Path
+      : deps.jellyfin.buildUrl(`/Videos/${jfId}/stream`, {
+          static: true,
+          MediaSourceId: mediaSourceId,
+        });
+
+  const reqHeaders: Record<string, string> =
+    isRemoteStrm && deps.config.strmMode === 'proxy'
+      ? { ...(source?.RequiredHttpHeaders ?? {}) }
+      : deps.jellyfin.authHeaders();
+  if (req.headers.range) {
+    reqHeaders.Range = String(req.headers.range);
+  }
+
+  const controller = new AbortController();
+  req.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
+  try {
+    const upstream = await fetch(targetUrl, {
+      method: 'GET',
+      headers: reqHeaders,
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    if (!upstream.ok && upstream.status !== 206) {
+      sendHttpError(res, upstream.status, 'Upstream stream failed');
+      return;
+    }
+
+    res.statusCode = upstream.status;
+    res.setHeader('Content-Type', upstream.headers.get('content-type') ?? contentType);
+    res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') ?? 'bytes');
+    const cl = upstream.headers.get('content-length');
+    if (cl) res.setHeader('Content-Length', cl);
+    const cr = upstream.headers.get('content-range');
+    if (cr) res.setHeader('Content-Range', cr);
+
+    deps.activeSessions.set(`${ctx.clientId}:${partId}`, {
+      sessionId: `${ctx.clientId}:${partId}`,
+      ratingKey: partId,
+      jellyfinId: jfId,
+      title: item.Name,
+      clientId: ctx.clientId,
+      product: ctx.product || 'Plex',
+      platform: ctx.platform || 'Unknown',
+      state: 'playing',
+      positionMs: 0,
+      durationMs,
+      updatedAt: Date.now(),
+      mode: 'directplay',
+    });
+
+    pipeWebStream(res, upstream.body);
+  } catch (err) {
+    if (!res.headersSent) {
+      log.warn('Direct stream error', { partId, err: err instanceof Error ? err.message : String(err) });
+      sendHttpError(res, 502, 'Direct stream proxy error');
+    }
+  }
+}
+
+export async function handleStartHLS(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+): Promise<void> {
+  const resolved = await resolvePlayItem(ctx, deps);
+  if (!resolved) {
+    sendHttpError(res, 404, 'Media item not found');
+    return;
+  }
+  const { ratingKey, item, source } = resolved;
+  const sessionId = sanitizeSessionId(ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
+  const deviceId = `j2p-${sanitizeSessionId(ctx.clientId)}`;
+  const playSessionId = `j2p-${sessionId}`;
+  const mediaSourceId = source.Id ?? item.Id;
+
+  const { audio, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
+  const stored = sessionDecisions.get(sessionId) ?? sessionDecisions.get(`${ctx.clientId}:${ratingKey}`);
+  const burnSub = Boolean(stored?.decision.burnSubtitles) || (ctx.url.searchParams.get('subtitles') ?? '').toLowerCase() === 'burn';
+
+  const masterParams: Record<string, string | number | boolean | undefined> = {
+    MediaSourceId: mediaSourceId,
+    DeviceId: deviceId,
+    PlaySessionId: playSessionId,
+    VideoCodec: burnSub ? 'h264' : 'h264,hevc',
+    AudioCodec: burnSub ? 'aac' : 'aac,ac3,eac3',
+    SegmentContainer: 'mp4',
+    MinSegments: 1,
+    BreakOnNonKeyFrames: burnSub,
+    TranscodingMaxAudioChannels: 6,
+    VideoBitrate: (Number.parseInt(ctx.url.searchParams.get('videoBitrate') ?? '12000', 10) || 12000) * 1000,
+    AudioBitrate: 384000,
+  };
+
+  if (audio) masterParams.AudioStreamIndex = audio.Index;
+  const subIndex = stored?.subtitleStreamIndex ?? selectedSub?.Index;
+  if (subIndex !== undefined && subIndex >= 0) {
+    masterParams.SubtitleStreamIndex = subIndex;
+    masterParams.SubtitleMethod = burnSub ? 'Encode' : 'Hls';
+  }
+
+  const masterUrl = deps.jellyfin.buildUrl(`/videos/${item.Id}/master.m3u8`, masterParams, true);
+
+  try {
+    const upstream = await fetch(masterUrl, { headers: deps.jellyfin.authHeaders() });
+    if (!upstream.ok) {
+      sendHttpError(res, upstream.status, 'Jellyfin HLS master failed');
+      return;
+    }
+    const masterText = await upstream.text();
+    hlsSessions.set(sessionId, {
+      sessionId,
+      jellyfinId: item.Id,
+      mediaSourceId,
+      deviceId,
+      playSessionId,
+      upstreamBaseUrl: `${deps.jellyfin.baseUrl}/videos/${item.Id}`,
+      upstreamMasterUrl: masterUrl,
+      apiKey: deps.jellyfin.apiKey,
+      lastAccess: Date.now(),
+    });
+
+    deps.activeSessions.set(sessionId, {
+      sessionId,
+      ratingKey,
+      jellyfinId: item.Id,
+      title: item.Name,
+      clientId: ctx.clientId,
+      product: ctx.product || 'Plex',
+      platform: ctx.platform || 'Unknown',
+      state: 'playing',
+      positionMs: (Number.parseInt(ctx.url.searchParams.get('offset') ?? '0', 10) || 0) * 1000,
+      durationMs: ticksToMs(source.RunTimeTicks ?? item.RunTimeTicks) ?? 0,
+      updatedAt: Date.now(),
+      mode: 'hls',
+    });
+
+    const rewritten = rewriteHlsPlaylist(masterText, sessionId, '');
+    const buf = Buffer.from(rewritten, 'utf8');
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Content-Length', buf.length);
+    res.setHeader('Cache-Control', 'no-cache');
+    res.end(buf);
+  } catch (err) {
+    log.warn('HLS start failed', { ratingKey, err: err instanceof Error ? err.message : String(err) });
+    sendHttpError(res, 502, 'Failed to start HLS stream');
+  }
+}
+
+export async function handleStartDASH(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+): Promise<void> {
+  const resolved = await resolvePlayItem(ctx, deps);
+  if (!resolved) {
+    sendHttpError(res, 404, 'Media item not found');
+    return;
+  }
+  const { ratingKey, item, source } = resolved;
+  const sessionId = sanitizeSessionId(ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
+  const { streams, audio, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
+  const video = streams.find((s) => s.Type === 'Video');
+
+  const durationMs = ticksToMs(source.RunTimeTicks ?? item.RunTimeTicks) ?? 600_000;
+  const width = video?.Width ?? 1920;
+  const height = video?.Height ?? 1080;
+  const container = normalizeContainer(source.Container ?? item.Container, source.Path ?? item.Path);
+  const videoCodec = normalizeVideoCodec(video?.Codec);
+  const audioCodec = normalizeAudioCodec(audio?.Codec);
+  const audioChannels = audio?.Channels ?? 2;
+  const audioSampleRate = audio?.SampleRate ?? 48000;
+  const maxBitrateKbps =
+    Number.parseInt(ctx.url.searchParams.get('videoBitrate') ?? ctx.url.searchParams.get('maxVideoBitrate') ?? '0', 10) ||
+    undefined;
+
+  const stored = sessionDecisions.get(sessionId) ?? sessionDecisions.get(`${ctx.clientId}:${ratingKey}`);
+  const effectiveDecision =
+    stored && stored.ratingKey === ratingKey
+      ? stored.decision
+      : decidePlayback({
+          container,
+          videoCodec,
+          audioCodec,
+          audioChannels,
+          selectedSubtitleCodec: selectedSub ? normalizeSubtitleCodec(selectedSub.Codec) : undefined,
+          selectedSubtitleIsExternal: Boolean(selectedSub?.IsExternal),
+          directPlayRequested: ctx.url.searchParams.get('directPlay') !== '0',
+          directStreamRequested: ctx.url.searchParams.get('directStream') !== '0',
+          protocol: 'dash',
+          subtitlesMode: (ctx.url.searchParams.get('subtitles') ?? 'auto').toLowerCase(),
+          maxVideoBitrateKbps: maxBitrateKbps,
+          sourceBitrateKbps: source.Bitrate ? Math.round(source.Bitrate / 1000) : 4000,
+          platform: ctx.platform,
+          product: ctx.product,
+          device: ctx.device,
+          profileName: ctx.profileName,
+        });
+
+  const subIndex = stored?.subtitleStreamIndex ?? selectedSub?.Index;
+  const audioIdx = stored?.audioStreamIndex ?? audio?.Index;
+  const burnSub = Boolean(effectiveDecision.burnSubtitles && subIndex !== undefined && subIndex >= 0);
+  const transcodeVideo = burnSub || effectiveDecision.videoDecision === 'transcode';
+  const transcodeAudio = burnSub || effectiveDecision.audioDecision === 'transcode';
+  const videoBitrateBps = Math.min(Math.max((maxBitrateKbps ?? 12000) * 1000, 1_500_000), 20_000_000);
+  const signature = `jfdash:${item.Id}:${transcodeVideo}:${transcodeAudio}:${burnSub}:${audioIdx ?? -1}:${subIndex ?? -1}:${videoBitrateBps}`;
+
+  const dashMgr = getJellyfinDashManager();
+  const reusedMpd = dashMgr.getReusableSession(sessionId, signature);
+  if (reusedMpd) {
+    const buf = Buffer.from(reusedMpd, 'utf8');
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
+    res.setHeader('Content-Length', buf.length);
+    res.setHeader('Cache-Control', 'no-cache');
+    res.end(buf);
+    return;
+  }
+
+  const deviceId = `j2p-dash-${sessionId}`;
+  const playSessionId = `j2p-dash-${sessionId}`;
+  const mediaSourceId = source.Id ?? item.Id;
+
+  const hlsParams: Record<string, string | number | boolean | undefined> = {
+    MediaSourceId: mediaSourceId,
+    DeviceId: deviceId,
+    PlaySessionId: playSessionId,
+    VideoCodec: transcodeVideo ? 'h264' : 'h264,hevc',
+    AudioCodec: transcodeAudio ? 'aac' : 'copy',
+    SegmentContainer: 'mp4',
+    MinSegments: 1,
+    BreakOnNonKeyFrames: transcodeVideo,
+    TranscodingMaxAudioChannels: 6,
+    VideoBitrate: videoBitrateBps,
+    AudioBitrate: 384000,
+  };
+  if (audioIdx !== undefined) hlsParams.AudioStreamIndex = audioIdx;
+  if (burnSub && subIndex !== undefined && subIndex >= 0) {
+    hlsParams.SubtitleStreamIndex = subIndex;
+    hlsParams.SubtitleMethod = 'Encode';
+  }
+
+  const masterUrl = deps.jellyfin.buildUrl(`/videos/${item.Id}/master.m3u8`, hlsParams, true);
+  const mainUrl = deps.jellyfin.buildUrl(`/videos/${item.Id}/main.m3u8`, hlsParams, true);
+
+  let mpd: string;
+  try {
+    const [masterRes, mainRes] = await Promise.all([
+      fetch(masterUrl, { headers: deps.jellyfin.authHeaders() }),
+      fetch(mainUrl, { headers: deps.jellyfin.authHeaders() }),
+    ]);
+    if (!mainRes.ok) {
+      sendHttpError(res, mainRes.status, 'Jellyfin HLS playlist failed');
+      return;
+    }
+    const masterText = masterRes.ok ? await masterRes.text() : '';
+    const mainText = await mainRes.text();
+    const codecs = extractMasterCodecs(masterText);
+    const parsed = parseJellyfinHlsPlaylist(mainText, `${deps.jellyfin.baseUrl}/videos/${item.Id}`, deps.jellyfin.apiKey);
+
+    if (!parsed.initUrl || parsed.segments.length === 0) {
+      sendHttpError(res, 502, 'Empty Jellyfin fMP4 playlist');
+      return;
+    }
+
+    const videoCodecStr =
+      codecs.videoCodecStr ?? (transcodeVideo || videoCodec !== 'hevc' ? 'avc1.640028' : 'hvc1.1.6.L120.90');
+    const audioCodecStr =
+      codecs.audioCodecStr ??
+      (transcodeAudio
+        ? 'mp4a.40.2'
+        : audioCodec === 'ac3'
+          ? 'ac-3'
+          : audioCodec === 'eac3'
+            ? 'ec-3'
+            : 'mp4a.40.2');
+
+    mpd = buildTimelineDashMpd({
+      sessionId,
+      durationMs,
+      segments: parsed.segments,
+      width,
+      height,
+      videoCodecStr,
+      audioCodecStr,
+      hasAudio: Boolean(audio),
+      audioChannels: Math.min(audioChannels, 6),
+      audioSampleRate,
+      videoBitrateBps: transcodeVideo ? videoBitrateBps : source.Bitrate ?? 6_000_000,
+      audioBitrateBps: transcodeAudio ? 256_000 : audio?.BitRate ?? 192_000,
+    });
+
+    dashMgr.registerSession({
+      sessionId,
+      signature,
+      deviceId,
+      playSessionId,
+      initUrl: parsed.initUrl,
+      segments: parsed.segments,
+      authHeaders: deps.jellyfin.authHeaders(),
+      mpd,
+      onStop: () => deps.jellyfin.stopActiveEncoding(deviceId, playSessionId),
+    });
+
+    log.info('Started Jellyfin fMP4 split-DASH session', {
+      sessionId,
+      title: item.Name,
+      burnSub,
+      transcodeVideo,
+      transcodeAudio,
+      segments: parsed.segments.length,
+      videoCodecStr,
+      audioCodecStr,
+    });
+  } catch (err) {
+    log.warn('Failed to start Jellyfin fMP4 DASH session', {
+      sessionId,
+      err: err instanceof Error ? err.message : String(err),
+    });
+    sendHttpError(res, 502, 'Failed to start DASH stream');
+    return;
+  }
+
+  deps.activeSessions.set(sessionId, {
+    sessionId,
+    ratingKey,
+    jellyfinId: item.Id,
+    title: item.Name,
+    clientId: ctx.clientId,
+    product: ctx.product || 'Plex',
+    platform: ctx.platform || 'Unknown',
+    state: 'playing',
+    positionMs: 0,
+    durationMs,
+    updatedAt: Date.now(),
+    mode: 'dash',
+  });
+
+  const buf = Buffer.from(mpd, 'utf8');
+  res.statusCode = 200;
+  res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
+  res.setHeader('Content-Length', buf.length);
+  res.setHeader('Cache-Control', 'no-cache');
+  res.end(buf);
+}
+
+export async function handleTranscodeSessionAsset(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+  rawSessionId: string,
+  restPath: string,
+): Promise<void> {
+  const sessionId = sanitizeSessionId(rawSessionId);
+  const dashMgr = getJellyfinDashManager();
+
+  // 1. Split-track Jellyfin fMP4 DASH init header
+  const dashHeaderMatch = restPath.match(/^(\d+)\/header$/);
+  if (dashHeaderMatch) {
+    const repId = dashHeaderMatch[1];
+    try {
+      const buf = await dashMgr.getInitBuffer(sessionId, repId);
+      if (!buf || buf.length === 0) {
+        sendHttpError(res, 404, 'DASH header not ready');
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', repId === '1' ? 'audio/mp4' : 'video/mp4');
+      res.setHeader('Content-Length', buf.length);
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.end(buf);
+      return;
+    } catch (err) {
+      log.warn('DASH init error', { sessionId, repId, err: err instanceof Error ? err.message : String(err) });
+      sendHttpError(res, 502, 'DASH init failed');
+      return;
+    }
+  }
+
+  // 2. Split-track Jellyfin fMP4 DASH media segment
+  const dashSegMatch = restPath.match(/^(\d+)\/(\d+)\.m4s$/);
+  if (dashSegMatch) {
+    const [, repId, segStr] = dashSegMatch;
+    const segNum = Number.parseInt(segStr, 10);
+    try {
+      const buf = await dashMgr.getSegmentBuffer(sessionId, repId, segNum);
+      if (!buf || buf.length === 0) {
+        sendHttpError(res, 404, 'DASH segment not ready');
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', repId === '1' ? 'audio/mp4' : 'video/mp4');
+      res.setHeader('Content-Length', buf.length);
+      res.setHeader('Cache-Control', 'public, max-age=60');
+      res.end(buf);
+      return;
+    } catch (err) {
+      log.warn('DASH segment error', {
+        sessionId,
+        repId,
+        segNum,
+        err: err instanceof Error ? err.message : String(err),
+      });
+      sendHttpError(res, 502, 'DASH segment failed');
+      return;
+    }
+  }
+
+  // 2. HLS proxy (main.m3u8, hls1/main/0.mp4, etc.)
+  const hls = hlsSessions.get(sessionId);
+  if (!hls) {
+    sendHttpError(res, 404, 'Transcode session not found');
+    return;
+  }
+  hls.lastAccess = Date.now();
+
+  const safeRest = restPath.replace(/^\/+/, '');
+  const qs = new URLSearchParams(ctx.url.searchParams);
+  qs.set('api_key', hls.apiKey);
+  const upstreamUrl = `${hls.upstreamBaseUrl}/${safeRest}?${qs.toString()}`;
+
+  try {
+    const upstream = await fetch(upstreamUrl, { headers: deps.jellyfin.authHeaders() });
+    if (!upstream.ok) {
+      sendHttpError(res, upstream.status, 'Upstream HLS asset failed');
+      return;
+    }
+    if (safeRest.endsWith('.m3u8')) {
+      const text = await upstream.text();
+      const subDir = safeRest.includes('/') ? safeRest.slice(0, safeRest.lastIndexOf('/') + 1) : '';
+      const rewritten = rewriteHlsPlaylist(text, sessionId, subDir);
+      const buf = Buffer.from(rewritten, 'utf8');
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Content-Length', buf.length);
+      res.setHeader('Cache-Control', 'no-cache');
+      res.end(buf);
+      return;
+    }
+    const ct = upstream.headers.get('content-type') ?? (safeRest.endsWith('.ts') ? 'video/mp2t' : 'video/mp4');
+    res.statusCode = 200;
+    res.setHeader('Content-Type', ct);
+    const cl = upstream.headers.get('content-length');
+    if (cl) res.setHeader('Content-Length', cl);
+    pipeWebStream(res, upstream.body);
+  } catch (err) {
+    log.debug('HLS asset proxy error', { sessionId, safeRest, err: err instanceof Error ? err.message : String(err) });
+    if (!res.headersSent) sendHttpError(res, 502);
+  }
+}
+
+async function proxySimpleAsset(
+  res: ServerResponse,
+  url: string,
+  headers: Record<string, string>,
+  fallbackContentType: string,
+): Promise<void> {
+  try {
+    const upstream = await fetch(url, { headers });
+    if (!upstream.ok) {
+      sendHttpError(res, upstream.status);
+      return;
+    }
+    res.statusCode = 200;
+    res.setHeader('Content-Type', upstream.headers.get('content-type') ?? fallbackContentType);
+    const cl = upstream.headers.get('content-length');
+    if (cl) res.setHeader('Content-Length', cl);
+    pipeWebStream(res, upstream.body);
+  } catch {
+    if (!res.headersSent) sendHttpError(res, 502);
+  }
+}
+
+function serveLocalFile(res: ServerResponse, filePath: string, contentType: string): void {
+  const stat = fs.statSync(filePath);
+  res.statusCode = 200;
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Content-Length', stat.size);
+  res.setHeader('Cache-Control', 'public, max-age=60');
+  const stream = fs.createReadStream(filePath);
+  stream.on('error', () => {
+    if (!res.destroyed) res.destroy();
+  });
+  stream.pipe(res);
+}
+
+export function handleTranscodePing(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  _deps: PlexDeps,
+): void {
+  const sessionId = sanitizeSessionId(ctx.sessionId || '');
+  if (sessionId) {
+    getJellyfinDashManager().touch(sessionId);
+    const hls = hlsSessions.get(sessionId);
+    if (hls) hls.lastAccess = Date.now();
+  }
+  sendEmptyOk(req, res);
+}
+
+export async function handleTranscodeStop(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+): Promise<void> {
+  const sessionId = sanitizeSessionId(ctx.sessionId || '');
+  if (sessionId) {
+    getJellyfinDashManager().stopSession(sessionId);
+    const hls = hlsSessions.get(sessionId);
+    if (hls) {
+      hlsSessions.delete(sessionId);
+      await deps.jellyfin.stopActiveEncoding(hls.deviceId, hls.playSessionId);
+    }
+    deps.activeSessions.delete(sessionId);
+  }
+  sendEmptyOk(req, res);
+}
+
+export async function handleStreamSubtitle(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+  streamIdStr: string,
+): Promise<void> {
+  const parsed = parseStreamId(streamIdStr);
+  if (!parsed) {
+    sendHttpError(res, 404, 'Invalid stream ID');
+    return;
+  }
+  const jfId = deps.store.getJellyfinId(parsed.ratingKey);
+  if (!jfId) {
+    sendHttpError(res, 404, 'Item not found');
+    return;
+  }
+  const fmt = (ctx.url.searchParams.get('format') ?? 'srt').toLowerCase();
+  const ext: 'srt' | 'vtt' | 'ass' = fmt === 'vtt' ? 'vtt' : fmt === 'ass' ? 'ass' : 'srt';
+  const subUrl = deps.jellyfin.buildUrl(`/Videos/${jfId}/${jfId}/Subtitles/${parsed.streamIndex}/Stream.${ext}`);
+  try {
+    const upstream = await fetch(subUrl, { headers: deps.jellyfin.authHeaders() });
+    if (!upstream.ok) {
+      sendHttpError(res, upstream.status);
+      return;
+    }
+    const rawText = await upstream.text();
+    const cleaned = cleanSubtitleText(rawText, ext);
+    const buf = Buffer.from(cleaned, 'utf8');
+    res.statusCode = 200;
+    res.setHeader(
+      'Content-Type',
+      ext === 'vtt' ? 'text/vtt; charset=utf-8' : 'text/plain; charset=utf-8',
+    );
+    res.setHeader('Content-Length', buf.length);
+    res.end(buf);
+  } catch {
+    sendHttpError(res, 502, 'Subtitle proxy failed');
+  }
+}
+
+export async function handleTranscodeSubtitles(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+): Promise<void> {
+  const resolved = await resolvePlayItem(ctx, deps);
+  if (!resolved) {
+    sendHttpError(res, 404);
+    return;
+  }
+  const idxRaw = ctx.url.searchParams.get('subtitleStreamID') ?? '';
+  const parsed = parseStreamId(idxRaw);
+  const sel = deps.store.getTrackSelection(resolved.ratingKey);
+  const idx = parsed ? parsed.streamIndex : sel.subtitleStreamIndex;
+  if (idx === undefined || idx < 0) {
+    sendHttpError(res, 404, 'No subtitle stream selected');
+    return;
+  }
+  const fmtRaw = (ctx.url.searchParams.get('format') ?? 'vtt').toLowerCase();
+  const ext: 'srt' | 'vtt' | 'ass' = fmtRaw === 'srt' ? 'srt' : fmtRaw === 'ass' ? 'ass' : 'vtt';
+  const subUrl = deps.jellyfin.buildUrl(
+    `/Videos/${resolved.item.Id}/${resolved.source.Id}/Subtitles/${idx}/Stream.${ext}`,
+  );
+  try {
+    const upstream = await fetch(subUrl, { headers: deps.jellyfin.authHeaders() });
+    if (!upstream.ok) {
+      sendHttpError(res, upstream.status);
+      return;
+    }
+    const rawText = await upstream.text();
+    const cleaned = cleanSubtitleText(rawText, ext);
+    const buf = Buffer.from(cleaned, 'utf8');
+    res.statusCode = 200;
+    res.setHeader(
+      'Content-Type',
+      ext === 'vtt' ? 'text/vtt; charset=utf-8' : 'text/plain; charset=utf-8',
+    );
+    res.setHeader('Content-Length', buf.length);
+    res.end(buf);
+  } catch {
+    sendHttpError(res, 502, 'Subtitle transcode proxy failed');
+  }
+}

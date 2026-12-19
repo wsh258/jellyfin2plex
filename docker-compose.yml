@@ -1,0 +1,23 @@
+services:
+  jellyfin2plex:
+    build: .
+    container_name: jellyfin2plex
+    restart: unless-stopped
+    # 推荐 Linux 下使用 host 模式，自动获得宿主机真实局域网 IP 并支持 GDM 组播发现 (UDP 32414)
+    network_mode: host
+    # 若在 Windows/macOS Docker Desktop 或希望使用 bridge 模式，请注释上面一行并取消下面注释，同时在 .env 中设置 ADVERTISE_IP=宿主机LAN_IP
+    # ports:
+    #   - "32400:32400/tcp"
+    #   - "32401:32401/tcp"
+    #   - "32414:32414/udp"
+    env_file:
+      - .env
+    environment:
+      - DATA_DIR=/data
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

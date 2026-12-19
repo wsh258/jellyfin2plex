@@ -1,0 +1,399 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { VirtualSection } from '../../store.js';
+import type { PlexRequestContext } from '../auth.js';
+import { mapJellyfinItemToPlex, mapSectionToPlexDirectory } from '../mapper.js';
+import { sendHttpError, sendPlex, type PlexNode } from '../serializer.js';
+import { PLEX_LIBRARY_IDENTIFIER, type PlexDeps } from '../types.js';
+
+function mapSortParam(raw?: string): { sortBy: string; sortOrder: 'Ascending' | 'Descending' } {
+  if (!raw) return { sortBy: 'SortName', sortOrder: 'Ascending' };
+  const [field, dir] = raw.split(':');
+  const sortOrder: 'Ascending' | 'Descending' = dir === 'desc' ? 'Descending' : 'Ascending';
+  switch (field) {
+    case 'addedAt':
+      return { sortBy: 'DateCreated,SortName', sortOrder: dir ? sortOrder : 'Descending' };
+    case 'originallyAvailableAt':
+    case 'year':
+      return { sortBy: 'PremiereDate,SortName', sortOrder: dir ? sortOrder : 'Descending' };
+    case 'rating':
+    case 'audienceRating':
+      return { sortBy: 'CommunityRating,SortName', sortOrder: dir ? sortOrder : 'Descending' };
+    case 'lastViewedAt':
+      return { sortBy: 'DatePlayed,SortName', sortOrder: dir ? sortOrder : 'Descending' };
+    case 'duration':
+      return { sortBy: 'Runtime,SortName', sortOrder };
+    case 'random':
+      return { sortBy: 'Random', sortOrder: 'Ascending' };
+    case 'titleSort':
+    default:
+      return { sortBy: 'SortName', sortOrder };
+  }
+}
+
+export async function handleSections(
+  req: IncomingMessage,
+  res: ServerResponse,
+  _ctx: PlexRequestContext,
+  deps: PlexDeps,
+): Promise<void> {
+  const sections = await deps.jellyfin.refreshSections(false);
+  const nowSec = Math.floor(Date.now() / 1000);
+  sendPlex(req, res, {
+    size: sections.length,
+    allowSync: false,
+    title1: 'Plex Library',
+    Directory: sections.map((s) => mapSectionToPlexDirectory(s, nowSec)),
+  });
+}
+
+export async function handleSectionDetail(
+  req: IncomingMessage,
+  res: ServerResponse,
+  _ctx: PlexRequestContext,
+  deps: PlexDeps,
+  sectionId: string,
+): Promise<void> {
+  await deps.jellyfin.refreshSections(false);
+  const sec = deps.store.getSectionById(sectionId);
+  if (!sec) {
+    sendHttpError(res, 404, 'Section not found');
+    return;
+  }
+  const dirs: PlexNode[] = [
+    { key: 'all', title: 'All' },
+    { key: 'unwatched', title: 'Unwatched' },
+    { key: 'newest', title: 'Recently Released' },
+    { key: 'recentlyAdded', title: 'Recently Added' },
+    { key: 'recentlyViewed', title: 'Recently Viewed' },
+    { key: 'onDeck', title: 'On Deck' },
+    { key: 'genre', secondary: true, title: 'By Genre' },
+    { key: 'year', secondary: true, title: 'By Year' },
+    { key: 'firstCharacter', secondary: true, title: 'By First Letter' },
+    { key: 'collections', title: 'Collections' },
+  ];
+  sendPlex(req, res, {
+    size: dirs.length,
+    allowSync: false,
+    art: `/library/sections/${sec.sectionId}/art`,
+    identifier: PLEX_LIBRARY_IDENTIFIER,
+    librarySectionID: sec.sectionId,
+    thumb: `/library/sections/${sec.sectionId}/thumb`,
+    title1: sec.title,
+    viewGroup: 'secondary',
+    Directory: dirs,
+  });
+}
+
+export async function handleSectionItems(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+  sectionId: string,
+  sub: string,
+  subKey?: string,
+): Promise<void> {
+  await deps.jellyfin.refreshSections(false);
+  const sec = deps.store.getSectionById(sectionId);
+  if (!sec) {
+    sendHttpError(res, 404, 'Section not found');
+    return;
+  }
+
+  if (sub === 'sorts') {
+    const sorts: PlexNode[] = [
+      { title: 'Title', key: 'titleSort', defaultDirection: 'asc', active: true },
+      { title: 'Year', key: 'year', defaultDirection: 'desc' },
+      { title: 'Release Date', key: 'originallyAvailableAt', defaultDirection: 'desc' },
+      { title: 'Rating', key: 'audienceRating', defaultDirection: 'desc' },
+      { title: 'Date Added', key: 'addedAt', defaultDirection: 'desc' },
+      { title: 'Date Viewed', key: 'lastViewedAt', defaultDirection: 'desc' },
+    ];
+    sendPlex(req, res, { size: sorts.length, Directory: sorts });
+    return;
+  }
+
+  if (sub === 'filters') {
+    const filters: PlexNode[] = [
+      { filter: 'genre', filterType: 'string', key: `/library/sections/${sec.sectionId}/genre`, title: 'Genre', type: 'filter' },
+      { filter: 'year', filterType: 'integer', key: `/library/sections/${sec.sectionId}/year`, title: 'Year', type: 'filter' },
+      { filter: 'unwatched', filterType: 'boolean', key: `/library/sections/${sec.sectionId}/all?unwatched=1`, title: 'Unwatched', type: 'filter' },
+    ];
+    sendPlex(req, res, { size: filters.length, Directory: filters });
+    return;
+  }
+
+  if (sub === 'prefs') {
+    sendPlex(req, res, { size: 0, Setting: [] });
+    return;
+  }
+
+  if (sub === 'collections' || sub === 'collection' || sub === 'categories') {
+    sendPlex(req, res, {
+      size: 0,
+      identifier: PLEX_LIBRARY_IDENTIFIER,
+      librarySectionID: sec.sectionId,
+      librarySectionTitle: sec.title,
+      librarySectionUUID: sec.uuid,
+    });
+    return;
+  }
+
+  if (sub === 'genre' && !subKey) {
+    const genres = await deps.jellyfin.getGenres(sec);
+    sendPlex(req, res, {
+      size: genres.length,
+      identifier: PLEX_LIBRARY_IDENTIFIER,
+      librarySectionID: sec.sectionId,
+      librarySectionTitle: sec.title,
+      viewGroup: 'secondary',
+      Directory: genres.map((g) => ({
+        fastKey: `/library/sections/${sec.sectionId}/all?genre=${encodeURIComponent(g.Name)}`,
+        key: encodeURIComponent(g.Name),
+        title: g.Name,
+      })),
+    });
+    return;
+  }
+
+  if (sub === 'year' && !subKey) {
+    const all = await deps.jellyfin.getSectionItems(sec, { limit: 1000 });
+    const years = Array.from(
+      new Set((all.Items ?? []).map((i) => i.ProductionYear).filter((y): y is number => Boolean(y))),
+    ).sort((a, b) => b - a);
+    sendPlex(req, res, {
+      size: years.length,
+      identifier: PLEX_LIBRARY_IDENTIFIER,
+      librarySectionID: sec.sectionId,
+      librarySectionTitle: sec.title,
+      viewGroup: 'secondary',
+      Directory: years.map((y) => ({
+        fastKey: `/library/sections/${sec.sectionId}/all?year=${y}`,
+        key: String(y),
+        title: String(y),
+      })),
+    });
+    return;
+  }
+
+  if (sub === 'firstCharacter' && !subKey) {
+    const letters = ['#', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('')];
+    sendPlex(req, res, {
+      size: letters.length,
+      identifier: PLEX_LIBRARY_IDENTIFIER,
+      librarySectionID: sec.sectionId,
+      viewGroup: 'secondary',
+      Directory: letters.map((l) => ({
+        fastKey: `/library/sections/${sec.sectionId}/all?nameStartsWith=${encodeURIComponent(l)}`,
+        key: encodeURIComponent(l),
+        title: l,
+      })),
+    });
+    return;
+  }
+
+  if (sub === 'onDeck') {
+    const items =
+      sec.type === 'show'
+        ? [
+            ...(await deps.jellyfin.getResumeItems(sec.libraryId, 'Video', 20)),
+            ...(await deps.jellyfin.getNextUpItems(sec.libraryId, undefined, 20)),
+          ]
+        : await deps.jellyfin.getResumeItems(sec.libraryId, 'Video', 20);
+    const seen = new Set<string>();
+    const dedup = items.filter((i) => {
+      if (seen.has(i.Id)) return false;
+      seen.add(i.Id);
+      return true;
+    });
+    const metadata = dedup.map((item) => mapJellyfinItemToPlex(item, deps.store, sec));
+    sendPlex(req, res, {
+      size: metadata.length,
+      identifier: PLEX_LIBRARY_IDENTIFIER,
+      librarySectionID: sec.sectionId,
+      librarySectionTitle: sec.title,
+      librarySectionUUID: sec.uuid,
+      Metadata: metadata,
+    });
+    return;
+  }
+
+  if (sub === 'recentlyAdded' || sub === 'newest') {
+    const limit = ctx.containerSize > 0 ? ctx.containerSize : 40;
+    const items = await deps.jellyfin.getLatestItems(sec, limit);
+    const metadata = items.map((item) => mapJellyfinItemToPlex(item, deps.store, sec));
+    sendPlex(req, res, {
+      size: metadata.length,
+      totalSize: metadata.length,
+      identifier: PLEX_LIBRARY_IDENTIFIER,
+      librarySectionID: sec.sectionId,
+      librarySectionTitle: sec.title,
+      librarySectionUUID: sec.uuid,
+      Metadata: metadata,
+    });
+    return;
+  }
+
+  // Handle all / allLeaves / unwatched / recentlyViewed / genre/{k} / year/{k}
+  const typeParam = ctx.url.searchParams.get('type');
+  let includeItemTypes = sec.type === 'show' ? 'Series' : 'Movie';
+  if (sub === 'allLeaves' || typeParam === '4') {
+    includeItemTypes = 'Episode';
+  } else if (typeParam === '3') {
+    includeItemTypes = 'Season';
+  } else if (typeParam === '1') {
+    includeItemTypes = 'Movie';
+  } else if (typeParam === '2') {
+    includeItemTypes = 'Series';
+  }
+
+  const sort = mapSortParam(ctx.url.searchParams.get('sort') ?? undefined);
+  let sortBy = sort.sortBy;
+  let sortOrder = sort.sortOrder;
+  let isPlayed: boolean | undefined;
+  let filters: string | undefined;
+
+  if (sub === 'unwatched' || ctx.url.searchParams.get('unwatched') === '1') {
+    isPlayed = false;
+  } else if (sub === 'recentlyViewed' || sub === 'recentlyViewedShows') {
+    sortBy = 'DatePlayed,SortName';
+    sortOrder = 'Descending';
+    filters = 'IsPlayed';
+  }
+
+  const genres = sub === 'genre' && subKey ? decodeURIComponent(subKey) : ctx.url.searchParams.get('genre') ?? undefined;
+  const years = sub === 'year' && subKey ? decodeURIComponent(subKey) : ctx.url.searchParams.get('year') ?? undefined;
+  const nameStartsWith =
+    sub === 'firstCharacter' && subKey
+      ? decodeURIComponent(subKey)
+      : ctx.url.searchParams.get('nameStartsWith') ?? undefined;
+  const searchTerm = ctx.url.searchParams.get('title') ?? ctx.url.searchParams.get('query') ?? undefined;
+
+  const limit = ctx.containerSize > 0 ? ctx.containerSize : undefined;
+  const startIndex = ctx.containerStart > 0 ? ctx.containerStart : 0;
+
+  const jfRes = await deps.jellyfin.getSectionItems(sec, {
+    startIndex,
+    limit,
+    includeItemTypes,
+    sortBy,
+    sortOrder,
+    genres,
+    years,
+    nameStartsWith,
+    isPlayed,
+    filters,
+    searchTerm,
+  });
+
+  const metadata = (jfRes.Items ?? []).map((item) => mapJellyfinItemToPlex(item, deps.store, sec));
+  sendPlex(req, res, {
+    size: metadata.length,
+    totalSize: jfRes.TotalRecordCount ?? metadata.length,
+    offset: startIndex,
+    allowSync: false,
+    identifier: PLEX_LIBRARY_IDENTIFIER,
+    librarySectionID: sec.sectionId,
+    librarySectionTitle: sec.title,
+    librarySectionUUID: sec.uuid,
+    title1: sec.title,
+    viewGroup: includeItemTypes === 'Series' ? 'show' : includeItemTypes === 'Episode' ? 'episode' : 'movie',
+    Metadata: metadata,
+  });
+}
+
+export async function handleGlobalLibraryRecentlyAdded(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+): Promise<void> {
+  const sections = await deps.jellyfin.refreshSections(false);
+  const perSection = Math.max(5, Math.ceil((ctx.containerSize || 30) / Math.max(1, sections.length)));
+  const lists = await Promise.all(
+    sections.map(async (sec) => {
+      const items = await deps.jellyfin.getLatestItems(sec, perSection);
+      return items.map((item) => mapJellyfinItemToPlex(item, deps.store, sec));
+    }),
+  );
+  const merged = lists
+    .flat()
+    .sort((a, b) => Number(b.addedAt ?? 0) - Number(a.addedAt ?? 0))
+    .slice(0, ctx.containerSize || 30);
+  sendPlex(req, res, {
+    size: merged.length,
+    identifier: PLEX_LIBRARY_IDENTIFIER,
+    Metadata: merged,
+  });
+}
+
+export async function handleGlobalLibraryOnDeck(
+  req: IncomingMessage,
+  res: ServerResponse,
+  _ctx: PlexRequestContext,
+  deps: PlexDeps,
+): Promise<void> {
+  const [resume, nextUp] = await Promise.all([
+    deps.jellyfin.getResumeItems(undefined, 'Video', 20),
+    deps.jellyfin.getNextUpItems(undefined, undefined, 20),
+  ]);
+  const seen = new Set<string>();
+  const combined = [...resume, ...nextUp].filter((i) => {
+    if (seen.has(i.Id)) return false;
+    seen.add(i.Id);
+    return true;
+  });
+  const metadata = await Promise.all(
+    combined.map(async (item) => {
+      const sec = await deps.jellyfin.findSectionForItem(item);
+      return mapJellyfinItemToPlex(item, deps.store, sec);
+    }),
+  );
+  sendPlex(req, res, {
+    size: metadata.length,
+    identifier: PLEX_LIBRARY_IDENTIFIER,
+    Metadata: metadata,
+  });
+}
+
+export async function handleSectionArtwork(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: PlexDeps,
+  sectionId: string,
+  kind: 'thumb' | 'art',
+): Promise<void> {
+  await deps.jellyfin.refreshSections(false);
+  const sec: VirtualSection | undefined = deps.store.getSectionById(sectionId);
+  if (!sec) {
+    sendHttpError(res, 404);
+    return;
+  }
+  const sample = await deps.jellyfin.getSectionItems(sec, { limit: 1 });
+  const first = sample.Items?.[0];
+  if (!first) {
+    sendHttpError(res, 404);
+    return;
+  }
+  const imgType = kind === 'art' ? 'Backdrop' : 'Primary';
+  const url = deps.jellyfin.buildUrl(`/Items/${first.Id}/Images/${imgType}`, { maxWidth: kind === 'art' ? 1280 : 600 }, true);
+  try {
+    const upstream = await fetch(url);
+    if (!upstream.ok) {
+      sendHttpError(res, 404);
+      return;
+    }
+    res.statusCode = 200;
+    res.setHeader('Content-Type', upstream.headers.get('content-type') ?? 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    res.setHeader('Content-Length', buf.length);
+    res.end(buf);
+  } catch {
+    sendHttpError(res, 502);
+  }
+}

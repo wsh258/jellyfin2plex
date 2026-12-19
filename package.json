@@ -1,0 +1,20 @@
+{
+  "name": "jellyfin2plex",
+  "version": "1.0.0",
+  "description": "Jellyfin-to-Plex protocol compatibility proxy for PS5 and official Plex clients",
+  "type": "module",
+  "main": "dist/src/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/src/index.js",
+    "dev": "node --experimental-strip-types src/index.ts",
+    "test": "npm run build && node --test dist/tests/*.test.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

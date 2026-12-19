@@ -1,0 +1,296 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface PersistentState {
+  machineIdentifier: string;
+  clientIdentifier: string;
+  plexToken?: string;
+  ownerId?: number;
+  ownerUsername?: string;
+  ownerEmail?: string;
+  ownerTitle?: string;
+  ownerThumb?: string;
+  claimed: boolean;
+  certHash?: string;
+  certSubject?: string;
+  certUpdatedAt?: string;
+  certNotAfter?: string;
+  lastCsrAttemptAt?: string;
+  lastCsrError?: string;
+  sharedTokens: string[];
+}
+
+export type SectionType = 'movie' | 'show';
+
+export interface VirtualSection {
+  sectionId: number;
+  libraryId: string;
+  type: SectionType;
+  title: string;
+  uuid: string;
+  sourceName: string;
+  isSplit: boolean;
+}
+
+export interface TrackSelection {
+  audioStreamIndex?: number;
+  subtitleStreamIndex?: number; // -1 means disabled/none
+}
+
+export interface IdMapData {
+  nextRatingKey: number;
+  jfToKey: Record<string, number>;
+  keyToJf: Record<string, string>;
+  sections: VirtualSection[];
+  nextSectionId: number;
+  trackSelections: Record<string, TrackSelection>;
+}
+
+function atomicWriteJson(filePath: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function readJsonOrNull<T>(filePath: string): T | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function deterministicUuid(seed: string): string {
+  const hash = crypto.createHash('sha1').update(seed).digest('hex');
+  return [
+    hash.slice(0, 8),
+    hash.slice(8, 12),
+    '4' + hash.slice(13, 16),
+    '8' + hash.slice(17, 20),
+    hash.slice(20, 32),
+  ].join('-');
+}
+
+export class Store {
+  readonly dataDir: string;
+  readonly statePath: string;
+  readonly idMapPath: string;
+  readonly certPath: string;
+  readonly keyPath: string;
+
+  private state: PersistentState;
+  private idMap: IdMapData;
+  private saveTimer: NodeJS.Timeout | null = null;
+  private idMapDirty = false;
+
+  constructor(dataDir: string) {
+    this.dataDir = dataDir;
+    fs.mkdirSync(dataDir, { recursive: true });
+    this.statePath = path.join(dataDir, 'state.json');
+    this.idMapPath = path.join(dataDir, 'idmap.json');
+    this.certPath = path.join(dataDir, 'plex.crt');
+    this.keyPath = path.join(dataDir, 'plex.key');
+
+    const loadedState = readJsonOrNull<Partial<PersistentState>>(this.statePath);
+    this.state = {
+      machineIdentifier: loadedState?.machineIdentifier || crypto.randomBytes(20).toString('hex'),
+      clientIdentifier: loadedState?.clientIdentifier || crypto.randomUUID(),
+      plexToken: loadedState?.plexToken,
+      ownerId: loadedState?.ownerId,
+      ownerUsername: loadedState?.ownerUsername,
+      ownerEmail: loadedState?.ownerEmail,
+      ownerTitle: loadedState?.ownerTitle,
+      ownerThumb: loadedState?.ownerThumb,
+      claimed: Boolean(loadedState?.claimed && loadedState?.plexToken),
+      certHash: loadedState?.certHash,
+      certSubject: loadedState?.certSubject,
+      certUpdatedAt: loadedState?.certUpdatedAt,
+      certNotAfter: loadedState?.certNotAfter,
+      lastCsrAttemptAt: loadedState?.lastCsrAttemptAt,
+      lastCsrError: loadedState?.lastCsrError,
+      sharedTokens: Array.isArray(loadedState?.sharedTokens) ? loadedState.sharedTokens : [],
+    };
+    if (!loadedState?.machineIdentifier || !loadedState?.clientIdentifier) {
+      this.saveState();
+    }
+
+    const loadedMap = readJsonOrNull<Partial<IdMapData>>(this.idMapPath);
+    this.idMap = {
+      nextRatingKey:
+        typeof loadedMap?.nextRatingKey === 'number' && loadedMap.nextRatingKey >= 10000
+          ? loadedMap.nextRatingKey
+          : 10000,
+      jfToKey: loadedMap?.jfToKey && typeof loadedMap.jfToKey === 'object' ? loadedMap.jfToKey : {},
+      keyToJf: loadedMap?.keyToJf && typeof loadedMap.keyToJf === 'object' ? loadedMap.keyToJf : {},
+      sections: Array.isArray(loadedMap?.sections) ? loadedMap.sections : [],
+      nextSectionId:
+        typeof loadedMap?.nextSectionId === 'number' && loadedMap.nextSectionId >= 1
+          ? loadedMap.nextSectionId
+          : 1,
+      trackSelections:
+        loadedMap?.trackSelections && typeof loadedMap.trackSelections === 'object'
+          ? loadedMap.trackSelections
+          : {},
+    };
+  }
+
+  getState(): PersistentState {
+    return this.state;
+  }
+
+  updateState(patch: Partial<PersistentState>): PersistentState {
+    this.state = { ...this.state, ...patch };
+    this.saveState();
+    return this.state;
+  }
+
+  saveState(): void {
+    atomicWriteJson(this.statePath, this.state);
+  }
+
+  saveCert(certPem: string, keyPem: string): void {
+    const tmpCert = `${this.certPath}.tmp`;
+    const tmpKey = `${this.keyPath}.tmp`;
+    fs.writeFileSync(tmpCert, certPem, { encoding: 'utf8', mode: 0o644 });
+    fs.writeFileSync(tmpKey, keyPem, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpCert, this.certPath);
+    fs.renameSync(tmpKey, this.keyPath);
+  }
+
+  loadCert(): { certPem: string; keyPem: string } | null {
+    if (!fs.existsSync(this.certPath) || !fs.existsSync(this.keyPath)) return null;
+    try {
+      const certPem = fs.readFileSync(this.certPath, 'utf8');
+      const keyPem = fs.readFileSync(this.keyPath, 'utf8');
+      if (!certPem.includes('BEGIN CERTIFICATE') || !keyPem.includes('PRIVATE KEY')) {
+        return null;
+      }
+      return { certPem, keyPem };
+    } catch {
+      return null;
+    }
+  }
+
+  getOrAssignRatingKey(jellyfinId: string): number {
+    const normalized = jellyfinId.toLowerCase();
+    const existing = this.idMap.jfToKey[normalized];
+    if (existing !== undefined) return existing;
+    const key = this.idMap.nextRatingKey++;
+    this.idMap.jfToKey[normalized] = key;
+    this.idMap.keyToJf[String(key)] = normalized;
+    this.scheduleIdMapSave();
+    return key;
+  }
+
+  getRatingKey(jellyfinId: string): number | undefined {
+    return this.idMap.jfToKey[jellyfinId.toLowerCase()];
+  }
+
+  getJellyfinId(ratingKey: number | string): string | undefined {
+    const str = String(ratingKey).trim();
+    if (/^[0-9a-f]{32}$/i.test(str)) return str.toLowerCase();
+    return this.idMap.keyToJf[str];
+  }
+
+  /**
+   * Resolves stable section IDs for discovered virtual sections.
+   */
+  syncSections(
+    desired: Array<{ libraryId: string; type: SectionType; title: string; sourceName: string; isSplit: boolean }>,
+  ): VirtualSection[] {
+    const existingBySignature = new Map<string, VirtualSection>();
+    for (const s of this.idMap.sections) {
+      existingBySignature.set(`${s.libraryId}:${s.type}`, s);
+    }
+
+    const updated: VirtualSection[] = [];
+    let changed = desired.length !== this.idMap.sections.length;
+
+    for (const item of desired) {
+      const sig = `${item.libraryId}:${item.type}`;
+      const existing = existingBySignature.get(sig);
+      if (existing) {
+        if (existing.title !== item.title || existing.sourceName !== item.sourceName || existing.isSplit !== item.isSplit) {
+          changed = true;
+        }
+        updated.push({
+          ...existing,
+          title: item.title,
+          sourceName: item.sourceName,
+          isSplit: item.isSplit,
+        });
+      } else {
+        changed = true;
+        const sectionId = this.idMap.nextSectionId++;
+        updated.push({
+          sectionId,
+          libraryId: item.libraryId,
+          type: item.type,
+          title: item.title,
+          sourceName: item.sourceName,
+          isSplit: item.isSplit,
+          uuid: deterministicUuid(`jellyfin2plex:${item.libraryId}:${item.type}`),
+        });
+      }
+    }
+
+    if (changed) {
+      this.idMap.sections = updated;
+      this.flushIdMap();
+    }
+    return updated;
+  }
+
+  getSections(): VirtualSection[] {
+    return this.idMap.sections;
+  }
+
+  getSectionById(sectionId: number | string): VirtualSection | undefined {
+    const id = Number(sectionId);
+    return this.idMap.sections.find((s) => s.sectionId === id);
+  }
+
+  getSectionsByLibraryId(libraryId: string): VirtualSection[] {
+    const norm = libraryId.toLowerCase();
+    return this.idMap.sections.filter((s) => s.libraryId.toLowerCase() === norm);
+  }
+
+  getTrackSelection(partKey: string | number): TrackSelection {
+    return this.idMap.trackSelections[String(partKey)] ?? {};
+  }
+
+  setTrackSelection(partKey: string | number, patch: TrackSelection): TrackSelection {
+    const k = String(partKey);
+    const next: TrackSelection = { ...(this.idMap.trackSelections[k] ?? {}) };
+    if (patch.audioStreamIndex !== undefined) next.audioStreamIndex = patch.audioStreamIndex;
+    if (patch.subtitleStreamIndex !== undefined) next.subtitleStreamIndex = patch.subtitleStreamIndex;
+    this.idMap.trackSelections[k] = next;
+    this.scheduleIdMapSave();
+    return next;
+  }
+
+  private scheduleIdMapSave(): void {
+    this.idMapDirty = true;
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      if (this.idMapDirty) {
+        this.flushIdMap();
+      }
+    }, 300);
+    this.saveTimer.unref?.();
+  }
+
+  flushIdMap(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.idMapDirty = false;
+    atomicWriteJson(this.idMapPath, this.idMap);
+  }
+}
