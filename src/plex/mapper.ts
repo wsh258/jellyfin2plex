@@ -29,13 +29,22 @@ export function normalizeContainer(raw?: string, filePath?: string): string {
   if (c.includes('mpegts') || c === 'ts' || c === 'm2ts') return 'mpegts';
   if (c.includes('webm')) return 'webm';
   if (c.includes('avi')) return 'avi';
+  if (c.includes('rmvb') || c === 'rm') return 'rmvb';
   if (c.includes('flv')) return 'flv';
+  if (c.includes('asf') || c.includes('wmv')) return 'asf';
+  if (c === 'mpeg' || c === 'mpg') return 'mpeg';
+  if (c.includes('ogg')) return 'ogg';
 
   if (filePath) {
     const ext = path.extname(filePath.split('?')[0]).toLowerCase().replace('.', '');
     if (ext === 'mkv' || ext === 'mp4' || ext === 'm4v' || ext === 'mov' || ext === 'webm' || ext === 'avi' || ext === 'ts') {
       return ext === 'm4v' || ext === 'mov' ? 'mp4' : ext === 'ts' ? 'mpegts' : ext;
     }
+    if (ext === 'rmvb' || ext === 'rm') return 'rmvb';
+    if (ext === 'flv') return 'flv';
+    if (ext === 'asf' || ext === 'wmv') return 'asf';
+    if (ext === 'mpg' || ext === 'mpeg') return 'mpeg';
+    if (ext === 'ogg' || ext === 'ogv') return 'ogg';
   }
   return 'mp4';
 }
@@ -185,6 +194,7 @@ export interface MapMediaOptions {
   selectedAudioIndex?: number;
   selectedSubtitleIndex?: number; // -1 means none
   includeFullStreams?: boolean;
+  exposeEmbeddedSubtitleKeys?: boolean;
 }
 
 export function mapJellyfinStreamsToPlex(
@@ -193,6 +203,7 @@ export function mapJellyfinStreamsToPlex(
   source: JellyfinMediaSource,
   selectedAudioIndex?: number,
   selectedSubtitleIndex?: number,
+  exposeEmbeddedSubtitleKeys = false,
 ): PlexNode[] {
   const result: PlexNode[] = [];
   let audioDefaultPicked = false;
@@ -203,6 +214,11 @@ export function mapJellyfinStreamsToPlex(
     if (s.Type !== 'Video' && s.Type !== 'Audio' && s.Type !== 'Subtitle') continue;
     const id = makeStreamId(ratingKey, s.Index);
     const lang = languageName(s.Language);
+    const isExternal = Boolean(s.IsExternal);
+    const externalBefore = isExternal
+      ? 0
+      : streams.reduce((acc, x) => acc + (Boolean(x.IsExternal) && x.Index < s.Index ? 1 : 0), 0);
+    const containerIndex = Math.max(0, s.Index - externalBefore);
 
     if (s.Type === 'Video') {
       const codec = normalizeVideoCodec(s.Codec);
@@ -211,7 +227,7 @@ export function mapJellyfinStreamsToPlex(
       const node: PlexNode = {
         id,
         streamType: 1,
-        index: s.Index,
+        index: containerIndex,
         codec,
         bitrate: s.BitRate ? Math.round(s.BitRate / 1000) : undefined,
         bitDepth: s.BitDepth ?? 8,
@@ -242,7 +258,7 @@ export function mapJellyfinStreamsToPlex(
       result.push({
         id,
         streamType: 2,
-        index: s.Index,
+        index: containerIndex,
         codec,
         channels: s.Channels ?? 2,
         audioChannelLayout: s.ChannelLayout ?? (s.Channels && s.Channels >= 6 ? '5.1' : 'stereo'),
@@ -260,13 +276,12 @@ export function mapJellyfinStreamsToPlex(
       });
     } else if (s.Type === 'Subtitle') {
       const codec = normalizeSubtitleCodec(s.Codec);
-      const isExternal = Boolean(s.IsExternal);
       const isSelected =
         selectedSubtitleIndex !== undefined && selectedSubtitleIndex >= 0 && s.Index === selectedSubtitleIndex;
       const node: PlexNode = {
         id,
         streamType: 3,
-        index: s.Index,
+        ...(isExternal ? {} : { index: containerIndex }),
         codec,
         default: Boolean(s.IsDefault),
         forced: Boolean(s.IsForced),
@@ -279,11 +294,11 @@ export function mapJellyfinStreamsToPlex(
         displayTitle: s.DisplayTitle || `${lang.language ?? 'Subtitle'} (${codec.toUpperCase()})`,
         extendedDisplayTitle: s.DisplayTitle || `${lang.language ?? 'Subtitle'} (${codec.toUpperCase()})`,
       };
-      if (!isImageSubtitleCodec(codec) && (isExternal || s.SupportsExternalStream || s.IsTextSubtitleStream)) {
-        const ext = codec === 'vtt' ? 'vtt' : codec === 'ass' ? 'ass' : 'srt';
+      if (!isImageSubtitleCodec(codec) && (isExternal || exposeEmbeddedSubtitleKeys)) {
+        const ext = codec === 'vtt' ? 'vtt' : !exposeEmbeddedSubtitleKeys && codec === 'ass' ? 'ass' : 'srt';
         node.key = `/library/streams/${id}?format=${ext}`;
         node.format = ext;
-      } else {
+      } else if (isImageSubtitleCodec(codec)) {
         node.canAutoSync = false;
       }
       void source;
@@ -340,7 +355,14 @@ export function mapMediaSource(opts: MapMediaOptions): PlexNode | null {
   };
 
   if (opts.includeFullStreams !== false && streams.length > 0) {
-    part.Stream = mapJellyfinStreamsToPlex(streams, ratingKey, source, audioIdx, subIdx);
+    part.Stream = mapJellyfinStreamsToPlex(
+      streams,
+      ratingKey,
+      source,
+      audioIdx,
+      subIdx,
+      Boolean(opts.exposeEmbeddedSubtitleKeys),
+    );
   }
 
   return {
@@ -367,7 +389,12 @@ export function mapJellyfinItemToPlex(
   item: JellyfinItem,
   store: Store,
   section?: VirtualSection,
-  opts?: { includeMedia?: boolean; includeFullStreams?: boolean; includeDetails?: boolean },
+  opts?: {
+    includeMedia?: boolean;
+    includeFullStreams?: boolean;
+    includeDetails?: boolean;
+    exposeEmbeddedSubtitleKeys?: boolean;
+  },
 ): PlexNode {
   const ratingKey = store.getOrAssignRatingKey(item.Id);
   const ts = toUnixSeconds(item.DateCreated) ?? toUnixSeconds(item.PremiereDate) ?? Math.floor(Date.now() / 1000);
@@ -476,6 +503,7 @@ export function mapJellyfinItemToPlex(
       item,
       ratingKey,
       includeFullStreams: opts?.includeFullStreams,
+      exposeEmbeddedSubtitleKeys: opts?.exposeEmbeddedSubtitleKeys,
     });
     if (media) {
       node.Media = [media];

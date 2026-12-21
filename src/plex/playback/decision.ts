@@ -19,6 +19,8 @@ export interface DecisionInput {
   product: string;
   device: string;
   profileName: string;
+  preferAssSidecar?: boolean;
+  isRemoteStrm?: boolean;
 }
 
 export interface PlaybackDecision {
@@ -99,11 +101,11 @@ export function decidePlayback(input: DecisionInput): PlaybackDecision {
   }
 
   let burnSubtitles = false;
-  if (subCodec && input.subtitlesMode === 'burn') {
+  if (subCodec && input.subtitlesMode === 'burn' && !input.isRemoteStrm) {
     burnSubtitles = true;
     directPlayOk = false;
     reasons.push('Selected subtitle requires burn-in.');
-  } else if (subCodec && isImageSubtitleCodec(subCodec) && clientKind !== 'native') {
+  } else if (subCodec && isImageSubtitleCodec(subCodec) && clientKind !== 'native' && !input.isRemoteStrm) {
     burnSubtitles = true;
     directPlayOk = false;
     reasons.push(`Image subtitle (${subCodec}) requires burn-in on ${clientKind}.`);
@@ -111,6 +113,7 @@ export function decidePlayback(input: DecisionInput): PlaybackDecision {
     subCodec &&
     (subCodec === 'ass' || subCodec === 'ssa') &&
     clientKind !== 'native' &&
+    !input.preferAssSidecar &&
     input.subtitlesMode !== 'sidecar' &&
     input.subtitlesMode !== 'none'
   ) {
@@ -119,11 +122,14 @@ export function decidePlayback(input: DecisionInput): PlaybackDecision {
     reasons.push(`ASS subtitle (${subCodec}) requires burn-in on ${clientKind} to preserve styling and fonts.`);
   }
 
-  if (
-    input.maxVideoBitrateKbps &&
-    input.sourceBitrateKbps &&
-    input.sourceBitrateKbps > input.maxVideoBitrateKbps * 1.15
-  ) {
+  const bitrateExceeded =
+    !input.isRemoteStrm &&
+    Boolean(
+      input.maxVideoBitrateKbps &&
+        input.sourceBitrateKbps &&
+        input.sourceBitrateKbps > input.maxVideoBitrateKbps * 1.15,
+    );
+  if (bitrateExceeded) {
     directPlayOk = false;
     reasons.push(`Source bitrate ${input.sourceBitrateKbps} kbps exceeds limit ${input.maxVideoBitrateKbps} kbps.`);
   }
@@ -161,6 +167,14 @@ export function decidePlayback(input: DecisionInput): PlaybackDecision {
         directPlayOk = false;
         reasons.push(`Container ${container} not direct-playable.`);
       }
+      if (['rv40', 'rv30', 'rv20', 'rv10', 'wmv1', 'wmv2', 'wmv3', 'vc1'].includes(videoCodec)) {
+        directPlayOk = false;
+        reasons.push(`Legacy video codec ${videoCodec} not direct-playable.`);
+      }
+      if (['cook', 'sipr', 'ra_144', 'ra_288', 'atrac3'].includes(audioCodec)) {
+        directPlayOk = false;
+        reasons.push(`Legacy audio codec ${audioCodec} not direct-playable.`);
+      }
     }
   }
 
@@ -187,16 +201,20 @@ export function decidePlayback(input: DecisionInput): PlaybackDecision {
     (clientKind === 'web'
       ? videoCodec === 'h264'
       : ['h264', 'hevc'].includes(videoCodec)) &&
-    !(input.maxVideoBitrateKbps && input.sourceBitrateKbps && input.sourceBitrateKbps > input.maxVideoBitrateKbps * 1.15);
-
-  const canCopyAudio =
-    clientKind === 'web'
-      ? ['aac', 'opus'].includes(audioCodec)
-      : clientKind === 'playstation'
-        ? ['aac', 'ac3', 'eac3'].includes(audioCodec)
-        : ['aac', 'ac3', 'eac3', 'dca', 'flac', 'opus'].includes(audioCodec);
+    !bitrateExceeded;
 
   const targetProtocol = input.protocol === 'dash' ? 'dash' : input.protocol === 'http' ? 'http' : 'hls';
+  const canCopyAudio =
+    targetProtocol === 'hls'
+      ? clientKind === 'web'
+        ? audioCodec === 'aac'
+        : ['aac', 'ac3', 'eac3', 'mp3'].includes(audioCodec)
+      : clientKind === 'web'
+        ? ['aac', 'opus'].includes(audioCodec)
+        : clientKind === 'playstation'
+          ? ['aac', 'ac3', 'eac3'].includes(audioCodec)
+          : ['aac', 'ac3', 'eac3', 'dca', 'flac', 'opus'].includes(audioCodec);
+
   const targetContainer = targetProtocol === 'dash' ? 'mp4' : targetProtocol === 'http' ? 'mkv' : 'mpegts';
   const targetVideoCodec = canCopyVideo ? videoCodec : 'h264';
   const targetAudioCodec = canCopyAudio ? audioCodec : 'aac';
@@ -205,7 +223,7 @@ export function decidePlayback(input: DecisionInput): PlaybackDecision {
     kind: 'transcode',
     videoDecision: canCopyVideo ? 'copy' : 'transcode',
     audioDecision: canCopyAudio ? 'copy' : 'transcode',
-    subtitleDecision: burnSubtitles ? 'burn' : subCodec ? 'sidecar' : 'none',
+    subtitleDecision: burnSubtitles ? 'burn' : subCodec && !isImageSubtitleCodec(subCodec) ? 'sidecar' : 'none',
     targetContainer,
     targetVideoCodec,
     targetAudioCodec,

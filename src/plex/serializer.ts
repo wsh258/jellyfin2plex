@@ -80,7 +80,7 @@ export function setPlexCorsHeaders(req: IncomingMessage, res: ServerResponse): v
   res.setHeader('Access-Control-Max-Age', '1209600');
   res.setHeader(
     'Access-Control-Expose-Headers',
-    'Content-Length, Content-Range, Content-Type, Date, Location, X-Plex-Protocol, X-Plex-Container-Start, X-Plex-Container-Total-Size',
+    'Accept-Ranges, Content-Length, Content-Range, Content-Type, Date, Location, X-Plex-Protocol, X-Plex-Container-Start, X-Plex-Container-Total-Size',
   );
   res.setHeader('X-Plex-Protocol', '1.0');
 }
@@ -181,7 +181,9 @@ export function sendPlex(
     format === 'json' ? 'application/json; charset=utf-8' : 'text/xml; charset=utf-8',
   );
   res.setHeader('Content-Length', buf.length);
-  res.setHeader('Cache-Control', 'no-cache');
+  if (!res.getHeader('Cache-Control')) {
+    res.setHeader('Cache-Control', 'no-cache');
+  }
   if (req.method === 'HEAD') {
     res.end();
     return;

@@ -1,4 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isBiliSection } from '../bilibili/ids.js';
+import { isLiveSection } from '../live/ids.js';
 import { createLogger } from '../logger.js';
 import { authenticateRequest, buildPlexContext } from './auth.js';
 import {
@@ -242,6 +244,23 @@ async function dispatch(
     await handleSectionItems(req, res, ctx, deps, m[1], m[2], m[3]);
     return;
   }
+  // PS5 Plex App fetches category Directory.key directly at root (e.g. GET /bili_rcmd_fresh, GET /live_douyu)
+  m = pathname.match(/^\/(bili_[a-z0-9_]+)$/);
+  if (m) {
+    const biliSec = deps.store.getSections().find((s) => isBiliSection(s));
+    if (biliSec) {
+      await handleSectionItems(req, res, ctx, deps, String(biliSec.sectionId), 'genre', m[1]);
+      return;
+    }
+  }
+  m = pathname.match(/^\/(live_[a-z0-9_]+)$/);
+  if (m) {
+    const liveSec = deps.store.getSections().find((s) => isLiveSection(s));
+    if (liveSec) {
+      await handleSectionItems(req, res, ctx, deps, String(liveSec.sectionId), 'genre', m[1]);
+      return;
+    }
+  }
 
   if (pathname === '/library/recentlyAdded') {
     await handleGlobalLibraryRecentlyAdded(req, res, ctx, deps);
@@ -427,7 +446,8 @@ async function dispatch(
     pathname.startsWith('/diagnostics') ||
     pathname.startsWith('/transcode/sessions') ||
     pathname.startsWith('/statistics') ||
-    pathname.startsWith('/system')
+    pathname.startsWith('/system') ||
+    pathname.startsWith('/service/')
   ) {
     sendPlex(req, res, { size: 0 });
     return;

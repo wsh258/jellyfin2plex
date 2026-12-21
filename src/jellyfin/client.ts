@@ -300,7 +300,7 @@ export class JellyfinClient {
     }
 
     this.sectionsLastRefresh = Date.now();
-    return this.store.syncSections(desired);
+    return this.store.syncProviderSections('jellyfin', desired);
   }
 
   async getSectionItems(

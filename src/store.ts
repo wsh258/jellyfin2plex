@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { AssSubtitleMode } from './config.js';
 
 export interface PersistentState {
   machineIdentifier: string;
@@ -19,9 +20,11 @@ export interface PersistentState {
   lastCsrAttemptAt?: string;
   lastCsrError?: string;
   sharedTokens: string[];
+  assSubtitleMode?: AssSubtitleMode;
 }
 
 export type SectionType = 'movie' | 'show';
+export type SectionProvider = 'jellyfin' | 'bilibili' | 'live';
 
 export interface VirtualSection {
   sectionId: number;
@@ -31,6 +34,7 @@ export interface VirtualSection {
   uuid: string;
   sourceName: string;
   isSplit: boolean;
+  provider?: SectionProvider;
 }
 
 export interface TrackSelection {
@@ -113,6 +117,10 @@ export class Store {
       lastCsrAttemptAt: loadedState?.lastCsrAttemptAt,
       lastCsrError: loadedState?.lastCsrError,
       sharedTokens: Array.isArray(loadedState?.sharedTokens) ? loadedState.sharedTokens : [],
+      assSubtitleMode:
+        loadedState?.assSubtitleMode === 'burn' || loadedState?.assSubtitleMode === 'sidecar'
+          ? loadedState.assSubtitleMode
+          : undefined,
     };
     if (!loadedState?.machineIdentifier || !loadedState?.clientIdentifier) {
       this.saveState();
@@ -175,8 +183,12 @@ export class Store {
     }
   }
 
-  getOrAssignRatingKey(jellyfinId: string): number {
-    const normalized = jellyfinId.toLowerCase();
+  private normalizeItemId(rawId: string): string {
+    return /^[0-9a-f]{32}$/i.test(rawId) ? rawId.toLowerCase() : rawId;
+  }
+
+  getOrAssignRatingKey(rawId: string): number {
+    const normalized = this.normalizeItemId(rawId);
     const existing = this.idMap.jfToKey[normalized];
     if (existing !== undefined) return existing;
     const key = this.idMap.nextRatingKey++;
@@ -186,14 +198,75 @@ export class Store {
     return key;
   }
 
-  getRatingKey(jellyfinId: string): number | undefined {
-    return this.idMap.jfToKey[jellyfinId.toLowerCase()];
+  getRatingKey(rawId: string): number | undefined {
+    return this.idMap.jfToKey[this.normalizeItemId(rawId)];
   }
 
   getJellyfinId(ratingKey: number | string): string | undefined {
     const str = String(ratingKey).trim();
     if (/^[0-9a-f]{32}$/i.test(str)) return str.toLowerCase();
     return this.idMap.keyToJf[str];
+  }
+
+  /**
+   * Resolves stable section IDs for discovered virtual sections of a specific provider,
+   * preserving sections belonging to all other providers.
+   */
+  syncProviderSections(
+    provider: SectionProvider,
+    desired: Array<{ libraryId: string; type: SectionType; title: string; sourceName: string; isSplit: boolean }>,
+  ): VirtualSection[] {
+    const otherSections = this.idMap.sections.filter((s) => (s.provider ?? 'jellyfin') !== provider);
+    const mineExisting = this.idMap.sections.filter((s) => (s.provider ?? 'jellyfin') === provider);
+    const existingBySignature = new Map<string, VirtualSection>();
+    for (const s of mineExisting) {
+      existingBySignature.set(`${s.libraryId}:${s.type}`, s);
+    }
+
+    const updatedMine: VirtualSection[] = [];
+    let changed = desired.length !== mineExisting.length;
+
+    for (const item of desired) {
+      const sig = `${item.libraryId}:${item.type}`;
+      const existing = existingBySignature.get(sig);
+      if (existing) {
+        if (
+          existing.title !== item.title ||
+          existing.sourceName !== item.sourceName ||
+          existing.isSplit !== item.isSplit ||
+          existing.provider !== provider
+        ) {
+          changed = true;
+        }
+        updatedMine.push({
+          ...existing,
+          title: item.title,
+          sourceName: item.sourceName,
+          isSplit: item.isSplit,
+          provider,
+        });
+      } else {
+        changed = true;
+        const sectionId = this.idMap.nextSectionId++;
+        updatedMine.push({
+          sectionId,
+          libraryId: item.libraryId,
+          type: item.type,
+          title: item.title,
+          sourceName: item.sourceName,
+          isSplit: item.isSplit,
+          provider,
+          uuid: deterministicUuid(`jellyfin2plex:${provider}:${item.libraryId}:${item.type}`),
+        });
+      }
+    }
+
+    const combined = [...otherSections, ...updatedMine].sort((a, b) => a.sectionId - b.sectionId);
+    if (changed) {
+      this.idMap.sections = combined;
+      this.flushIdMap();
+    }
+    return this.idMap.sections;
   }
 
   /**

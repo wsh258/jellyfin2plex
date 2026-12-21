@@ -1,6 +1,13 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isBiliId, isBiliSection, parseBiliId } from '../../bilibili/ids.js';
+import { mapBiliPageToPlex, mapBiliSummaryToPlex } from '../../bilibili/mapper.js';
+import { renderWidthFitPoster } from '../../bilibili/poster.js';
+import { isLiveId, isLiveSection, parseLiveId } from '../../live/ids.js';
+import { mapLiveRoomToPlex } from '../../live/mapper.js';
 import type { PlexRequestContext } from '../auth.js';
 import { mapJellyfinItemToPlex } from '../mapper.js';
+import { classifyClient } from '../playback/decision.js';
+import { enrichStrmItemIfNeeded } from '../playback/strmProbe.js';
 import { sendHttpError, sendPlex, type PlexNode } from '../serializer.js';
 import { PLEX_LIBRARY_IDENTIFIER, type PlexDeps } from '../types.js';
 
@@ -22,6 +29,7 @@ export async function handleMetadata(
 
   const includeOnDeck = ctx.url.searchParams.get('includeOnDeck') === '1';
   const includeChildren = ctx.url.searchParams.get('includeChildren') === '1';
+  const exposeEmbeddedSubtitleKeys = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName) !== 'native';
 
   const metadataList: PlexNode[] = [];
   let sectionId: number | undefined;
@@ -32,7 +40,74 @@ export async function handleMetadata(
     const jfId = deps.store.getJellyfinId(key);
     if (!jfId) continue;
     try {
-      const item = await deps.jellyfin.getItem(jfId);
+      if (isLiveId(jfId)) {
+        const parsed = parseLiveId(jfId);
+        if (!parsed) continue;
+        const sec = deps.store.getSections().find((s) => isLiveSection(s));
+        if (sec && sectionId === undefined) {
+          sectionId = sec.sectionId;
+          sectionTitle = sec.title;
+          sectionUUID = sec.uuid;
+        }
+        const detail = await deps.live.getRoomDetail(parsed.platform, parsed.roomId);
+        if (keys.length === 1 && detail.status !== false) {
+          deps.live.prefetchStreams(parsed.platform, parsed.roomId);
+        }
+        metadataList.push(
+          mapLiveRoomToPlex(detail, deps.store, sec, {
+            includeMedia: true,
+            introduction: detail.introduction,
+          }),
+        );
+        continue;
+      }
+      if (isBiliId(jfId)) {
+        const parsed = parseBiliId(jfId);
+        if (!parsed) continue;
+        const sec = deps.store.getSections().find((s) => isBiliSection(s));
+        if (sec && sectionId === undefined) {
+          sectionId = sec.sectionId;
+          sectionTitle = sec.title;
+          sectionUUID = sec.uuid;
+        }
+        const detail = await deps.bilibili.getVideoDetail(parsed.bvid);
+        const page =
+          parsed.kind === 'page'
+            ? detail.pages.find((p) => p.cid === parsed.cid || p.page === parsed.page) ??
+              detail.pages[0] ?? {
+                cid: parsed.cid,
+                page: parsed.page,
+                part: `P${parsed.page}`,
+                durationSec: detail.durationSec,
+              }
+            : undefined;
+        const cid = parsed.kind === 'page' ? parsed.cid : detail.cid || detail.pages[0]?.cid || 0;
+        const subtitles = cid > 0 ? await deps.bilibili.getSubtitles(detail.bvid, cid).catch(() => []) : [];
+        const selectedSubtitleIndex = deps.store.getTrackSelection(key).subtitleStreamIndex;
+        if (parsed.kind === 'page' && page) {
+          metadataList.push(
+            mapBiliPageToPlex(detail, page, deps.store, sec, {
+              includeMedia: true,
+              subtitles,
+              selectedSubtitleIndex,
+            }),
+          );
+        } else {
+          metadataList.push(
+            mapBiliSummaryToPlex(detail, deps.store, sec, {
+              includeMedia: true,
+              width: detail.dimension?.width,
+              height: detail.dimension?.height,
+              subtitles,
+              selectedSubtitleIndex,
+            }),
+          );
+        }
+        continue;
+      }
+      const rawItem = await deps.jellyfin.getItem(jfId);
+      const item =
+        keys.length === 1 ? (await enrichStrmItemIfNeeded(rawItem, deps.config.dataDir)).item : rawItem;
       const sec = await deps.jellyfin.findSectionForItem(item);
       if (sec && sectionId === undefined) {
         sectionId = sec.sectionId;
@@ -43,13 +118,14 @@ export async function handleMetadata(
         includeMedia: true,
         includeFullStreams: true,
         includeDetails: true,
+        exposeEmbeddedSubtitleKeys,
       });
 
       if (includeOnDeck && item.Type === 'Series') {
         const nextUp = await deps.jellyfin.getNextUpItems(undefined, item.Id, 1);
         if (nextUp[0]) {
           node.OnDeck = {
-            Metadata: [mapJellyfinItemToPlex(nextUp[0], deps.store, sec)],
+            Metadata: [mapJellyfinItemToPlex(nextUp[0], deps.store, sec, { exposeEmbeddedSubtitleKeys })],
           };
         }
       }
@@ -61,7 +137,7 @@ export async function handleMetadata(
             : await deps.jellyfin.getEpisodes(item.SeriesId ?? item.ParentId ?? item.Id, item.Id);
         node.Children = {
           size: children.length,
-          Metadata: children.map((c) => mapJellyfinItemToPlex(c, deps.store, sec)),
+          Metadata: children.map((c) => mapJellyfinItemToPlex(c, deps.store, sec, { exposeEmbeddedSubtitleKeys })),
         };
       }
 
@@ -89,10 +165,11 @@ export async function handleMetadata(
 export async function handleMetadataChildren(
   req: IncomingMessage,
   res: ServerResponse,
-  _ctx: PlexRequestContext,
+  ctx: PlexRequestContext,
   deps: PlexDeps,
   key: string,
 ): Promise<void> {
+  const exposeEmbeddedSubtitleKeys = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName) !== 'native';
   const jfId = deps.store.getJellyfinId(key);
   if (!jfId) {
     sendHttpError(res, 404, 'Item not found');
@@ -113,7 +190,7 @@ export async function handleMetadataChildren(
     children = (await deps.jellyfin.getItemsByParent(parent.Id)).Items ?? [];
   }
 
-  const metadata = children.map((c) => mapJellyfinItemToPlex(c, deps.store, sec));
+  const metadata = children.map((c) => mapJellyfinItemToPlex(c, deps.store, sec, { exposeEmbeddedSubtitleKeys }));
   sendPlex(req, res, {
     size: metadata.length,
     allowSync: false,
@@ -130,10 +207,11 @@ export async function handleMetadataChildren(
 export async function handleMetadataAllLeaves(
   req: IncomingMessage,
   res: ServerResponse,
-  _ctx: PlexRequestContext,
+  ctx: PlexRequestContext,
   deps: PlexDeps,
   key: string,
 ): Promise<void> {
+  const exposeEmbeddedSubtitleKeys = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName) !== 'native';
   const jfId = deps.store.getJellyfinId(key);
   if (!jfId) {
     sendHttpError(res, 404, 'Item not found');
@@ -144,7 +222,7 @@ export async function handleMetadataAllLeaves(
   const seriesId = parent.Type === 'Series' ? parent.Id : parent.SeriesId ?? parent.Id;
   const seasonId = parent.Type === 'Season' ? parent.Id : undefined;
   const episodes = await deps.jellyfin.getEpisodes(seriesId, seasonId);
-  const metadata = episodes.map((ep) => mapJellyfinItemToPlex(ep, deps.store, sec));
+  const metadata = episodes.map((ep) => mapJellyfinItemToPlex(ep, deps.store, sec, { exposeEmbeddedSubtitleKeys }));
   sendPlex(req, res, {
     size: metadata.length,
     allowSync: false,
@@ -160,20 +238,94 @@ export async function handleMetadataAllLeaves(
 export async function handleMetadataRelated(
   req: IncomingMessage,
   res: ServerResponse,
-  _ctx: PlexRequestContext,
+  ctx: PlexRequestContext,
   deps: PlexDeps,
   key: string,
 ): Promise<void> {
+  const exposeEmbeddedSubtitleKeys = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName) !== 'native';
   const jfId = deps.store.getJellyfinId(key);
   if (!jfId) {
     sendPlex(req, res, { size: 0, identifier: PLEX_LIBRARY_IDENTIFIER });
+    return;
+  }
+  if (isLiveId(jfId)) {
+    const parsed = parseLiveId(jfId);
+    if (!parsed) {
+      sendPlex(req, res, { size: 0, identifier: PLEX_LIBRARY_IDENTIFIER });
+      return;
+    }
+    const sec = deps.store.getSections().find((s) => isLiveSection(s));
+    const rooms = await deps.live.getRecommend(parsed.platform, 1, 16).catch(() => []);
+    const rel = rooms.filter((r) => r.roomId !== parsed.roomId).map((r) => mapLiveRoomToPlex(r, deps.store, sec));
+    sendPlex(req, res, {
+      size: rel.length > 0 ? 1 : 0,
+      identifier: PLEX_LIBRARY_IDENTIFIER,
+      Hub:
+        rel.length > 0
+          ? [
+              {
+                title: '同平台热门直播',
+                type: 'movie',
+                hubIdentifier: 'movie.similar',
+                context: 'hub.movie.similar',
+                size: rel.length,
+                more: false,
+                Metadata: rel,
+              },
+            ]
+          : [],
+    });
+    return;
+  }
+  if (isBiliId(jfId)) {
+    const parsed = parseBiliId(jfId);
+    if (!parsed) {
+      sendPlex(req, res, { size: 0, identifier: PLEX_LIBRARY_IDENTIFIER });
+      return;
+    }
+    const sec = deps.store.getSections().find((s) => isBiliSection(s));
+    const hubs: PlexNode[] = [];
+    const [detailRes, relatedRes] = await Promise.allSettled([
+      deps.bilibili.getVideoDetail(parsed.bvid),
+      deps.bilibili.getRelatedVideos(parsed.bvid, 16),
+    ]);
+    if (detailRes.status === 'fulfilled' && detailRes.value.pages.length > 1) {
+      const detail = detailRes.value;
+      const pageNodes = detail.pages.map((p) => mapBiliPageToPlex(detail, p, deps.store, sec));
+      hubs.push({
+        title: `分P选集 (${pageNodes.length})`,
+        type: 'movie',
+        hubIdentifier: 'bilibili.pages',
+        context: 'hub.movie.similar',
+        size: pageNodes.length,
+        more: false,
+        Metadata: pageNodes,
+      });
+    }
+    if (relatedRes.status === 'fulfilled' && relatedRes.value.length > 0) {
+      const relNodes = relatedRes.value.map((v) => mapBiliSummaryToPlex(v, deps.store, sec));
+      hubs.push({
+        title: '相关推荐',
+        type: 'movie',
+        hubIdentifier: 'movie.similar',
+        context: 'hub.movie.similar',
+        size: relNodes.length,
+        more: false,
+        Metadata: relNodes,
+      });
+    }
+    sendPlex(req, res, {
+      size: hubs.length,
+      identifier: PLEX_LIBRARY_IDENTIFIER,
+      Hub: hubs,
+    });
     return;
   }
   const similar = await deps.jellyfin.getSimilarItems(jfId, 16);
   const metadata = await Promise.all(
     similar.map(async (item) => {
       const sec = await deps.jellyfin.findSectionForItem(item);
-      return mapJellyfinItemToPlex(item, deps.store, sec);
+      return mapJellyfinItemToPlex(item, deps.store, sec, { exposeEmbeddedSubtitleKeys });
     }),
   );
   if (metadata.length === 0) {
@@ -201,11 +353,12 @@ async function proxyImage(
   req: IncomingMessage,
   res: ServerResponse,
   targetUrl: string,
+  headers?: Record<string, string>,
 ): Promise<void> {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
-    const upstream = await fetch(targetUrl, { signal: controller.signal }).finally(() => clearTimeout(timer));
+    const upstream = await fetch(targetUrl, { headers, signal: controller.signal }).finally(() => clearTimeout(timer));
     if (!upstream.ok) {
       sendHttpError(res, upstream.status === 404 ? 404 : 502);
       return;
@@ -237,6 +390,91 @@ export async function handleMetadataImage(
   const jfId = deps.store.getJellyfinId(key);
   if (!jfId) {
     sendHttpError(res, 404);
+    return;
+  }
+  if (isLiveId(jfId)) {
+    const parsed = parseLiveId(jfId);
+    if (!parsed) {
+      sendHttpError(res, 404);
+      return;
+    }
+    let cover = deps.live.getCachedSummary(parsed.platform, parsed.roomId)?.cover ?? '';
+    if (!cover) {
+      try {
+        cover = (await deps.live.getRoomDetail(parsed.platform, parsed.roomId)).cover;
+      } catch {
+        cover = '';
+      }
+    }
+    if (!cover) {
+      sendHttpError(res, 404);
+      return;
+    }
+    const el = element.toLowerCase();
+    const wantsPortraitPoster =
+      el !== 'art' && el !== 'background' && !(maxWidth && maxHeight && maxWidth > maxHeight);
+    if (wantsPortraitPoster) {
+      try {
+        const rendered = await renderWidthFitPoster(cover, {}, { width: maxWidth, height: maxHeight });
+        res.statusCode = 200;
+        res.setHeader('Content-Type', rendered.contentType);
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.setHeader('Content-Length', rendered.buffer.length);
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        res.end(rendered.buffer);
+        return;
+      } catch {
+        // fallback to raw image proxy below
+      }
+    }
+    await proxyImage(req, res, cover);
+    return;
+  }
+  if (isBiliId(jfId)) {
+    const parsed = parseBiliId(jfId);
+    if (!parsed) {
+      sendHttpError(res, 404);
+      return;
+    }
+    let pic = deps.bilibili.getCachedSummary(parsed.bvid)?.pic;
+    if (!pic) {
+      try {
+        pic = (await deps.bilibili.getVideoDetail(parsed.bvid)).pic;
+      } catch {
+        pic = '';
+      }
+    }
+    if (!pic) {
+      sendHttpError(res, 404);
+      return;
+    }
+    const el = element.toLowerCase();
+    const wantsPortraitPoster =
+      el !== 'art' && el !== 'background' && !(maxWidth && maxHeight && maxWidth > maxHeight);
+    if (wantsPortraitPoster) {
+      try {
+        const rendered = await renderWidthFitPoster(pic, deps.bilibili.getMediaHeaders(), {
+          width: maxWidth,
+          height: maxHeight,
+        });
+        res.statusCode = 200;
+        res.setHeader('Content-Type', rendered.contentType);
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('Content-Length', rendered.buffer.length);
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        res.end(rendered.buffer);
+        return;
+      } catch {
+        // fallback to raw image proxy below
+      }
+    }
+    await proxyImage(req, res, pic, deps.bilibili.getMediaHeaders());
     return;
   }
   const el = element.toLowerCase();
@@ -294,7 +532,58 @@ export async function handlePhotoTranscode(
   const secMatch = parsedPath.match(/\/library\/sections\/(\d+)\/(thumb|art)/i);
   if (secMatch) {
     const sec = deps.store.getSectionById(secMatch[1]);
-    if (sec) {
+    if (sec && isLiveSection(sec)) {
+      const sample = await deps.live.getCombinedRecommend(1, 1).catch(() => []);
+      if (sample[0]?.cover) {
+        const isArt = secMatch[2].toLowerCase() === 'art';
+        if (!isArt) {
+          try {
+            const rendered = await renderWidthFitPoster(sample[0].cover, {}, { width, height });
+            res.statusCode = 200;
+            res.setHeader('Content-Type', rendered.contentType);
+            res.setHeader('Cache-Control', 'public, max-age=300');
+            res.setHeader('Content-Length', rendered.buffer.length);
+            if (req.method === 'HEAD') {
+              res.end();
+              return;
+            }
+            res.end(rendered.buffer);
+            return;
+          } catch {
+            // fallback
+          }
+        }
+        await proxyImage(req, res, sample[0].cover);
+        return;
+      }
+    } else if (sec && isBiliSection(sec)) {
+      const sample = await deps.bilibili.getRecommendFeed(1).catch(() => []);
+      if (sample[0]?.pic) {
+        const isArt = secMatch[2].toLowerCase() === 'art';
+        if (!isArt) {
+          try {
+            const rendered = await renderWidthFitPoster(sample[0].pic, deps.bilibili.getMediaHeaders(), {
+              width,
+              height,
+            });
+            res.statusCode = 200;
+            res.setHeader('Content-Type', rendered.contentType);
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+            res.setHeader('Content-Length', rendered.buffer.length);
+            if (req.method === 'HEAD') {
+              res.end();
+              return;
+            }
+            res.end(rendered.buffer);
+            return;
+          } catch {
+            // fallback
+          }
+        }
+        await proxyImage(req, res, sample[0].pic, deps.bilibili.getMediaHeaders());
+        return;
+      }
+    } else if (sec) {
       const sample = await deps.jellyfin.getSectionItems(sec, { limit: 1 });
       const first = sample.Items?.[0];
       if (first) {

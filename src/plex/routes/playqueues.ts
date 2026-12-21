@@ -1,6 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isBiliId, isBiliSection, makeBiliPageId, parseBiliId } from '../../bilibili/ids.js';
+import { mapBiliPageToPlex, mapBiliSummaryToPlex } from '../../bilibili/mapper.js';
+import { isLiveId, isLiveSection, parseLiveId } from '../../live/ids.js';
+import { mapLiveRoomToPlex } from '../../live/mapper.js';
 import type { PlexRequestContext } from '../auth.js';
 import { mapJellyfinItemToPlex } from '../mapper.js';
+import { classifyClient } from '../playback/decision.js';
 import { sendHttpError, sendPlex, type PlexNode } from '../serializer.js';
 import { PLEX_LIBRARY_IDENTIFIER, type PlexDeps } from '../types.js';
 
@@ -34,17 +39,66 @@ function extractRatingKeyFromUri(uri: string): string | null {
   return null;
 }
 
-async function renderPlayQueue(queue: PlayQueue, deps: PlexDeps): Promise<PlexNode[]> {
+async function renderPlayQueue(queue: PlayQueue, ctx: PlexRequestContext, deps: PlexDeps): Promise<PlexNode[]> {
+  const exposeEmbeddedSubtitleKeys = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName) !== 'native';
   const out: PlexNode[] = [];
   for (const entry of queue.items) {
     const jfId = deps.store.getJellyfinId(entry.ratingKey);
     if (!jfId) continue;
     try {
+      if (isLiveId(jfId)) {
+        const parsed = parseLiveId(jfId);
+        if (!parsed) continue;
+        const sec = deps.store.getSections().find((s) => isLiveSection(s));
+        const detail = await deps.live.getRoomDetail(parsed.platform, parsed.roomId);
+        const node = mapLiveRoomToPlex(detail, deps.store, sec, {
+          includeMedia: true,
+          introduction: detail.introduction,
+        });
+        node.playQueueItemID = entry.playQueueItemID;
+        out.push(node);
+        continue;
+      }
+      if (isBiliId(jfId)) {
+        const parsed = parseBiliId(jfId);
+        if (!parsed) continue;
+        const sec = deps.store.getSections().find((s) => isBiliSection(s));
+        const detail = await deps.bilibili.getVideoDetail(parsed.bvid);
+        const cid = parsed.kind === 'page' ? parsed.cid : detail.cid || detail.pages[0]?.cid || 0;
+        const subtitles = cid > 0 ? await deps.bilibili.getSubtitles(detail.bvid, cid).catch(() => []) : [];
+        const selectedSubtitleIndex = deps.store.getTrackSelection(entry.ratingKey).subtitleStreamIndex;
+        const node =
+          parsed.kind === 'page'
+            ? mapBiliPageToPlex(
+                detail,
+                detail.pages.find((p) => p.cid === parsed.cid || p.page === parsed.page) ??
+                  detail.pages[0] ?? {
+                    cid: parsed.cid,
+                    page: parsed.page,
+                    part: `P${parsed.page}`,
+                    durationSec: detail.durationSec,
+                  },
+                deps.store,
+                sec,
+                { includeMedia: true, subtitles, selectedSubtitleIndex },
+              )
+            : mapBiliSummaryToPlex(detail, deps.store, sec, {
+                includeMedia: true,
+                width: detail.dimension?.width,
+                height: detail.dimension?.height,
+                subtitles,
+                selectedSubtitleIndex,
+              });
+        node.playQueueItemID = entry.playQueueItemID;
+        out.push(node);
+        continue;
+      }
       const item = await deps.jellyfin.getItem(jfId);
       const sec = await deps.jellyfin.findSectionForItem(item);
       const node = mapJellyfinItemToPlex(item, deps.store, sec, {
         includeMedia: true,
         includeFullStreams: true,
+        exposeEmbeddedSubtitleKeys,
       });
       node.playQueueItemID = entry.playQueueItemID;
       out.push(node);
@@ -79,49 +133,70 @@ export async function handlePlayQueueCreate(
     return;
   }
 
-  const item = await deps.jellyfin.getItem(jfId);
   const shuffle = ctx.url.searchParams.get('shuffle') === '1';
-
   let itemRatingKeys: string[] = [];
-  let selectedRatingKey = String(deps.store.getOrAssignRatingKey(item.Id));
+  let selectedRatingKey = ratingKey;
 
-  if (item.Type === 'Series') {
-    const episodes = await deps.jellyfin.getEpisodes(item.Id);
-    if (episodes.length > 0) {
-      itemRatingKeys = episodes.map((ep) => String(deps.store.getOrAssignRatingKey(ep.Id)));
-      const nextUp = await deps.jellyfin.getNextUpItems(undefined, item.Id, 1);
-      if (nextUp[0]) {
-        selectedRatingKey = String(deps.store.getOrAssignRatingKey(nextUp[0].Id));
-      } else {
-        selectedRatingKey = itemRatingKeys[0];
-      }
-    }
-  } else if (item.Type === 'Season') {
-    const episodes = await deps.jellyfin.getEpisodes(item.SeriesId ?? item.ParentId ?? item.Id, item.Id);
-    itemRatingKeys = episodes.map((ep) => String(deps.store.getOrAssignRatingKey(ep.Id)));
-    selectedRatingKey = itemRatingKeys[0] ?? selectedRatingKey;
-  } else if (item.Type === 'Episode' && item.SeriesId) {
-    // Include surrounding episodes in the series so PS5 auto-plays next episode seamlessly
-    try {
-      const episodes = await deps.jellyfin.getEpisodes(item.SeriesId);
-      if (episodes.length > 0) {
-        const allKeys = episodes.map((ep) => String(deps.store.getOrAssignRatingKey(ep.Id)));
-        const idx = allKeys.indexOf(selectedRatingKey);
-        if (idx >= 0) {
-          const start = Math.max(0, idx - 2);
-          const end = Math.min(allKeys.length, idx + 30);
-          itemRatingKeys = allKeys.slice(start, end);
+  if (isLiveId(jfId) || isBiliId(jfId)) {
+    const parsed = isBiliId(jfId) ? parseBiliId(jfId) : null;
+    if (parsed?.kind === 'page') {
+      try {
+        const detail = await deps.bilibili.getVideoDetail(parsed.bvid);
+        if (detail.pages.length > 1) {
+          itemRatingKeys = detail.pages.map((p) =>
+            String(deps.store.getOrAssignRatingKey(makeBiliPageId(detail.bvid, p.cid, p.page))),
+          );
         } else {
           itemRatingKeys = [selectedRatingKey];
         }
-      } else {
+      } catch {
         itemRatingKeys = [selectedRatingKey];
       }
-    } catch {
+    } else {
       itemRatingKeys = [selectedRatingKey];
     }
   } else {
-    itemRatingKeys = [selectedRatingKey];
+    const item = await deps.jellyfin.getItem(jfId);
+    selectedRatingKey = String(deps.store.getOrAssignRatingKey(item.Id));
+
+    if (item.Type === 'Series') {
+      const episodes = await deps.jellyfin.getEpisodes(item.Id);
+      if (episodes.length > 0) {
+        itemRatingKeys = episodes.map((ep) => String(deps.store.getOrAssignRatingKey(ep.Id)));
+        const nextUp = await deps.jellyfin.getNextUpItems(undefined, item.Id, 1);
+        if (nextUp[0]) {
+          selectedRatingKey = String(deps.store.getOrAssignRatingKey(nextUp[0].Id));
+        } else {
+          selectedRatingKey = itemRatingKeys[0];
+        }
+      }
+    } else if (item.Type === 'Season') {
+      const episodes = await deps.jellyfin.getEpisodes(item.SeriesId ?? item.ParentId ?? item.Id, item.Id);
+      itemRatingKeys = episodes.map((ep) => String(deps.store.getOrAssignRatingKey(ep.Id)));
+      selectedRatingKey = itemRatingKeys[0] ?? selectedRatingKey;
+    } else if (item.Type === 'Episode' && item.SeriesId) {
+      // Include surrounding episodes in the series so PS5 auto-plays next episode seamlessly
+      try {
+        const episodes = await deps.jellyfin.getEpisodes(item.SeriesId);
+        if (episodes.length > 0) {
+          const allKeys = episodes.map((ep) => String(deps.store.getOrAssignRatingKey(ep.Id)));
+          const idx = allKeys.indexOf(selectedRatingKey);
+          if (idx >= 0) {
+            const start = Math.max(0, idx - 2);
+            const end = Math.min(allKeys.length, idx + 30);
+            itemRatingKeys = allKeys.slice(start, end);
+          } else {
+            itemRatingKeys = [selectedRatingKey];
+          }
+        } else {
+          itemRatingKeys = [selectedRatingKey];
+        }
+      } catch {
+        itemRatingKeys = [selectedRatingKey];
+      }
+    } else {
+      itemRatingKeys = [selectedRatingKey];
+    }
   }
 
   if (itemRatingKeys.length === 0) {
@@ -169,7 +244,7 @@ export async function handlePlayQueueCreate(
   }
   queues.set(queueId, queue);
 
-  const metadata = await renderPlayQueue(queue, deps);
+  const metadata = await renderPlayQueue(queue, ctx, deps);
   sendPlex(req, res, {
     size: metadata.length,
     identifier: PLEX_LIBRARY_IDENTIFIER,
@@ -188,7 +263,7 @@ export async function handlePlayQueueCreate(
 export async function handlePlayQueueGet(
   req: IncomingMessage,
   res: ServerResponse,
-  _ctx: PlexRequestContext,
+  ctx: PlexRequestContext,
   deps: PlexDeps,
   queueIdStr: string,
 ): Promise<void> {
@@ -197,7 +272,7 @@ export async function handlePlayQueueGet(
     sendHttpError(res, 404, 'PlayQueue not found');
     return;
   }
-  const metadata = await renderPlayQueue(queue, deps);
+  const metadata = await renderPlayQueue(queue, ctx, deps);
   const selectedEntry = queue.items.find((e) => e.playQueueItemID === queue.selectedItemID) ?? queue.items[0];
   sendPlex(req, res, {
     size: metadata.length,

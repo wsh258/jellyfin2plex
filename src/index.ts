@@ -1,5 +1,7 @@
 import http from 'node:http';
 import { handleAdminRequest } from './admin/ui.js';
+import { BilibiliClient } from './bilibili/client.js';
+import { LiveAggregatorClient } from './live/client.js';
 import { loadConfig } from './config.js';
 import { JellyfinClient } from './jellyfin/client.js';
 import { createLogger, setLogLevel } from './logger.js';
@@ -31,6 +33,8 @@ async function main(): Promise<void> {
 
   const store = new Store(config.dataDir);
   const jellyfin = new JellyfinClient(config, store);
+  const bilibili = new BilibiliClient(config, store);
+  const live = new LiveAggregatorClient(config, store);
   const activeSessions = new Map<string, ActiveSessionInfo>();
 
   try {
@@ -40,6 +44,8 @@ async function main(): Promise<void> {
       err: err instanceof Error ? err.message : String(err),
     });
   }
+  await bilibili.initialize();
+  live.initialize();
 
   let dualServer: DualServer | null = null;
 
@@ -55,6 +61,8 @@ async function main(): Promise<void> {
     config,
     store,
     jellyfin,
+    bilibili,
+    live,
     registrar,
     activeSessions,
   };

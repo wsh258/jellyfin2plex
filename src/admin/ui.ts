@@ -1,5 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isLivePlatform } from '../live/ids.js';
+import type { LivePlatform } from '../live/types.js';
 import { isFfmpegAvailable } from '../plex/playback/dashManager.js';
+import { clearStrmProbeCache, getStrmProbeCacheCount } from '../plex/playback/strmProbe.js';
 import type { PlexDeps } from '../plex/types.js';
 import type { GdmResponder } from '../plextv/gdm.js';
 
@@ -167,6 +170,93 @@ function buildHtml(basePath: string, requireToken: boolean): string {
   </div>
 
   <div class="card" style="margin-bottom:16px;">
+    <h2>播放与字幕设置</h2>
+    <div class="row" style="margin-top:0;">
+      <label for="assSubtitleMode" style="font-size:13px;color:var(--muted);white-space:nowrap;">ASS 字幕模式</label>
+      <select id="assSubtitleMode" style="background:#10131c;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 12px;font-size:13px;flex:1;min-width:220px;">
+        <option value="sidecar">免烧录转外挂 SRT 软字幕（推荐，零 CPU，避免 500）</option>
+        <option value="burn">服务端烧录 ASS（保留特效，耗 CPU）</option>
+      </select>
+      <button class="secondary" onclick="savePlaybackSettings()">保存设置</button>
+    </div>
+    <div class="row" style="margin-top:12px;">
+      <span style="font-size:13px;color:var(--muted);">STRM 探测缓存：<b id="strmProbeCount">0</b> 条</span>
+      <button class="secondary" onclick="clearStrmCache()">清空 STRM 探测缓存</button>
+    </div>
+    <div id="settingsMsg" class="msg" style="display:none;"></div>
+  </div>
+
+  <div class="card" style="margin-bottom:16px;">
+    <h2>哔哩哔哩（Web 正常版，非 TV 大会员） <span id="biliBadge" class="badge">未启用</span></h2>
+    <div id="biliInfo" style="margin-bottom:10px;"></div>
+    <div class="row">
+      <button id="btnBiliQr" onclick="startBiliQr()">扫码登录 B 站</button>
+      <button id="btnBiliToggle" class="secondary" onclick="toggleBili()">启用 B 站库</button>
+      <button id="btnBiliLogout" class="secondary" style="display:none;" onclick="logoutBili()">退出登录</button>
+    </div>
+    <div class="row" style="margin-top:12px;">
+      <label for="biliQuality" style="font-size:13px;color:var(--muted);white-space:nowrap;">默认画质偏好</label>
+      <select id="biliQuality" style="background:#10131c;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 12px;font-size:13px;flex:1;min-width:180px;">
+        <option value="120">4K / 最高画质</option>
+        <option value="116">1080P60</option>
+        <option value="112">1080P 高码率</option>
+        <option value="80">1080P 标准</option>
+        <option value="64">720P</option>
+      </select>
+      <button class="secondary" onclick="saveBiliQuality()">保存画质偏好</button>
+    </div>
+    <div id="biliQrBox" class="msg" style="display:none;text-align:center;"></div>
+    <div class="row" style="margin-top:12px;">
+      <input id="biliCookieInput" type="password" placeholder="备用：粘贴网页 Cookie（需包含 SESSDATA=...; bili_jct=...）" />
+      <button class="secondary" onclick="submitBiliCookie()">保存 Cookie</button>
+    </div>
+    <div id="biliMsg" class="msg" style="display:none;"></div>
+  </div>
+
+  <div class="card" style="margin-bottom:16px;">
+    <h2>聚合直播（斗鱼 / 虎牙 / 抖音，SimpleLive） <span id="liveBadge" class="badge">未启用</span></h2>
+    <div id="liveInfo" style="margin-bottom:10px;"></div>
+    <div class="row">
+      <button id="btnLiveToggle" class="secondary" onclick="toggleLive()">启用直播库</button>
+      <button class="secondary" onclick="loadLiveFavorites()">刷新关注状态</button>
+    </div>
+    <div class="row" style="margin-top:12px;">
+      <select id="liveSearchPlatform" style="background:#10131c;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 12px;font-size:13px;">
+        <option value="all">全平台</option>
+        <option value="douyu">斗鱼</option>
+        <option value="huya">虎牙</option>
+        <option value="douyin">抖音</option>
+      </select>
+      <input id="liveSearchInput" type="text" placeholder="搜索主播名或关键词..." />
+      <button class="secondary" onclick="searchLiveRooms()">搜索直播间</button>
+    </div>
+    <div id="liveSearchWrap" style="display:none;margin-top:10px;">
+      <table>
+        <thead><tr><th>平台</th><th>主播</th><th>标题</th><th>人气</th><th>操作</th></tr></thead>
+        <tbody id="liveSearchBody"></tbody>
+      </table>
+    </div>
+    <div class="row" style="margin-top:12px;">
+      <select id="livePlatform" style="background:#10131c;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 12px;font-size:13px;">
+        <option value="douyu">斗鱼</option>
+        <option value="huya">虎牙</option>
+        <option value="douyin">抖音</option>
+      </select>
+      <input id="liveRoomInput" type="text" placeholder="房间号或直播间链接（如 998 或 https://live.douyin.com/...）" />
+      <button onclick="addLiveFavorite()">添加关注</button>
+    </div>
+    <div class="row" style="margin-top:10px;">
+      <input id="liveDouyinCookie" type="password" placeholder="可选：自定义抖音 Cookie（留空则使用默认 ttwid）" />
+      <button class="secondary" onclick="submitDouyinCookie()">保存抖音 Cookie</button>
+    </div>
+    <div id="liveMsg" class="msg" style="display:none;"></div>
+    <table style="margin-top:12px;">
+      <thead><tr><th>平台</th><th>房间号</th><th>主播/备注</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody id="liveFavBody"><tr><td colspan="5" style="color:var(--muted);">暂无关注房间</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="card" style="margin-bottom:16px;">
     <h2>已映射媒体库 (Sections)</h2>
     <table>
       <thead><tr><th>ID</th><th>Plex 名称</th><th>类型</th><th>Jellyfin 原库</th></tr></thead>
@@ -191,6 +281,9 @@ if (adminToken) {
   if (el) el.value = adminToken;
 }
 let pinPollTimer = null;
+let biliPollTimer = null;
+let biliCurrentEnabled = false;
+let liveCurrentEnabled = false;
 
 function headers() {
   const h = { 'Content-Type': 'application/json' };
@@ -261,7 +354,57 @@ async function loadStatus() {
       kv('版本', d.jellyfin.version || '-'),
       kv('映射用户', d.jellyfin.userName || '-'),
       kv('STRM 模式', d.strmMode),
+      kv('ASS 字幕模式', d.assSubtitleMode === 'burn' ? '服务端烧录' : '免烧录外挂 SRT'),
     ].join('');
+
+    const assSel = document.getElementById('assSubtitleMode');
+    if (assSel && d.assSubtitleMode) assSel.value = d.assSubtitleMode;
+    const strmCnt = document.getElementById('strmProbeCount');
+    if (strmCnt) strmCnt.textContent = String(d.strmProbeCount || 0);
+
+    if (d.bilibili) {
+      const b = d.bilibili;
+      biliCurrentEnabled = Boolean(b.enabled);
+      const bq = document.getElementById('biliQuality');
+      if (bq && b.preferQuality) bq.value = String(b.preferQuality);
+      const bb = document.getElementById('biliBadge');
+      if (b.loggedIn) {
+        bb.className = 'badge ok';
+        bb.textContent = '已登录: ' + (b.uname || b.uid || 'OK') + (b.vipLabel ? ' (' + b.vipLabel + ')' : '');
+      } else if (b.enabled) {
+        bb.className = 'badge warn';
+        bb.textContent = '游客模式（画质受限）';
+      } else {
+        bb.className = 'badge';
+        bb.textContent = '未启用';
+      }
+      document.getElementById('biliInfo').innerHTML = [
+        kv('媒体库状态', b.enabled ? ('已启用 (Section ' + (b.sectionId || '-') + ')') : '未启用'),
+        kv('当前账号', b.loggedIn ? ((b.uname || '-') + ' / UID ' + (b.uid || '-')) : '未登录'),
+        kv('权益等级', b.loggedIn ? (b.vipLabel || '普通会员') : '-'),
+      ].join('');
+      document.getElementById('btnBiliToggle').textContent = b.enabled ? '停用 B 站库' : '启用 B 站库';
+      document.getElementById('btnBiliLogout').style.display = b.loggedIn ? 'inline-block' : 'none';
+    }
+
+    if (d.live) {
+      const l = d.live;
+      liveCurrentEnabled = Boolean(l.enabled);
+      const lb = document.getElementById('liveBadge');
+      if (l.enabled) {
+        lb.className = 'badge ok';
+        lb.textContent = '已启用 (关注 ' + (l.favoriteCount || 0) + ')';
+      } else {
+        lb.className = 'badge';
+        lb.textContent = '未启用';
+      }
+      document.getElementById('liveInfo').innerHTML = [
+        kv('媒体库状态', l.enabled ? ('已启用 (Section ' + (l.sectionId || '-') + ')') : '未启用'),
+        kv('关注房间数', String(l.favoriteCount || 0)),
+        kv('抖音 Cookie', l.hasDouyinCookie ? '已自定义' : '默认 ttwid'),
+      ].join('');
+      document.getElementById('btnLiveToggle').textContent = l.enabled ? '停用直播库' : '启用直播库';
+    }
 
     const secBody = document.getElementById('secBody');
     if (d.sections.length === 0) {
@@ -343,7 +486,275 @@ async function postAction(action) {
   }
 }
 
+async function startBiliQr() {
+  try {
+    if (biliPollTimer) { clearInterval(biliPollTimer); biliPollTimer = null; }
+    const res = await fetch(BASE + '/api/bilibili/qr/start', { method: 'POST', headers: headers() });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    const box = document.getElementById('biliQrBox');
+    box.style.display = 'block';
+    box.className = 'msg';
+    box.innerHTML = '<div style="display:inline-block;padding:10px;background:#fff;border-radius:8px;margin-bottom:8px;">' + d.svg + '</div><div>请使用手机 <b>哔哩哔哩 App</b> 扫码登录</div>';
+    biliPollTimer = setInterval(async () => {
+      try {
+        const pr = await fetch(BASE + '/api/bilibili/qr/poll?key=' + encodeURIComponent(d.qrcodeKey), { headers: headers() });
+        const pd = await pr.json();
+        if (pd.status === 'confirmed') {
+          clearInterval(biliPollTimer); biliPollTimer = null;
+          box.style.display = 'none';
+          showMsg('biliMsg', esc(pd.message || 'B 站登录成功！请在 PS5 Plex 刷新即可看到「哔哩哔哩」媒体库。'), 'ok');
+          loadStatus();
+        } else if (pd.status === 'expired' || pd.status === 'error') {
+          clearInterval(biliPollTimer); biliPollTimer = null;
+          showMsg('biliMsg', esc(pd.message || '二维码已失效'), 'err');
+        } else if (pd.status === 'scanned') {
+          showMsg('biliMsg', esc(pd.message || '已扫码，请在手机确认'), '');
+        }
+      } catch (err) {
+        // ignore transient poll glitch
+      }
+    }, 2000);
+  } catch (e) {
+    showMsg('biliMsg', '获取二维码失败：' + esc(e.message), 'err');
+  }
+}
+
+async function submitBiliCookie() {
+  const cookie = document.getElementById('biliCookieInput').value.trim();
+  if (!cookie) return;
+  try {
+    const res = await fetch(BASE + '/api/bilibili/cookie', {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({ cookie }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    document.getElementById('biliCookieInput').value = '';
+    showMsg('biliMsg', 'Cookie 保存并验证成功！', 'ok');
+    loadStatus();
+  } catch (e) {
+    showMsg('biliMsg', '保存失败：' + esc(e.message), 'err');
+  }
+}
+
+async function toggleBili() {
+  try {
+    const res = await fetch(BASE + '/api/bilibili/toggle', {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({ enabled: !biliCurrentEnabled }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    showMsg('biliMsg', esc(d.message || '已更新'), 'ok');
+    loadStatus();
+  } catch (e) {
+    showMsg('biliMsg', '操作失败：' + esc(e.message), 'err');
+  }
+}
+
+async function logoutBili() {
+  try {
+    if (biliPollTimer) { clearInterval(biliPollTimer); biliPollTimer = null; }
+    const res = await fetch(BASE + '/api/bilibili/logout', { method: 'POST', headers: headers() });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    document.getElementById('biliQrBox').style.display = 'none';
+    showMsg('biliMsg', '已退出 B 站账号', 'ok');
+    loadStatus();
+  } catch (e) {
+    showMsg('biliMsg', '退出失败：' + esc(e.message), 'err');
+  }
+}
+
+async function toggleLive() {
+  try {
+    const res = await fetch(BASE + '/api/live/toggle', {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({ enabled: !liveCurrentEnabled }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    showMsg('liveMsg', esc(d.message || '已更新'), 'ok');
+    loadStatus();
+  } catch (e) {
+    showMsg('liveMsg', '操作失败：' + esc(e.message), 'err');
+  }
+}
+
+async function loadLiveFavorites() {
+  try {
+    const res = await fetch(BASE + '/api/live/favorites', { headers: headers() });
+    if (!res.ok) return;
+    const d = await res.json();
+    const body = document.getElementById('liveFavBody');
+    const list = d.favorites || [];
+    if (list.length === 0) {
+      body.innerHTML = '<tr><td colspan="5" style="color:var(--muted);">暂无关注房间</td></tr>';
+      return;
+    }
+    const label = p => p === 'douyu' ? '斗鱼' : p === 'huya' ? '虎牙' : '抖音';
+    body.innerHTML = list.map(f => {
+      const st = f.detail ? (f.detail.status ? '<span class="badge ok">直播中 ' + (f.detail.online || 0) + '</span>' : '<span class="badge">未开播</span>') : '<span class="badge err">获取失败</span>';
+      const name = (f.detail && f.detail.userName) || f.note || f.roomId;
+      return '<tr><td>' + label(f.platform) + '</td><td>' + esc(f.roomId) + '</td><td>' + esc(name) + '</td><td>' + st + '</td><td><button class="secondary" style="padding:4px 8px;font-size:12px;" data-p="' + esc(f.platform) + '" data-r="' + esc(f.roomId) + '" onclick="removeLiveFavorite(this.dataset.p, this.dataset.r)">删除</button></td></tr>';
+    }).join('');
+  } catch (e) {
+    // ignore
+  }
+}
+
+async function addLiveFavorite() {
+  const platform = document.getElementById('livePlatform').value;
+  const input = document.getElementById('liveRoomInput').value.trim();
+  if (!input) return;
+  try {
+    const res = await fetch(BASE + '/api/live/favorites', {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({ platform, input }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    document.getElementById('liveRoomInput').value = '';
+    showMsg('liveMsg', '已关注：' + esc((d.detail && d.detail.userName) || d.favorite.roomId), 'ok');
+    loadStatus();
+    loadLiveFavorites();
+  } catch (e) {
+    showMsg('liveMsg', '添加失败：' + esc(e.message), 'err');
+  }
+}
+
+async function removeLiveFavorite(platform, roomId) {
+  try {
+    const res = await fetch(BASE + '/api/live/favorites?platform=' + encodeURIComponent(platform) + '&roomId=' + encodeURIComponent(roomId), {
+      method: 'DELETE',
+      headers: headers(),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    showMsg('liveMsg', '已删除关注房间', 'ok');
+    loadStatus();
+    loadLiveFavorites();
+  } catch (e) {
+    showMsg('liveMsg', '删除失败：' + esc(e.message), 'err');
+  }
+}
+
+async function submitDouyinCookie() {
+  const cookie = document.getElementById('liveDouyinCookie').value.trim();
+  try {
+    const res = await fetch(BASE + '/api/live/cookie', {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({ cookie }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    document.getElementById('liveDouyinCookie').value = '';
+    showMsg('liveMsg', cookie ? '抖音 Cookie 已保存' : '已重置为默认 ttwid', 'ok');
+    loadStatus();
+  } catch (e) {
+    showMsg('liveMsg', '保存失败：' + esc(e.message), 'err');
+  }
+}
+
+async function savePlaybackSettings() {
+  const mode = document.getElementById('assSubtitleMode').value;
+  try {
+    const res = await fetch(BASE + '/api/settings/playback', {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({ assSubtitleMode: mode }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    showMsg('settingsMsg', esc(d.message || '设置已保存'), 'ok');
+    loadStatus();
+  } catch (e) {
+    showMsg('settingsMsg', '保存失败：' + esc(e.message), 'err');
+  }
+}
+
+async function clearStrmCache() {
+  try {
+    const res = await fetch(BASE + '/api/strm/clear-cache', { method: 'POST', headers: headers() });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    showMsg('settingsMsg', esc(d.message || '已清空 STRM 探测缓存'), 'ok');
+    loadStatus();
+  } catch (e) {
+    showMsg('settingsMsg', '操作失败：' + esc(e.message), 'err');
+  }
+}
+
+async function saveBiliQuality() {
+  const quality = Number(document.getElementById('biliQuality').value);
+  try {
+    const res = await fetch(BASE + '/api/bilibili/quality', {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({ quality }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    showMsg('biliMsg', esc(d.message || '画质偏好已保存'), 'ok');
+    loadStatus();
+  } catch (e) {
+    showMsg('biliMsg', '保存失败：' + esc(e.message), 'err');
+  }
+}
+
+async function searchLiveRooms() {
+  const platform = document.getElementById('liveSearchPlatform').value;
+  const q = document.getElementById('liveSearchInput').value.trim();
+  if (!q) return;
+  const wrap = document.getElementById('liveSearchWrap');
+  const body = document.getElementById('liveSearchBody');
+  wrap.style.display = 'block';
+  body.innerHTML = '<tr><td colspan="5" style="color:var(--muted);">搜索中...</td></tr>';
+  try {
+    const res = await fetch(BASE + '/api/live/search?platform=' + encodeURIComponent(platform) + '&q=' + encodeURIComponent(q), {
+      headers: headers(),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    const list = d.rooms || [];
+    if (list.length === 0) {
+      body.innerHTML = '<tr><td colspan="5" style="color:var(--muted);">未找到相关直播间</td></tr>';
+      return;
+    }
+    const label = p => p === 'douyu' ? '斗鱼' : p === 'huya' ? '虎牙' : '抖音';
+    body.innerHTML = list.map(r =>
+      '<tr><td>' + label(r.platform) + '</td><td>' + esc(r.userName || r.roomId) + '</td><td>' + esc(r.title || '') + '</td><td>' + esc(r.online || 0) + '</td><td><button class="secondary" style="padding:4px 8px;font-size:12px;" data-p="' + esc(r.platform) + '" data-r="' + esc(r.roomId) + '" data-n="' + esc(r.userName || r.roomId) + '" onclick="quickAddLiveFavorite(this.dataset.p, this.dataset.r, this.dataset.n)">关注</button></td></tr>'
+    ).join('');
+  } catch (e) {
+    body.innerHTML = '<tr><td colspan="5" style="color:var(--err);">搜索失败：' + esc(e.message) + '</td></tr>';
+  }
+}
+
+async function quickAddLiveFavorite(platform, roomId, note) {
+  try {
+    const res = await fetch(BASE + '/api/live/favorites', {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({ platform, input: platform + ':' + roomId, note }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    showMsg('liveMsg', '已关注：' + esc((d.detail && d.detail.userName) || note || roomId), 'ok');
+    loadStatus();
+    loadLiveFavorites();
+  } catch (e) {
+    showMsg('liveMsg', '关注失败：' + esc(e.message), 'err');
+  }
+}
+
 loadStatus();
+loadLiveFavorites();
 </script>
 </body>
 </html>`;
@@ -386,6 +797,8 @@ export async function handleAdminRequest(
         serverName: ctx.deps.config.plexServerName,
         plexPort: ctx.deps.config.plexPort,
         strmMode: ctx.deps.config.strmMode,
+        assSubtitleMode: ctx.deps.store.getState().assSubtitleMode ?? ctx.deps.config.assSubtitleMode,
+        strmProbeCount: getStrmProbeCacheCount(ctx.deps.config.dataDir),
         ffmpegAvailable: isFfmpegAvailable(),
         gdmActive: ctx.gdm?.isActive() ?? false,
         realCertLoaded: ctx.hasRealCert(),
@@ -397,6 +810,8 @@ export async function handleAdminRequest(
           userId: user.id,
           userName: user.name,
         },
+        bilibili: ctx.deps.bilibili.getPublicStatus(),
+        live: ctx.deps.live.getPublicStatus(),
         sections: ctx.deps.store.getSections(),
         sessions: Array.from(ctx.deps.activeSessions.values()),
       });
@@ -434,8 +849,137 @@ export async function handleAdminRequest(
 
     if (subPath === '/api/refresh-libraries' && req.method === 'POST') {
       ctx.deps.jellyfin.invalidateCache();
-      const sections = await ctx.deps.jellyfin.refreshSections(true);
+      await ctx.deps.jellyfin.refreshSections(true);
+      ctx.deps.bilibili.syncSection();
+      ctx.deps.live.syncSection();
+      const sections = ctx.deps.store.getSections();
       sendJson(res, 200, { ok: true, message: `已刷新 ${sections.length} 个媒体库`, sections });
+      return true;
+    }
+
+    if (subPath === '/api/bilibili/qr/start' && req.method === 'POST') {
+      const qr = await ctx.deps.bilibili.startQrLogin();
+      sendJson(res, 200, qr);
+      return true;
+    }
+
+    if (subPath === '/api/bilibili/qr/poll' && req.method === 'GET') {
+      const key = url.searchParams.get('key') ?? '';
+      const result = await ctx.deps.bilibili.pollQrLogin(key);
+      if (result.status === 'confirmed') {
+        void ctx.deps.registrar.publishNow().catch(() => {});
+      }
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (subPath === '/api/bilibili/cookie' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const user = await ctx.deps.bilibili.setManualCookie(String(body.cookie ?? ''));
+      void ctx.deps.registrar.publishNow().catch(() => {});
+      sendJson(res, 200, { ok: true, user });
+      return true;
+    }
+
+    if (subPath === '/api/bilibili/toggle' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const enabled = Boolean(body.enabled);
+      const user = ctx.deps.bilibili.setEnabled(enabled);
+      void ctx.deps.registrar.publishNow().catch(() => {});
+      sendJson(res, 200, { ok: true, message: enabled ? '已启用哔哩哔哩媒体库' : '已停用哔哩哔哩媒体库', user });
+      return true;
+    }
+
+    if (subPath === '/api/bilibili/logout' && req.method === 'POST') {
+      const user = ctx.deps.bilibili.logout();
+      void ctx.deps.registrar.publishNow().catch(() => {});
+      sendJson(res, 200, { ok: true, user });
+      return true;
+    }
+
+    if (subPath === '/api/live/toggle' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const enabled = Boolean(body.enabled);
+      const live = ctx.deps.live.setEnabled(enabled);
+      void ctx.deps.registrar.publishNow().catch(() => {});
+      sendJson(res, 200, { ok: true, message: enabled ? '已启用聚合直播媒体库' : '已停用聚合直播媒体库', live });
+      return true;
+    }
+
+    if (subPath === '/api/live/favorites' && req.method === 'GET') {
+      const favorites = await ctx.deps.live.getLiveFavoritesWithStatus();
+      sendJson(res, 200, { ok: true, favorites });
+      return true;
+    }
+
+    if (subPath === '/api/live/favorites' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const rawPlatform = String(body.platform ?? '').trim().toLowerCase();
+      const fallback: LivePlatform | undefined = isLivePlatform(rawPlatform) ? rawPlatform : undefined;
+      const input = String(body.input ?? body.roomId ?? '').trim();
+      const note = body.note ? String(body.note) : undefined;
+      const added = await ctx.deps.live.addFavorite(input, fallback, note);
+      void ctx.deps.registrar.publishNow().catch(() => {});
+      sendJson(res, 200, { ok: true, ...added });
+      return true;
+    }
+
+    if (subPath === '/api/live/favorites' && req.method === 'DELETE') {
+      const rawPlatform = (url.searchParams.get('platform') ?? '').trim().toLowerCase();
+      const roomId = (url.searchParams.get('roomId') ?? '').trim();
+      if (!isLivePlatform(rawPlatform) || !roomId) {
+        sendJson(res, 400, { error: 'Invalid platform or roomId' });
+        return true;
+      }
+      const removed = ctx.deps.live.removeFavorite(rawPlatform, roomId);
+      void ctx.deps.registrar.publishNow().catch(() => {});
+      sendJson(res, 200, { ok: removed });
+      return true;
+    }
+
+    if (subPath === '/api/settings/playback' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const mode = String(body.assSubtitleMode ?? '').trim().toLowerCase() === 'burn' ? 'burn' : 'sidecar';
+      ctx.deps.store.updateState({ assSubtitleMode: mode });
+      sendJson(res, 200, {
+        ok: true,
+        assSubtitleMode: mode,
+        message: mode === 'burn' ? '已切换为服务端烧录 ASS' : '已切换为免烧录外挂 SRT 软字幕',
+      });
+      return true;
+    }
+
+    if (subPath === '/api/strm/clear-cache' && req.method === 'POST') {
+      clearStrmProbeCache(ctx.deps.config.dataDir);
+      sendJson(res, 200, { ok: true, message: '已清空 STRM 探测缓存', strmProbeCount: 0 });
+      return true;
+    }
+
+    if (subPath === '/api/bilibili/quality' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const quality = Number(body.quality);
+      const user = ctx.deps.bilibili.setPreferredQuality(quality);
+      sendJson(res, 200, { ok: true, message: 'B 站默认画质偏好已保存', user });
+      return true;
+    }
+
+    if (subPath === '/api/live/search' && req.method === 'GET') {
+      const rawPlatform = (url.searchParams.get('platform') ?? 'all').trim().toLowerCase();
+      const platform: LivePlatform | 'all' = isLivePlatform(rawPlatform) ? rawPlatform : 'all';
+      const q = (url.searchParams.get('q') ?? url.searchParams.get('keyword') ?? '').trim();
+      if (!q) {
+        sendJson(res, 200, { ok: true, rooms: [] });
+        return true;
+      }
+      const rooms = await ctx.deps.live.searchByPlatform(platform, q, 24);
+      sendJson(res, 200, { ok: true, rooms });
+      return true;
+    }
+
+    if (subPath === '/api/live/cookie' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const live = ctx.deps.live.setDouyinCookie(String(body.cookie ?? ''));
+      sendJson(res, 200, { ok: true, live });
       return true;
     }
 

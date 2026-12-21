@@ -73,10 +73,15 @@ docker compose up -d --build
 | `ADVERTISE_IP` | 自动探测 | 上报给 `plex.tv` 的局域网 IP（多网卡或 Bridge 模式建议填写） |
 | `ADVERTISE_PORT` | 同 `PLEX_PORT` | 上报给 `plex.tv` 的端口 |
 | `PLEX_CLAIM` | 空 | 首次启动自动认领用的 `claim-xxxx`（4 分钟有效） |
-| `STRM_MODE` | `jellyfin` | `.strm` 远程文件播放方式：`jellyfin` / `proxy` / `redirect` |
+| `STRM_MODE` | `jellyfin` | `.strm` 远程文件播放方式：`jellyfin` / `proxy` / `redirect`（未探测 `.strm` 自动本地 `ffprobe` 与直链转封装） |
+| `ASS_SUBTITLE_MODE` | `sidecar` | ASS 字幕处理方式：`sidecar`（免烧录转外挂 SRT，推荐）/ `burn`（服务端烧录） |
 | `ENABLE_PLEX_TV` | `true` | 是否启用 `plex.tv` 注册、PubSub 在线状态和证书申请 |
 | `ENABLE_GDM` | `true` | 是否启用 UDP `32414` 局域网发现 |
 | `ALLOW_UNAUTHENTICATED_LAN` | `false` | 是否允许局域网免 Token 访问（仅调试用） |
+| `ENABLE_BILIBILI` | `false` | 是否启用哔哩哔哩（Web 正常版）虚拟媒体库（亦可在管理面板扫码登录后启用） |
+| `BILIBILI_SECTION_NAME` | `哔哩哔哩` | 哔哩哔哩虚拟媒体库在 Plex 中的显示名称 |
+| `ENABLE_LIVE` | `false` | 是否启用聚合直播（斗鱼 / 虎牙 / 抖音）虚拟媒体库 |
+| `LIVE_SECTION_NAME` | `聚合直播` | 聚合直播虚拟媒体库在 Plex 中的显示名称 |
 | `ADMIN_TOKEN` | 空 | 可选管理面板访问密码 |
 | `LOG_LEVEL` | `info` | 日志级别：`debug` / `info` / `warn` / `error` |
 

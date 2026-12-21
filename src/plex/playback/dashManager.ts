@@ -38,14 +38,27 @@ export function buildSplitDashMpd(params: {
   width: number;
   height: number;
   videoCodec: string;
+  videoBitDepth?: number;
   audioCodec: string;
   audioChannels: number;
   audioSampleRate: number;
   videoBitrateBps: number;
   audioBitrateBps: number;
+  hasAudio?: boolean;
 }): string {
   const dur = formatIsoDuration(params.durationMs);
-  const vCodecStr = params.videoCodec === 'hevc' ? 'hvc1.1.6.L120.90' : 'avc1.640028';
+  let vCodecStr = 'avc1.640028';
+  if (params.videoCodec === 'hevc') {
+    const is10Bit = (params.videoBitDepth ?? 8) >= 10;
+    const is4k = params.width > 1920 || params.height > 1080;
+    vCodecStr = is10Bit
+      ? is4k
+        ? 'hvc1.2.4.L153.B0'
+        : 'hvc1.2.4.L120.B0'
+      : is4k
+        ? 'hvc1.1.6.L153.90'
+        : 'hvc1.1.6.L120.90';
+  }
   const aCodecStr =
     params.audioCodec === 'ac3'
       ? 'ac-3'
@@ -54,6 +67,16 @@ export function buildSplitDashMpd(params: {
         : params.audioCodec === 'opus'
           ? 'opus'
           : 'mp4a.40.2';
+
+  const audioSet =
+    params.hasAudio === false
+      ? ''
+      : `\n\t\t<AdaptationSet segmentAlignment="true" contentType="audio">
+\t\t\t<SegmentTemplate timescale="1" duration="${params.segmentDurationSec}" initialization="session/${params.sessionId}/$RepresentationID$/header" media="session/${params.sessionId}/$RepresentationID$/$Number$.m4s" startNumber="1" />
+\t\t\t<Representation id="1" mimeType="audio/mp4" codecs="${aCodecStr}" bandwidth="${params.audioBitrateBps}" audioSamplingRate="${params.audioSampleRate}">
+\t\t\t\t<AudioChannelConfiguration schemeIdUri="urn:mpeg:dash:23003:3:audio_channel_configuration:2011" value="${params.audioChannels}" />
+\t\t\t</Representation>
+\t\t</AdaptationSet>`;
 
   return `<?xml version="1.0" encoding="utf-8"?>
 <MPD xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -68,13 +91,7 @@ export function buildSplitDashMpd(params: {
 		<AdaptationSet segmentAlignment="true" contentType="video">
 			<SegmentTemplate timescale="1" duration="${params.segmentDurationSec}" initialization="session/${params.sessionId}/$RepresentationID$/header" media="session/${params.sessionId}/$RepresentationID$/$Number$.m4s" startNumber="1" />
 			<Representation id="0" mimeType="video/mp4" codecs="${vCodecStr}" bandwidth="${params.videoBitrateBps}" width="${params.width}" height="${params.height}" />
-		</AdaptationSet>
-		<AdaptationSet segmentAlignment="true" contentType="audio">
-			<SegmentTemplate timescale="1" duration="${params.segmentDurationSec}" initialization="session/${params.sessionId}/$RepresentationID$/header" media="session/${params.sessionId}/$RepresentationID$/$Number$.m4s" startNumber="1" />
-			<Representation id="1" mimeType="audio/mp4" codecs="${aCodecStr}" bandwidth="${params.audioBitrateBps}" audioSamplingRate="${params.audioSampleRate}">
-				<AudioChannelConfiguration schemeIdUri="urn:mpeg:dash:23003:3:audio_channel_configuration:2011" value="${params.audioChannels}" />
-			</Representation>
-		</AdaptationSet>
+		</AdaptationSet>${audioSet}
 	</Period>
 </MPD>
 `;
@@ -113,9 +130,12 @@ export interface DashSessionOptions {
   sessionId: string;
   signature: string;
   buildInputUrl: (startSec: number) => string;
+  inputHeaders?: Record<string, string>;
+  hasAudio?: boolean;
   serverSideSeek: boolean;
   copyVideo: boolean;
   copyAudio: boolean;
+  videoCodec?: string;
   useAacBsf?: boolean;
   targetAudioCodec: string;
   audioChannels: number;
@@ -136,6 +156,7 @@ interface DashSession {
   generation: number;
   lastAccess: number;
   lastRestartAt: number;
+  stopping: boolean;
   exited: boolean;
   restarting: Promise<void> | null;
   fallbackMainUrl?: string; // used when ffmpeg is absent
@@ -147,6 +168,7 @@ const SESSION_IDLE_MS = 3 * 60 * 1000;
 export class DashManager {
   private readonly rootDir: string;
   private readonly sessions = new Map<string, DashSession>();
+  private dirSeq = 0;
   private cleanupTimer: NodeJS.Timeout | null = null;
 
   constructor(rootDir: string) {
@@ -174,29 +196,74 @@ export class DashManager {
   }
 
   private spawnFfmpeg(session: DashSession, startSec: number): void {
-    this.killProc(session.proc);
+    const oldProc = session.proc;
+    session.proc = null;
+    session.generation++;
+    const myGen = session.generation;
+    session.exited = false;
+    session.lastRestartAt = Date.now();
+
+    this.killProc(oldProc);
     this.removeDir(session.dir);
     fs.mkdirSync(path.join(session.dir, '0'), { recursive: true });
     fs.mkdirSync(path.join(session.dir, '1'), { recursive: true });
 
     const { options } = session;
     const inputUrl = options.buildInputUrl(startSec);
-    const args: string[] = ['-hide_banner', '-loglevel', 'warning', '-y'];
+    const args: string[] = ['-hide_banner', '-loglevel', 'warning', '-y', '-fflags', '+genpts'];
+
+    if (inputUrl.startsWith('http://') || inputUrl.startsWith('https://')) {
+      if (options.inputHeaders) {
+        const headerLines: string[] = [];
+        for (const [k, v] of Object.entries(options.inputHeaders)) {
+          if (!v) continue;
+          if (k.toLowerCase() === 'user-agent') {
+            args.push('-user_agent', v);
+          } else {
+            headerLines.push(`${k}: ${v}`);
+          }
+        }
+        if (headerLines.length > 0) {
+          args.push('-headers', `${headerLines.join('\r\n')}\r\n`);
+        }
+      }
+      args.push(
+        '-reconnect',
+        '1',
+        '-reconnect_streamed',
+        '1',
+        '-reconnect_delay_max',
+        '3',
+        '-rw_timeout',
+        '15000000',
+        '-analyzeduration',
+        '5000000',
+        '-probesize',
+        '10000000',
+      );
+    }
 
     if (!options.serverSideSeek && startSec > 0) {
       args.push('-ss', String(startSec));
     }
     args.push('-i', inputUrl);
 
+    const hasAudio = options.hasAudio !== false;
     const audioMap =
       !options.serverSideSeek && options.audioRelativeIndex !== undefined && options.audioRelativeIndex >= 0
         ? `0:a:${options.audioRelativeIndex}?`
         : '0:a:0?';
-    args.push('-map', '0:v:0', '-map', audioMap);
+    if (hasAudio) {
+      args.push('-map', '0:v:0', '-map', audioMap);
+    } else {
+      args.push('-map', '0:v:0');
+    }
 
     if (options.copyVideo) {
       args.push('-c:v', 'copy');
-      if (options.useAacBsf) {
+      if ((options.videoCodec ?? '').toLowerCase() === 'hevc') {
+        args.push('-tag:v', 'hvc1');
+      } else if (options.useAacBsf) {
         args.push('-tag:v', 'avc1');
       }
     } else {
@@ -226,20 +293,28 @@ export class DashManager {
       }
     }
 
-    if (options.copyAudio) {
-      args.push('-c:a', 'copy');
-      if (options.useAacBsf) {
-        args.push('-tag:a', 'mp4a', '-bsf:a', 'aac_adtstoasc');
+    if (hasAudio) {
+      if (options.copyAudio) {
+        args.push('-c:a', 'copy');
+        if (options.useAacBsf) {
+          args.push('-tag:a', 'mp4a', '-bsf:a', 'aac_adtstoasc');
+        }
+      } else {
+        args.push(
+          '-c:a',
+          'aac',
+          '-ac',
+          String(Math.min(options.audioChannels || 2, 6)),
+          '-ar',
+          '48000',
+          '-b:a',
+          options.audioChannels >= 6 ? '384k' : '192k',
+        );
       }
-    } else {
-      args.push(
-        '-c:a',
-        'aac',
-        '-ac',
-        String(Math.min(options.audioChannels || 2, 6)),
-        '-b:a',
-        options.audioChannels >= 6 ? '384k' : '192k',
-      );
+    }
+
+    if (!options.serverSideSeek && startSec > 0) {
+      args.push('-output_ts_offset', String(startSec));
     }
 
     args.push(
@@ -256,7 +331,7 @@ export class DashManager {
       '-media_seg_name',
       '$RepresentationID$/$Number$.m4s',
       '-adaptation_sets',
-      'id=0,streams=v id=1,streams=a',
+      hasAudio ? 'id=0,streams=v id=1,streams=a' : 'id=0,streams=v',
       path.join(session.dir, 'manifest.mpd'),
     );
 
@@ -267,17 +342,14 @@ export class DashManager {
       copyAudio: options.copyAudio,
       useAacBsf: Boolean(options.useAacBsf),
       startSec,
-      gen: session.generation + 1,
+      gen: myGen,
     });
 
-    session.generation++;
-    session.exited = false;
-    session.lastRestartAt = Date.now();
-    const myGen = session.generation;
     const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
     session.proc = proc;
 
     proc.stderr?.on('data', (chunk: Buffer) => {
+      if (session.stopping || session.generation !== myGen) return;
       const msg = chunk.toString('utf8').trim();
       if (msg) {
         log.warn('ffmpeg stderr', { sessionId: session.id, gen: myGen, msg: msg.slice(0, 400) });
@@ -293,7 +365,9 @@ export class DashManager {
       if (session.generation === myGen) {
         session.exited = true;
       }
-      log.warn('ffmpeg spawn error', { sessionId: session.id, gen: myGen, err: err.message });
+      if (!session.stopping) {
+        log.warn('ffmpeg spawn error', { sessionId: session.id, gen: myGen, err: err.message });
+      }
     });
   }
 
@@ -324,7 +398,7 @@ export class DashManager {
         }
       }
       // Make sure session wasn't stopped while awaiting cleanup
-      if (this.sessions.get(session.id) !== session) return;
+      if (this.sessions.get(session.id) !== session || session.stopping) return;
       this.spawnFfmpeg(session, startSec);
     };
 
@@ -345,7 +419,7 @@ export class DashManager {
     }
 
     this.stopSession(id);
-    const dir = path.join(this.rootDir, id);
+    const dir = path.join(this.rootDir, `${id}-${++this.dirSeq}`);
     const baseSegNum = Math.floor(options.startSec / options.segmentDurationSec) + 1;
     const session: DashSession = {
       id,
@@ -356,6 +430,7 @@ export class DashManager {
       generation: 0,
       lastAccess: Date.now(),
       lastRestartAt: 0,
+      stopping: false,
       exited: false,
       restarting: null,
     };
@@ -386,6 +461,7 @@ export class DashManager {
       generation: 0,
       lastAccess: Date.now(),
       lastRestartAt: 0,
+      stopping: false,
       exited: true,
       restarting: null,
       fallbackMainUrl,
@@ -414,13 +490,21 @@ export class DashManager {
   async waitForInit(sessionId: string, repId: string, timeoutMs = 25_000): Promise<string | null> {
     const id = sanitizeSessionId(sessionId);
     const s = this.sessions.get(id);
-    if (!s || s.fallbackMainUrl) return null;
+    if (!s || s.fallbackMainUrl || s.stopping) return null;
     s.lastAccess = Date.now();
-    if (s.restarting) {
-      await s.restarting;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (s.restarting) {
+        await s.restarting;
+      }
+      if (this.sessions.get(id) !== s || s.stopping) return null;
+      const startGen = s.generation;
+      const target = path.join(s.dir, repId, 'header');
+      const found = await this.waitForStableFile(s, target, timeoutMs);
+      if (found) return found;
+      if (this.sessions.get(id) !== s || s.stopping) return null;
+      if (s.generation === startGen && !s.restarting) return null;
     }
-    const target = path.join(s.dir, repId, 'header');
-    return this.waitForStableFile(s, target, timeoutMs);
+    return null;
   }
 
   async waitForSegment(
@@ -461,14 +545,36 @@ export class DashManager {
 
     if (localNum < 1) localNum = 1;
     const target = path.join(s.dir, repId, `${localNum}.m4s`);
-    return this.waitForStableFile(s, target, timeoutMs);
+    const found = await this.waitForStableFile(s, target, timeoutMs);
+    if (found && !s.stopping) {
+      this.pruneOldSegments(path.join(s.dir, repId), localNum);
+    }
+    return found;
+  }
+
+  private pruneOldSegments(repDir: string, currentLocalNum: number): void {
+    const minKeep = currentLocalNum - 8;
+    if (minKeep <= 1) return;
+    void fs.promises
+      .readdir(repDir)
+      .then((files) => {
+        for (const f of files) {
+          const m = f.match(/^(\d+)\.m4s$/);
+          if (!m) continue;
+          const idx = Number.parseInt(m[1], 10);
+          if (idx < minKeep) {
+            void fs.promises.unlink(path.join(repDir, f)).catch(() => {});
+          }
+        }
+      })
+      .catch(() => {});
   }
 
   private async waitForStableFile(session: DashSession, filePath: string, timeoutMs: number): Promise<string | null> {
     const deadline = Date.now() + timeoutMs;
     const startGen = session.generation;
     while (Date.now() < deadline) {
-      if (this.sessions.get(session.id) !== session) return null;
+      if (this.sessions.get(session.id) !== session || session.stopping) return null;
       // If a concurrent restart bumped generation, stop waiting on the stale path
       if (session.generation !== startGen) {
         return null;
@@ -497,12 +603,42 @@ export class DashManager {
     const id = sanitizeSessionId(sessionId);
     const s = this.sessions.get(id);
     if (!s) return;
+    s.stopping = true;
+    s.generation++;
     this.sessions.delete(id);
-    this.killProc(s.proc);
     if (s.options.onStop) {
       void Promise.resolve(s.options.onStop()).catch(() => {});
     }
-    if (s.dir) this.removeDir(s.dir);
+    const proc = s.proc;
+    s.proc = null;
+    if (proc && proc.exitCode === null && !proc.killed) {
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        clearTimeout(killTimer);
+        if (s.dir) this.removeDir(s.dir);
+      };
+      const killTimer = setTimeout(() => {
+        if (proc.exitCode === null) {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+        cleanup();
+      }, 1500);
+      killTimer.unref?.();
+      proc.once('exit', cleanup);
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        cleanup();
+      }
+    } else {
+      if (s.dir) this.removeDir(s.dir);
+    }
   }
 
   private cleanupIdle(): void {
