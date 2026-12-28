@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import type { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -16,6 +17,7 @@ import { cleanSubtitleText } from '../src/plex/routes/playback.js';
 import { createPlexHandler } from '../src/plex/router.js';
 import type { PlexDeps } from '../src/plex/types.js';
 import { PlexTvError } from '../src/plextv/client.js';
+import { GdmResponder } from '../src/plextv/gdm.js';
 import { PlexRegistrar } from '../src/plextv/registrar.js';
 import { Store } from '../src/store.js';
 
@@ -286,4 +288,20 @@ test('carrier-grade NAT addresses are not the LAN', (t) => {
     assert.equal(isPrivateIp(address), false, address);
   }
   assert.equal(makeFixture(t).context({}, '100.64.0.1').authenticated, false);
+});
+
+test('GDM answers only LAN addresses', (t) => {
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'warn', () => {});
+  const gdm = new GdmResponder({ name: 'n', port: 32400, machineIdentifier: 'm', version: '1' });
+  gdm.start();
+  t.after(() => gdm.stop());
+  const socket = (gdm as unknown as { socket: EventEmitter & { send: () => void } }).socket;
+  const send = t.mock.method(socket, 'send', () => {});
+  const search = (address: string) =>
+    socket.emit('message', Buffer.from('M-SEARCH * HTTP/1.1\r\n\r\n'), { address, port: 5000 });
+  for (const address of ['8.8.8.8', '203.0.113.9', '100.64.0.1', '172.32.0.1']) search(address);
+  assert.equal(send.mock.callCount(), 0);
+  search('192.168.1.50');
+  assert.equal(send.mock.callCount(), 1);
 });

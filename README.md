@@ -35,7 +35,7 @@ This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex
   - Claim the server with a one-click **OAuth PIN login** in the admin panel, or automatically on first start via the `PLEX_CLAIM` environment variable;
   - Automatically requests and hot-reloads an officially issued `*.plex.direct` TLS certificate;
   - Keeps a PubSub SSE heartbeat connection open (so the PS5 and official clients consistently show the server as online) and publishes the LAN address automatically.
-- **GDM LAN auto-discovery**: listens for and answers UDP `32414` broadcasts, so no manual configuration is needed.
+- **GDM LAN auto-discovery**: listens for and answers UDP `32414` broadcasts from LAN addresses, so no manual configuration is needed.
 - **Smart library mapping and security isolation**:
   - Jellyfin **mixed-content libraries** (no `CollectionType`, containing both movies and shows) are automatically split into separate Plex **movie** and **TV show** libraries;
   - Global search across Jellyfin libraries;

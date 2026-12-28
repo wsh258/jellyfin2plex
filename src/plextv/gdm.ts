@@ -1,4 +1,5 @@
 import dgram from 'node:dgram';
+import { isPrivateIp } from '../config.js';
 import { createLogger } from '../logger.js';
 
 const log = createLogger('gdm');
@@ -41,6 +42,9 @@ export class GdmResponder {
     sock.on('message', (msg, rinfo) => {
       const text = msg.toString('utf8');
       if (!text.startsWith('M-SEARCH * HTTP/1.')) return;
+      // Discovery is for the LAN. The reply is many times larger than the request, and the source address
+      // of a datagram can be forged, so answering anybody would let it be aimed at a third party.
+      if (!isPrivateIp(rinfo.address)) return;
       const updatedAt = Math.floor(Date.now() / 1000);
       const reply = [
         'HTTP/1.0 200 OK',
