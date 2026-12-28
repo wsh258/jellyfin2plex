@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { safeDecodeURIComponent } from '../../net/requestTarget.js';
 import type { PlexRequestContext } from '../auth.js';
 import { mapJellyfinItemToPlex } from '../mapper.js';
 import { classifyClient } from '../playback/decision.js';
@@ -27,7 +28,7 @@ const queues = new Map<number, PlayQueue>();
 
 function extractRatingKeyFromUri(uri: string): string | null {
   if (!uri) return null;
-  const decoded = decodeURIComponent(uri);
+  const decoded = safeDecodeURIComponent(uri);
   const m = decoded.match(/\/library\/metadata\/(\d+|[0-9a-f]{32})/i);
   if (m) return m[1];
   const m2 = decoded.match(/metadata\/(\d+|[0-9a-f]{32})/i);

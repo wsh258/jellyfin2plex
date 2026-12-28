@@ -55,11 +55,17 @@ export class GdmResponder {
         '',
       ].join('\r\n');
       const buf = Buffer.from(reply, 'utf8');
-      sock.send(buf, rinfo.port, rinfo.address, (err) => {
+      const onSendError = (err: Error | null) => {
         if (err) {
           log.debug('Failed to send GDM reply', { to: rinfo.address, err: err.message });
         }
-      });
+      };
+      try {
+        // Throws synchronously for a datagram claiming source port 0.
+        sock.send(buf, rinfo.port, rinfo.address, onSendError);
+      } catch (err) {
+        onSendError(err as Error);
+      }
     });
 
     sock.bind(GDM_PORT, '0.0.0.0', () => {

@@ -90,7 +90,7 @@ export class PlexRegistrar {
       onCertUpdated: (certPem, keyPem, hash) => {
         options.onCertUpdated(certPem, keyPem, hash);
         // Immediately re-publish with httpsEnabled=true once real cert arrives
-        void this.publishNow();
+        this.inBackground(this.publishNow());
       },
     });
 
@@ -108,11 +108,18 @@ export class PlexRegistrar {
       onCommand: (cmd) => {
         if (cmd === 'refreshCertificate') {
           const tok = this.store.getState().plexToken;
-          if (tok) void this.certManager.ensureCertificate(tok, true);
+          if (tok) this.inBackground(this.certManager.ensureCertificate(tok, true));
         } else if (cmd === 'notifySharingChange' || cmd === 'notifyHomeChange') {
-          void this.syncSharedTokens();
+          this.inBackground(this.syncSharedTokens());
         }
       },
+    });
+  }
+
+  /** Runs a task nobody awaits (timers, callbacks); an unhandled rejection would end the process. */
+  private inBackground(task: Promise<unknown>): void {
+    task.catch((err) => {
+      log.warn('Background plex.tv task failed', { err: err instanceof Error ? err.message : String(err) });
     });
   }
 
@@ -170,10 +177,10 @@ export class PlexRegistrar {
 
     this.publishTimer = setInterval(() => {
       if (this.store.getState().claimed) {
-        void this.publishNow();
-        void this.syncSharedTokens();
+        this.inBackground(this.publishNow());
+        this.inBackground(this.syncSharedTokens());
         const tok = this.store.getState().plexToken;
-        if (tok) void this.certManager.ensureCertificate(tok, false);
+        if (tok) this.inBackground(this.certManager.ensureCertificate(tok, false));
       }
     }, PUBLISH_INTERVAL_MS);
     this.publishTimer.unref?.();
@@ -334,7 +341,7 @@ export class PlexRegistrar {
     const tok = this.store.getState().plexToken;
     if (tok) {
       // Request plex.direct cert in background so claim returns fast
-      void this.certManager.ensureCertificate(tok, forceCertificate);
+      this.inBackground(this.certManager.ensureCertificate(tok, forceCertificate));
     }
   }
 

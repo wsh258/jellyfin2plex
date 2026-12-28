@@ -2,6 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AssSubtitleMode } from './config.js';
+import { createLogger } from './logger.js';
+
+const log = createLogger('store');
 
 export interface PersistentState {
   machineIdentifier: string;
@@ -355,7 +358,13 @@ export class Store {
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
       if (this.idMapDirty) {
-        this.flushIdMap();
+        try {
+          this.flushIdMap();
+        } catch (err) {
+          // Thrown from a timer this would end the process. The next change or shutdown retries.
+          this.idMapDirty = true;
+          log.error('Failed to save the ID map', { err: err instanceof Error ? err.message : String(err) });
+        }
       }
     }, 300);
     this.saveTimer.unref?.();

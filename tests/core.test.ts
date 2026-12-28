@@ -4,11 +4,13 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { test, type TestContext } from 'node:test';
 import { ADMIN_TOKEN_FILE, resolveAdminToken } from '../src/admin/token.js';
-import { handleAdminRequest, type AdminContext } from '../src/admin/ui.js';
+import { createAdminHandler, handleAdminRequest, type AdminContext } from '../src/admin/ui.js';
 import { loadConfig } from '../src/config.js';
 import { DualServer } from '../src/net/dualServer.js';
 import { authenticateRequest, buildPlexContext } from '../src/plex/auth.js';
@@ -35,6 +37,7 @@ import { createPlexHandler } from '../src/plex/router.js';
 import { marshalPlex, sendPlex, setPlexCorsHeaders } from '../src/plex/serializer.js';
 import { parseAccessTokensXml } from '../src/plextv/client.js';
 import { generatePlexDirectCsr, generateSelfSignedCert } from '../src/plextv/csr.js';
+import { GdmResponder } from '../src/plextv/gdm.js';
 import { PubsubPresence } from '../src/plextv/pubsub.js';
 import { PlexRegistrar } from '../src/plextv/registrar.js';
 import type { PlexDeps } from '../src/plex/types.js';
@@ -1512,4 +1515,150 @@ test('DASH and local HLS URLs carry the random session component', async (t) => 
   assert.equal((await control('ping')).status, 200);
   assert.equal((await control('stop')).status, 200);
   assert.equal((await get(segment)).status, 404);
+});
+
+/** Sends bytes exactly as given and returns everything received until the server closes the connection. */
+function rawExchange(port: number, payload: string, secure = false): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = secure
+      ? tls.connect({ port, host: '127.0.0.1', rejectUnauthorized: false }, () => socket.write(payload, 'latin1'))
+      : net.connect(port, '127.0.0.1', () => socket.write(payload, 'latin1'));
+    let received = '';
+    socket.setTimeout(5000, () => socket.destroy(new Error('no response')));
+    socket.on('data', (chunk) => (received += chunk));
+    socket.on('error', reject);
+    socket.on('close', () => resolve(received));
+  });
+}
+
+const rawRequest = (target: string, host = 'localhost', method = 'GET', headers = '') =>
+  `${method} ${target} HTTP/1.1\r\nHost: ${host}\r\n${headers}Connection: close\r\n\r\n`;
+
+const statusOf = (response: string) => Number(response.split(' ')[1]);
+
+const MALFORMED_REQUESTS = [
+  rawRequest('/identity', 'bad host'),
+  rawRequest('/identity', '['),
+  rawRequest('/identity', 'localhost:port'),
+  rawRequest('/identity', 'user@localhost'),
+  rawRequest('/identity', 'localhost/path'),
+  rawRequest('/identity', ''),
+  rawRequest('/%'),
+  rawRequest('/%zz'),
+  rawRequest('/identity?x=%E0%A4'),
+  rawRequest('http://['),
+  rawRequest('identity'),
+  rawRequest('*'),
+  rawRequest('/', 'bad host', 'OPTIONS'),
+  // Refused by Node's HTTP parser rather than by us.
+  'GET /a b HTTP/1.1\r\nHost: localhost\r\n\r\n',
+  'nonsense\r\n\r\n',
+];
+
+test('malformed requests get 400 on the admin port, which keeps serving', async (t) => {
+  const { deps } = makeClaimFixture(t);
+  const ctx: AdminContext = { deps, hasRealCert: () => false, adminToken: ADMIN_TEST_TOKEN };
+  const port = await listenOnLoopback(t, createAdminHandler(ctx));
+  t.mock.method(console, 'error', () => {});
+
+  for (const request of MALFORMED_REQUESTS) {
+    assert.equal(statusOf(await rawExchange(port, request)), 400, JSON.stringify(request));
+  }
+  // Targets that once threw are now ordinary paths.
+  for (const target of ['//', '/', 'http://elsewhere.invalid/', '/index.html']) {
+    assert.equal(statusOf(await rawExchange(port, rawRequest(target))), 200, target);
+  }
+  assert.equal(statusOf(await rawExchange(port, rawRequest('//elsewhere.invalid/index.html'))), 404);
+  assert.equal(statusOf(await rawExchange(port, rawRequest('*', 'localhost', 'OPTIONS'))), 200);
+});
+
+test('a rejected admin request is answered and logged without its query', async (t) => {
+  const { deps } = makeClaimFixture(t);
+  const ctx = {
+    deps,
+    hasRealCert: () => false,
+    get adminToken(): string {
+      throw new Error('boom');
+    },
+  };
+  const handler = createAdminHandler(ctx);
+  const port = await listenOnLoopback(t, handler);
+  const startedPort = await listenOnLoopback(t, (req, res) => {
+    res.writeHead(200, { 'Content-Length': '100' });
+    res.flushHeaders();
+    handler(req, res);
+  });
+  const logged: string[] = [];
+  t.mock.method(console, 'error', (line: string) => void logged.push(line));
+
+  assert.equal(statusOf(await rawExchange(port, rawRequest('/api/status?token=secret-value'))), 500);
+  // Headers already sent: the connection is dropped.
+  const partial = await rawExchange(startedPort, `GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n`);
+  assert.equal(partial.split('\r\n\r\n')[1], '');
+  assert.equal(logged.length, 2);
+  assert.match(logged[0], /boom/);
+  assert.doesNotMatch(logged.join(), /secret-value/);
+  assert.equal(statusOf(await rawExchange(port, rawRequest('/'))), 200);
+});
+
+test('malformed requests get 400 on the Plex port over HTTP and HTTPS, which keeps serving', async (t) => {
+  const { deps, store } = makeClaimFixture(t);
+  store.updateState({ claimed: true, plexToken: 'plex-token' });
+  const server = new DualServer({ handler: createPlexHandler({ deps }), fallbackCommonName: 'localhost' });
+  const port = await server.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  const errors = t.mock.method(console, 'error', () => {});
+
+  const auth = 'X-Plex-Token: plex-token\r\n';
+  const badEncoding = [
+    // Valid as a request target; the value is decoded a second time by the route.
+    rawRequest('/video/:/transcode/universal/start.m3u8?path=%25zz', 'localhost', 'GET', auth),
+    rawRequest('/video/:/transcode/universal/decision?path=%25', 'localhost', 'GET', auth),
+    rawRequest('/playQueues?uri=%25zz', 'localhost', 'POST', auth),
+    rawRequest('/library/sections/1/genre/%zz', 'localhost', 'GET', auth),
+  ];
+  for (const secure of [false, true]) {
+    for (const request of [...MALFORMED_REQUESTS, ...badEncoding]) {
+      assert.equal(statusOf(await rawExchange(port, request, secure)), 400, JSON.stringify(request));
+    }
+    for (const target of ['/identity', '//identity', 'http://elsewhere.invalid/identity']) {
+      assert.equal(statusOf(await rawExchange(port, rawRequest(target), secure)), 200, target);
+    }
+    assert.equal(statusOf(await rawExchange(port, rawRequest('*', 'localhost', 'OPTIONS'), secure)), 200);
+  }
+  assert.equal(errors.mock.callCount(), 0);
+});
+
+test('DualServer drops connections that send nothing, but not slow ones that have started', async (t) => {
+  const server = new DualServer({
+    handler: (_req, res) => res.end('ok'),
+    fallbackCommonName: 'localhost',
+    firstByteTimeoutMs: 200,
+  });
+  const port = await server.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+
+  assert.equal(await rawExchange(port, ''), '');
+
+  const slow = net.connect(port, '127.0.0.1');
+  let received = '';
+  slow.on('data', (chunk) => (received += chunk));
+  const closed = new Promise((resolve) => slow.on('close', resolve));
+  slow.write('GET / HTTP/1.1\r\n');
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  slow.write('Host: localhost\r\nConnection: close\r\n\r\n');
+  await closed;
+  assert.equal(statusOf(received), 200);
+});
+
+test('GDM ignores the failure to reply to source port 0', (t) => {
+  const gdm = new GdmResponder({ name: 'n', port: 32400, machineIdentifier: 'm', version: '1' });
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'warn', () => {});
+  gdm.start();
+  t.after(() => gdm.stop());
+  const socket = (gdm as unknown as { socket: EventEmitter }).socket;
+  assert.doesNotThrow(() =>
+    socket.emit('message', Buffer.from('M-SEARCH * HTTP/1.1\r\n\r\n'), { address: '127.0.0.1', port: 0 }),
+  );
 });

@@ -1,10 +1,14 @@
 import crypto from 'node:crypto';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
+import { createLogger } from '../logger.js';
+import { answerFailure, BadRequestError, parseRequestUrl } from '../net/requestTarget.js';
 import { isFfmpegAvailable } from '../plex/playback/dashManager.js';
 import { clearStrmProbeCache, getStrmProbeCacheCount } from '../plex/playback/strmProbe.js';
 import type { PlexDeps } from '../plex/types.js';
 import type { GdmResponder } from '../plextv/gdm.js';
 import { ClaimRefusedError } from '../plextv/registrar.js';
+
+const log = createLogger('admin');
 
 export interface AdminContext {
   deps: PlexDeps;
@@ -580,4 +584,34 @@ export async function handleAdminRequest(
     sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
     return true;
   }
+}
+
+/** The admin server's request listener. No request, however malformed, may throw out of it. */
+export function createAdminHandler(ctx: AdminContext): RequestListener {
+  const serve = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const url = parseRequestUrl(req);
+    const pathname = url.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
+    const handled = await handleAdminRequest(req, res, pathname, ctx);
+    if (!handled && !res.headersSent) {
+      res.statusCode = 404;
+      res.end('Not Found');
+    }
+  };
+
+  return (req, res) => {
+    void serve(req, res).catch((err) => {
+      if (err instanceof BadRequestError) {
+        log.debug('Bad request', { method: req.method, err: err.message });
+        answerFailure(res, 400);
+        return;
+      }
+      log.error('Unhandled admin request error', {
+        method: req.method,
+        // Without the query, which may carry a token.
+        path: req.url?.split('?')[0],
+        err: err instanceof Error ? err.message : String(err),
+      });
+      answerFailure(res, 500);
+    });
+  };
 }

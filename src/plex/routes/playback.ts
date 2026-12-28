@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { createLogger } from '../../logger.js';
+import { safeDecodeURIComponent } from '../../net/requestTarget.js';
 import type { JellyfinItem, JellyfinMediaSource } from '../../jellyfin/types.js';
 import type { PlexRequestContext } from '../auth.js';
 import {
@@ -350,7 +351,7 @@ function getSelectedStreams(item: JellyfinItem, source: JellyfinMediaSource, rat
 
 function parseRatingKeyFromPlayPath(rawPath: string): string | null {
   if (!rawPath) return null;
-  const decoded = decodeURIComponent(rawPath);
+  const decoded = safeDecodeURIComponent(rawPath);
   const m = decoded.match(/\/library\/metadata\/(\d+|[0-9a-f]{32})/i);
   if (m) return m[1];
   if (/^\d+$/.test(decoded) || /^[0-9a-f]{32}$/i.test(decoded)) return decoded;
