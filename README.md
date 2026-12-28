@@ -43,7 +43,7 @@ The project is written in **Node.js 22 + TypeScript** with **zero third-party np
 - **Pure TypeScript ISO-BMFF (fMP4) demuxed DASH engine**: parses and splits the audio and video tracks from Jellyfin transcodes or FFmpeg output in real time, and generates a `start.mpd` with an RLE-compressed `<SegmentTimeline>`. This avoids the seek freezes of progressive streams and gives near-instant seeking on PS5.
 - **Deep optimisation for `.strm` remote links**:
   - For `.strm` files without complete media stream information, the first access triggers a lightweight local `ffprobe` to detect the real codecs, resolution, bit depth, audio/subtitle tracks and duration. The result is cached in `/data/strm-probe.json` (with support for estimating a virtual file size, which improves client compatibility);
-  - Three values of `STRM_MODE`: `jellyfin` (default), `proxy` (this service connects and forwards directly, refreshing the link automatically on 302), and `redirect` (returns a 302 redirect so the client connects directly);
+  - Three values of `STRM_MODE`: `jellyfin` (default), `proxy` (this service connects and forwards directly, refreshing the link automatically on 302), and `redirect` (returns a 302 redirect so the client connects directly. **This reveals the URL, including any credentials or signature in it, to every client that can play the item**, people the server is shared with included; use `jellyfin` or `proxy` if the URL must stay private);
   - **Avoids heavy Jellyfin 4K HDR transcoding (`-c:v copy`)**: when remote `.strm` media has an incompatible audio codec or container, the local FFmpeg repackages it without re-encoding the video (a full **VOD HLS** playlist with `#EXT-X-PLAYLIST-TYPE:VOD` + `#EXT-X-ENDLIST` on Android; demuxed **DASH** on PS5). It adds the `hvc1` tag for HEVC, generates accurate profile/level declarations (such as `hvc1.2.4.L153.B0` for 4K 10-bit and `hvc1.2.4.L120.B0` for 1080p 10-bit), injects `-output_ts_offset` to align timestamps when restarting after a seek, and never triggers server-side PGS image subtitle burn-in or bitrate reduction for remote `.strm` files.
   - **Legacy container and codec support**: full mapping of the `rm`/`rmvb`, `flv`, `asf`/`wmv`, `mpeg` and `ogg` containers, with codecs that clients do not support (such as `rv40`/`rv30`/`cook`) automatically routed to the transcoding path.
 
@@ -146,6 +146,8 @@ The panel listens on `http://<host IP>:32401` by default. It is served only on `
 
 **Transcode segment URLs work without a Plex token**, because some native players omit it on segment requests. Instead, each URL carries a random per-session token, and Jellyfin HLS URLs are also signed, so only the exact URLs handed out in a playlist can be fetched (`GET` and `HEAD` only). They stop working after 30 minutes of inactivity, after which playback has to be started again. Treat them as secrets.
 
+**Server paths stay on the server.** The file name reported to Plex clients is a made-up one (`/media/<rating key>.<extension>`), so your directory layout and `.strm` URLs are not part of the metadata. The one deliberate exception is `STRM_MODE=redirect`, which sends the `.strm` URL itself to the client.
+
 **Logs are redacted.** Known token parameters and headers, URL credentials, claim codes and session tokens are replaced with `REDACTED`, and URLs in ffmpeg and ffprobe output are cut down to scheme and host. The one exception is a newly generated admin token, which is logged once so that you can read it. Redaction cannot recognise every secret, so check a log before sharing it.
 
 Claiming through the Plex port (`POST /myplex/claim`) is refused for requests from other websites (any `Origin` other than the server's own or `https://app.plex.tv`), and once claimed only the owner may call it.
@@ -177,7 +179,7 @@ It covers all day-to-day administration:
 | `PLEX_CLAIM` | Empty | `claim-xxxx` code for automatic claiming on first start (valid for 4 minutes; you can instead claim via OAuth login in the admin panel after startup) |
 | `DATA_DIR` | `./data` | Persistent data directory (always mounted at `/data` in Docker deployments) |
 | `TRANSCODE_DIR` | `jellyfin2plex-transcode` in the system temp directory | Temporary directory for FFmpeg segments and remux cache (cleaned up automatically when playback ends or on idle timeout) |
-| `STRM_MODE` | `jellyfin` | Connection mode for `.strm` remote files: `jellyfin` / `proxy` / `redirect` |
+| `STRM_MODE` | `jellyfin` | Connection mode for `.strm` remote files: `jellyfin` / `proxy` / `redirect`. `redirect` reveals the URL, credentials included, to every client that can play the item |
 | `ASS_SUBTITLE_MODE` | `sidecar` | ASS/SSA subtitle handling: `sidecar` (convert to external SRT without burn-in, recommended) / `burn` (server-side burn-in) |
 | `ENABLE_PLEX_TV` | `true` | Enable `plex.tv` registration, PubSub online presence and `plex.direct` certificate requests |
 | `ENABLE_GDM` | `true` | Enable GDM LAN broadcast auto-discovery on UDP `32414` |

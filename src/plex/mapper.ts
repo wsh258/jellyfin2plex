@@ -345,7 +345,8 @@ export function mapMediaSource(opts: MapMediaOptions): PlexNode | null {
     id: ratingKey,
     key: `/library/parts/${ratingKey}/${ts}/file.${fileExt}`,
     duration: durationMs || undefined,
-    file: source.Path ?? item.Path ?? `/media/${ratingKey}.${fileExt}`,
+    // Always synthetic: the real path or .strm URL would show clients the server's directories, or credentials.
+    file: `/media/${ratingKey}.${fileExt}`,
     size,
     container,
     videoProfile: video?.Profile ? video.Profile.toLowerCase() : undefined,

@@ -2163,3 +2163,116 @@ test('ffmpeg output split between chunks is put back together before it is sanit
   assert.doesNotMatch(seen.join(), /hunter/);
   assert.match(seen.at(-1)!, /last$/);
 });
+
+const SECRET_SOURCES: Array<{ name: string; source: Record<string, unknown> }> = [
+  { name: 'a local file', source: { Path: '/srv/zqroot/zqfilms/Zq Secret (2020)/zqrelease.mkv', Protocol: 'File' } },
+  { name: 'a Windows path', source: { Path: 'Q:\\zqmedia\\zqshows\\zqepisode.mkv', Protocol: 'File' } },
+  {
+    name: 'a remote .strm URL',
+    source: {
+      Path: 'https://zquser:zqpass@zqcdn.invalid:8443/zqdir/zqfile.mkv?zqexpires=1999999999&zqsig=zqsignature',
+      Protocol: 'Http',
+      IsRemote: true,
+    },
+  },
+];
+
+for (const { name, source } of SECRET_SOURCES) {
+  test(`metadata and decisions reveal nothing about ${name}`, async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-paths-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    disposePlaybackManagers();
+    t.after(() => disposePlaybackManagers());
+
+    const config = loadConfig({ JELLYFIN_URL: 'http://127.0.0.1:9', JELLYFIN_API_KEY: 'k', DATA_DIR: tmpDir });
+    const store = new Store(tmpDir);
+    store.updateState({ claimed: true, plexToken: 'plex-token' });
+    // Complete enough that a .strm item is not probed, so nothing is fetched.
+    const item = {
+      Id: 'item1',
+      Name: 'Movie',
+      Type: 'Movie',
+      Path: source.Path,
+      RunTimeTicks: 600_000_000,
+      MediaSources: [
+        {
+          ...source,
+          Id: 'src1',
+          Container: 'mkv',
+          RunTimeTicks: 600_000_000,
+          MediaStreams: [
+            { Type: 'Video', Index: 0, Codec: 'h264', Width: 1280, Height: 720 },
+            { Type: 'Audio', Index: 1, Codec: 'aac', Channels: 2 },
+          ],
+        },
+      ],
+    };
+    const jellyfin = {
+      getItem: async () => item,
+      findSectionForItem: async () => undefined,
+    } as unknown as PlexDeps['jellyfin'];
+    const deps = { config, store, jellyfin, activeSessions: new Map() } as unknown as PlexDeps;
+    const port = await listenOnLoopback(t, createPlexHandler({ deps }));
+    const ratingKey = store.getOrAssignRatingKey('item1');
+
+    const secrets = String(source.Path)
+      .split(/[/\\:@?&=. ()]+/)
+      .filter((part) => part.length > 3);
+    assert.ok(secrets.length >= 3);
+
+    const decision = `/video/:/transcode/universal/decision?path=/library/metadata/${ratingKey}`;
+    const requests = [
+      `/library/metadata/${ratingKey}?X-Plex-Token=plex-token`,
+      `${decision}&directPlay=1&X-Plex-Token=plex-token`,
+      `${decision}&directPlay=0&directStream=0&X-Plex-Token=plex-token`,
+    ];
+    let files = 0;
+    let directPlays = 0;
+    for (const accept of ['application/xml', 'application/json']) {
+      for (const request of requests) {
+        // A native client, so that directPlay=1 really is answered with direct play.
+        const headers = { accept, 'x-plex-product': 'Plex for Android' };
+        const res = await localRequest(port, request, { headers });
+        assert.equal(res.status, 200);
+        if (/mdeDecisionCode(?:="|":)1000/.test(res.body)) directPlays++;
+        for (const secret of secrets) {
+          assert.ok(!res.body.toLowerCase().includes(secret.toLowerCase()), `${secret} in ${request} (${accept})`);
+        }
+        const file = res.body.match(/\bfile(?:="|":")([^"]*)"/);
+        if (file) {
+          assert.equal(file[1], `/media/${ratingKey}.mkv`);
+          files++;
+        }
+      }
+    }
+    // Metadata and direct play carry a file name, in both formats; a transcode decision has none.
+    assert.equal(directPlays, 2);
+    assert.equal(files, 4);
+  });
+}
+
+test('the advertised file extension matches the container', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-ext-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const node = mapJellyfinItemToPlex(
+    { Id: 'ts1', Name: 'Movie', Type: 'Movie', MediaSources: [{ Id: 's', Container: 'ts', Path: '/srv/a.ts' }] },
+    new Store(tmpDir),
+  );
+  const media = node.Media as Array<{ container: string; Part: Array<{ file: string }> }>;
+  assert.equal(media[0].container, 'mpegts');
+  assert.match(media[0].Part[0].file, /^\/media\/\d+\.ts$/);
+});
+
+test('the preferences do not reveal the transcode directory', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-prefs-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const config = loadConfig({ DATA_DIR: tmpDir, TRANSCODE_DIR: path.join(tmpDir, 'zqtranscode') });
+  const store = new Store(tmpDir);
+  store.updateState({ claimed: true, plexToken: 'plex-token' });
+  const deps = { config, store, activeSessions: new Map() } as unknown as PlexDeps;
+  const port = await listenOnLoopback(t, createPlexHandler({ deps }));
+  const res = await localRequest(port, '/:/prefs?X-Plex-Token=plex-token');
+  assert.equal(res.status, 200);
+  assert.match(res.body, /id="TranscoderTempDirectory"[^>]* value=""/);
+  assert.doesNotMatch(res.body, /zqtranscode/);
+});
