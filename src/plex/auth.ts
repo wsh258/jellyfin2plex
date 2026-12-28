@@ -227,10 +227,7 @@ export interface PlexRequestContext {
   authenticated: boolean;
   /** Set whenever authenticated. */
   access?: AccessGrant;
-  isLan: boolean;
   remoteAddress: string;
-  /** A LAN request which may be let in without a token: not one a website could have made. */
-  trustedLan: boolean;
   clientId: string;
   product: string;
   platform: string;
@@ -242,7 +239,6 @@ export interface PlexRequestContext {
   sessionId: string;
   containerStart: number;
   containerSize: number;
-  includeCollections: boolean;
 }
 
 function getHeaderOrQuery(req: IncomingMessage, url: URL, headerName: string, queryName?: string): string {
@@ -271,6 +267,7 @@ export function buildPlexContext(req: IncomingMessage, config: AppConfig, store:
   const token = getHeaderOrQuery(req, url, 'X-Plex-Token');
   const remoteIp = req.socket.remoteAddress;
   const isLan = isPrivateIp(remoteIp);
+  // A LAN request which may be let in without a token: not one a website could have made.
   const trustedLan = isLan && mayTrustLanAddress(req);
 
   const st = store.getState();
@@ -300,9 +297,7 @@ export function buildPlexContext(req: IncomingMessage, config: AppConfig, store:
     token,
     authenticated: access !== undefined,
     access,
-    isLan,
     remoteAddress: remoteIp ?? '',
-    trustedLan,
     clientId: getHeaderOrQuery(req, url, 'X-Plex-Client-Identifier') || 'unknown-client',
     product: getHeaderOrQuery(req, url, 'X-Plex-Product'),
     platform: getHeaderOrQuery(req, url, 'X-Plex-Platform'),
@@ -318,7 +313,6 @@ export function buildPlexContext(req: IncomingMessage, config: AppConfig, store:
       '',
     containerStart,
     containerSize,
-    includeCollections: url.searchParams.get('includeCollections') === '1',
   };
 }
 

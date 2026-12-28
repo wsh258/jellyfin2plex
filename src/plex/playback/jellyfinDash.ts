@@ -220,10 +220,6 @@ export class JellyfinDashManager {
     });
   }
 
-  hasSession(sessionId: string): boolean {
-    return this.sessions.has(sanitizeSessionId(sessionId));
-  }
-
   touch(sessionId: string): void {
     const s = this.sessions.get(sanitizeSessionId(sessionId));
     if (s) s.lastAccess = Date.now();

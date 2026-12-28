@@ -1263,28 +1263,6 @@ export async function handleTranscodeSessionAsset(
   }
 }
 
-async function proxySimpleAsset(
-  res: ServerResponse,
-  url: string,
-  headers: Record<string, string>,
-  fallbackContentType: string,
-): Promise<void> {
-  try {
-    const upstream = await fetch(url, { headers });
-    if (!upstream.ok) {
-      sendHttpError(res, upstream.status);
-      return;
-    }
-    res.statusCode = 200;
-    res.setHeader('Content-Type', upstream.headers.get('content-type') ?? fallbackContentType);
-    const cl = upstream.headers.get('content-length');
-    if (cl) res.setHeader('Content-Length', cl);
-    pipeWebStream(res, upstream.body);
-  } catch {
-    if (!res.headersSent) sendHttpError(res, 502);
-  }
-}
-
 function collectTranscodeSessionKeys(ctx: PlexRequestContext, deps: PlexDeps): string[] {
   const namespace = sessionNamespace(ctx, deps);
   const ids = new Set<string>();

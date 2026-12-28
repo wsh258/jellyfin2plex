@@ -223,12 +223,6 @@ export class JellyfinClient {
     });
   }
 
-  async getSystemInfo(force = false): Promise<JellyfinSystemInfo> {
-    if (!force && this.systemInfo) return this.systemInfo;
-    this.systemInfo = await this.requestJson<JellyfinSystemInfo>('/System/Info', { cacheTtlMs: 30_000 });
-    return this.systemInfo;
-  }
-
   async ensureUserId(): Promise<string> {
     if (this.userId) return this.userId;
     const users = await this.requestJson<JellyfinUser[]>('/Users', { cacheTtlMs: 60_000 });

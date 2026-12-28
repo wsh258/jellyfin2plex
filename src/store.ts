@@ -301,55 +301,6 @@ export class Store {
     return this.idMap.sections;
   }
 
-  /**
-   * Resolves stable section IDs for discovered virtual sections.
-   */
-  syncSections(
-    desired: Array<{ libraryId: string; type: SectionType; title: string; sourceName: string; isSplit: boolean }>,
-  ): VirtualSection[] {
-    const existingBySignature = new Map<string, VirtualSection>();
-    for (const s of this.idMap.sections) {
-      existingBySignature.set(`${s.libraryId}:${s.type}`, s);
-    }
-
-    const updated: VirtualSection[] = [];
-    let changed = desired.length !== this.idMap.sections.length;
-
-    for (const item of desired) {
-      const sig = `${item.libraryId}:${item.type}`;
-      const existing = existingBySignature.get(sig);
-      if (existing) {
-        if (existing.title !== item.title || existing.sourceName !== item.sourceName || existing.isSplit !== item.isSplit) {
-          changed = true;
-        }
-        updated.push({
-          ...existing,
-          title: item.title,
-          sourceName: item.sourceName,
-          isSplit: item.isSplit,
-        });
-      } else {
-        changed = true;
-        const sectionId = this.idMap.nextSectionId++;
-        updated.push({
-          sectionId,
-          libraryId: item.libraryId,
-          type: item.type,
-          title: item.title,
-          sourceName: item.sourceName,
-          isSplit: item.isSplit,
-          uuid: deterministicUuid(`jellyfin2plex:${item.libraryId}:${item.type}`),
-        });
-      }
-    }
-
-    if (changed) {
-      this.idMap.sections = updated;
-      this.flushIdMap();
-    }
-    return updated;
-  }
-
   getSections(): VirtualSection[] {
     return this.idMap.sections;
   }
@@ -357,11 +308,6 @@ export class Store {
   getSectionById(sectionId: number | string): VirtualSection | undefined {
     const id = Number(sectionId);
     return this.idMap.sections.find((s) => s.sectionId === id);
-  }
-
-  getSectionsByLibraryId(libraryId: string): VirtualSection[] {
-    const norm = libraryId.toLowerCase();
-    return this.idMap.sections.filter((s) => s.libraryId.toLowerCase() === norm);
   }
 
   getTrackSelection(partKey: string | number): TrackSelection {

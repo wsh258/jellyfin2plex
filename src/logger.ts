@@ -17,10 +17,6 @@ export function setLogLevel(level: LogLevel): void {
   }
 }
 
-export function getLogLevel(): LogLevel {
-  return currentLevel;
-}
-
 function shouldLog(level: LogLevel): boolean {
   return LEVELS[level] >= LEVELS[currentLevel];
 }

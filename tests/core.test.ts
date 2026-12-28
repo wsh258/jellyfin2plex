@@ -158,7 +158,7 @@ test('Store persists idMap, sections (including split mixed library), and track 
     const k1 = store1.getOrAssignRatingKey('AABBCCDDEEFF00112233445566778899');
     const k2 = store1.getOrAssignRatingKey('11223344556677889900aabbccddeeff');
     assert.equal(k2, k1 + 1);
-    store1.syncSections([
+    store1.syncProviderSections('jellyfin', [
       { libraryId: 'lib1', type: 'show', title: 'Local (TV Shows)', sourceName: 'Local', isSplit: true },
       { libraryId: 'lib1', type: 'movie', title: 'Local (Movies)', sourceName: 'Local', isSplit: true },
     ]);

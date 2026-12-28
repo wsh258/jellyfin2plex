@@ -54,11 +54,9 @@ export interface ServerLibrarySection {
 export interface ServerRegistration {
   name: string;
   port: number;
-  privateAddress: string;
   privatePort: number;
   version: string;
   localAddresses: string[];
-  mappingState: 'mapped' | 'unmapped' | 'unknown';
   owned?: boolean;
   libraries?: ServerLibrarySection[];
 }
@@ -69,26 +67,6 @@ export function pmsRegistrationDate(nowMs = Date.now()): string {
   v ^= (v >> 3n) & 0x38n;
   v ^= (v >> 3n) & 0x7n;
   return v.toString();
-}
-
-export interface ResourceConnection {
-  protocol: string;
-  address: string;
-  port: number;
-  uri: string;
-  local: boolean;
-  relay: boolean;
-  IPv6: boolean;
-}
-
-export interface PlexResource {
-  name: string;
-  clientIdentifier: string;
-  provides: string;
-  publicAddress?: string;
-  owned: boolean;
-  presence: boolean;
-  connections: ResourceConnection[];
 }
 
 export interface CertificateSubject {
@@ -186,12 +164,6 @@ function extractAuthTokenFromBody(body: string): string | undefined {
   return xmlAttr(body, 'authenticationToken') || xmlAttr(body, 'authToken');
 }
 
-function toBool(v: unknown): boolean {
-  if (typeof v === 'boolean') return v;
-  if (typeof v === 'number') return v !== 0;
-  if (typeof v === 'string') return v === '1' || v.toLowerCase() === 'true';
-  return false;
-}
 
 // Attribute values may contain ">", so elements are matched with their quoted strings.
 const XML_ATTRS = `(?:[^<>"']|"[^"]*"|'[^']*')*`;
@@ -498,36 +470,6 @@ export class PlexTvClient {
       contentType: 'application/xml',
       accept: 'application/xml',
     });
-  }
-
-  async getResources(token: string): Promise<PlexResource[]> {
-    const q = new URLSearchParams({ includeHttps: '1', includeRelay: '1', includeIPv6: '1' });
-    const res = await this.request({
-      method: 'GET',
-      path: '/api/v2/resources',
-      query: q,
-      token,
-    });
-    const list = JSON.parse(res.body) as Array<Record<string, unknown>>;
-    return list.map((r) => ({
-      name: String(r.name ?? ''),
-      clientIdentifier: String(r.clientIdentifier ?? ''),
-      provides: String(r.provides ?? ''),
-      publicAddress: r.publicAddress ? String(r.publicAddress) : undefined,
-      owned: toBool(r.owned),
-      presence: toBool(r.presence),
-      connections: Array.isArray(r.connections)
-        ? (r.connections as Array<Record<string, unknown>>).map((c) => ({
-            protocol: String(c.protocol ?? 'http'),
-            address: String(c.address ?? ''),
-            port: Number(c.port ?? 32400),
-            uri: String(c.uri ?? ''),
-            local: toBool(c.local),
-            relay: toBool(c.relay),
-            IPv6: toBool(c.IPv6),
-          }))
-        : [],
-    }));
   }
 
   /** An empty result means nobody is listed; any failure to fetch the list throws. */

@@ -223,10 +223,6 @@ export class DualServer {
     });
   }
 
-  getPort(): number {
-    return this.boundPort;
-  }
-
   /** Stops accepting and cuts every connection, whatever it is doing. */
   close(): Promise<void> {
     return new Promise((resolve) => {

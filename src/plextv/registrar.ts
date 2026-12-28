@@ -428,11 +428,9 @@ export class PlexRegistrar {
       await this.serverClient.registerServer(st.plexToken, {
         name: this.config.plexServerName,
         port,
-        privateAddress: ips[0] ?? '127.0.0.1',
         privatePort: this.config.plexPort,
         version: this.config.serverVersion,
         localAddresses: ips,
-        mappingState: 'unknown',
         libraries,
       });
       log.info('Registered server via servers.xml', { libraries: libraries.length });

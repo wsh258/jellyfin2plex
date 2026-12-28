@@ -12,9 +12,6 @@ import { GdmResponder } from './plextv/gdm.js';
 import { PlexRegistrar } from './plextv/registrar.js';
 import { Store } from './store.js';
 
-// Avoid circular import by re-exporting setLogLevel from logger via config check
-export {};
-
 async function main(): Promise<void> {
   const config = loadConfig();
   setLogLevel(config.logLevel);
