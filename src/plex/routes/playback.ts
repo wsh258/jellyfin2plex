@@ -6,7 +6,7 @@ import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { createLogger } from '../../logger.js';
 import { safeDecodeURIComponent } from '../../net/requestTarget.js';
 import type { JellyfinItem, JellyfinMediaSource } from '../../jellyfin/types.js';
-import type { PlexRequestContext } from '../auth.js';
+import { isTokenHashStillAccepted, tokenGrantHash, type PlexRequestContext } from '../auth.js';
 import {
   estimateMediaSize,
   isImageSubtitleCodec,
@@ -59,6 +59,8 @@ interface AssetGrant {
   token: string;
   sessionId: string;
   itemId: string;
+  /** The Plex token it was issued to, hashed; unset if no token was needed. */
+  tokenHash?: string;
   lastAccess: number;
 }
 
@@ -166,18 +168,18 @@ function ensureSweeper(): void {
   sweepTimer.unref?.();
 }
 
-/** Returns the session's asset token, replacing it when the session moves on to another item. */
-function issueAssetToken(sessionId: string, itemId: string): string {
+/** Returns the session's asset token, replacing it when the session moves on to another item or Plex token. */
+function issueAssetToken(sessionId: string, itemId: string, tokenHash: string | undefined): string {
   ensureSweeper();
   const previous = assetTokensBySession.get(sessionId);
   const existing = previous ? assetGrants.get(previous) : undefined;
-  if (existing && existing.itemId === itemId) {
+  if (existing && existing.itemId === itemId && existing.tokenHash === tokenHash) {
     existing.lastAccess = Date.now();
     return existing.token;
   }
   if (previous) assetGrants.delete(previous);
   const token = crypto.randomBytes(16).toString('hex');
-  assetGrants.set(token, { token, sessionId, itemId, lastAccess: Date.now() });
+  assetGrants.set(token, { token, sessionId, itemId, tokenHash, lastAccess: Date.now() });
   assetTokensBySession.set(sessionId, token);
   return token;
 }
@@ -838,7 +840,7 @@ export async function handleStartHLS(
   const deviceId = `j2p-${sanitizeSessionId(ctx.clientId)}`;
   const playSessionId = `j2p-${sessionId}`;
   const mediaSourceId = source.Id ?? item.Id;
-  const assetToken = issueAssetToken(sessionId, item.Id);
+  const assetToken = issueAssetToken(sessionId, item.Id, tokenGrantHash(ctx, deps));
 
   const { streams, audio, audioRelativeIndex, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
   const video = streams.find((s) => s.Type === 'Video');
@@ -1125,7 +1127,7 @@ export async function handleStartDASH(
   const transcodeAudio = burnSub || effectiveDecision.audioDecision === 'transcode';
   const videoBitrateBps = Math.min(Math.max((maxBitrateKbps ?? 12000) * 1000, 1_500_000), 20_000_000);
   const isRemoteStrm = isRemoteStrmSource(source);
-  const assetToken = issueAssetToken(sessionId, item.Id);
+  const assetToken = issueAssetToken(sessionId, item.Id, tokenGrantHash(ctx, deps));
 
   const startLocalStrmDash = async (): Promise<void> => {
     const directUrl = await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders);
@@ -1379,6 +1381,13 @@ export async function handleTranscodeSessionAsset(
   }
   const grant = assetGrants.get(assetToken);
   if (!grant) {
+    sendHttpError(res, 404, 'Transcode session not found');
+    return;
+  }
+  if (grant.tokenHash && !isTokenHashStillAccepted(grant.tokenHash, deps)) {
+    // Its token has been revoked. Untouched from now on, the transcode itself expires when idle.
+    assetGrants.delete(assetToken);
+    if (assetTokensBySession.get(grant.sessionId) === assetToken) assetTokensBySession.delete(grant.sessionId);
     sendHttpError(res, 404, 'Transcode session not found');
     return;
   }

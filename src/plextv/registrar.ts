@@ -1,6 +1,6 @@
 import { detectLanIPs, type AppConfig } from '../config.js';
 import { createLogger, redactText } from '../logger.js';
-import { resetAuthCaches } from '../plex/auth.js';
+import { askTokenOwner, resetAuthCaches } from '../plex/auth.js';
 import type { Store } from '../store.js';
 import { CertManager } from './cert.js';
 import {
@@ -15,6 +15,10 @@ import { PubsubPresence, type PubsubStatus } from './pubsub.js';
 const log = createLogger('registrar');
 
 const PUBLISH_INTERVAL_MS = 30 * 60 * 1000;
+// Owner tokens are asked about again once a day, a few per cycle: with the most that are stored (100)
+// that is still a full pass in 10 hours.
+const OWNER_RECHECK_AFTER_MS = 24 * 60 * 60 * 1000;
+const OWNER_RECHECKS_PER_CYCLE = 5;
 
 export interface PendingPinSession {
   id: number;
@@ -84,6 +88,11 @@ export class PlexRegistrar {
   private started = false;
   /** Bumped by unclaim(), so that work begun under an earlier claim cannot take effect. */
   private claimGeneration = 0;
+  private activeSync: Promise<void> | null = null;
+  private queuedSync: Promise<void> | null = null;
+  private activeRecheck: Promise<void> | null = null;
+  /** When each owner token was last asked about without a definite answer. */
+  private readonly recheckFailures = new Map<string, number>();
 
   constructor(options: RegistrarOptions) {
     this.config = options.config;
@@ -190,12 +199,14 @@ export class PlexRegistrar {
 
     if (this.store.getState().claimed) {
       await this.activateAfterClaim();
+      this.inBackground(this.reverifyOwnerTokens());
     }
 
     this.publishTimer = setInterval(() => {
       if (this.store.getState().claimed) {
         this.inBackground(this.publishNow());
         this.inBackground(this.syncSharedTokens());
+        this.inBackground(this.reverifyOwnerTokens());
         const tok = this.store.getState().plexToken;
         if (tok) this.inBackground(this.certManager.ensureCertificate(tok, false));
       }
@@ -258,6 +269,7 @@ export class PlexRegistrar {
       ownerTokens: [],
     });
     resetAuthCaches();
+    this.recheckFailures.clear();
     this.publishedUris = [];
     this.lastPublishAt = undefined;
     this.lastPublishError = undefined;
@@ -431,15 +443,94 @@ export class PlexRegistrar {
     }
   }
 
-  async syncSharedTokens(): Promise<void> {
+  /**
+   * Replaces the stored access list with plex.tv's. Only one request runs at a time, so that an older
+   * answer can never overwrite a newer one. A call made while one is running may be about a change
+   * that request is too early to see, so it shares a single further run.
+   */
+  syncSharedTokens(): Promise<void> {
+    if (this.queuedSync) return this.queuedSync;
+    if (!this.activeSync) return this.startSync();
+    this.queuedSync = this.activeSync
+      .catch(() => {})
+      .then(() => {
+        this.queuedSync = null;
+        return this.startSync();
+      });
+    return this.queuedSync;
+  }
+
+  private startSync(): Promise<void> {
+    const run: Promise<void> = this.fetchSharedTokens().finally(() => {
+      if (this.activeSync === run) this.activeSync = null;
+    });
+    this.activeSync = run;
+    return run;
+  }
+
+  private async fetchSharedTokens(): Promise<void> {
     const st = this.store.getState();
     if (!this.config.enablePlexTv || !st.claimed || !st.plexToken) return;
-    const tokens = await this.serverClient.getAccessTokens(st.plexToken);
+    let tokens: string[];
+    try {
+      tokens = await this.serverClient.getAccessTokens(st.plexToken);
+    } catch (err) {
+      log.warn('Failed to sync the shared access list; keeping the stored one', {
+        err: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
     // Unclaimed while fetching: the old account's tokens must not come back.
     if (this.store.getState().plexToken !== st.plexToken) return;
-    if (tokens.length > 0) {
-      this.store.updateState({ sharedTokens: tokens });
-      log.debug('Synced shared access tokens', { count: tokens.length });
+    this.store.updateState({ sharedTokens: tokens });
+    log.debug('Synced shared access tokens', { count: tokens.length });
+  }
+
+  /**
+   * Asks plex.tv again about owner tokens not confirmed for a day, one at a time, and forgets those it
+   * definitely no longer accepts as the owner's.
+   */
+  reverifyOwnerTokens(): Promise<void> {
+    this.activeRecheck ??= this.recheckDueTokens().finally(() => {
+      this.activeRecheck = null;
+    });
+    return this.activeRecheck;
+  }
+
+  private async recheckDueTokens(): Promise<void> {
+    const st = this.store.getState();
+    if (!this.config.enablePlexTv || !st.claimed || !st.plexToken || !st.ownerId) return;
+    const generation = this.claimGeneration;
+    const now = Date.now();
+    const failedAt = (token: string) => this.recheckFailures.get(token) ?? 0;
+    const due = st.ownerTokens
+      // A time in the future means the clock has been moved back, so it cannot be relied on.
+      .filter((o) => o.verifiedAt > now || now - o.verifiedAt >= OWNER_RECHECK_AFTER_MS)
+      .filter((o) => o.token !== st.plexToken)
+      // Those which got no answer go to the back, so that they cannot hold up the rest.
+      .sort((a, b) => failedAt(a.token) - failedAt(b.token) || a.verifiedAt - b.verifiedAt)
+      .slice(0, OWNER_RECHECKS_PER_CYCLE);
+
+    for (const { token } of due) {
+      const { verdict } = await askTokenOwner(token, this.serverClient, this.store);
+      if (generation !== this.claimGeneration) return;
+      if (verdict === 'unverified') {
+        // plex.tv is unreachable, failing or limiting us: keep the token and leave the rest for later.
+        this.recheckFailures.set(token, Date.now());
+        log.warn('Could not re-check an owner device token with plex.tv; keeping it and trying again later');
+        return;
+      }
+      this.recheckFailures.delete(token);
+      // Read after waiting: other tokens may have been added meanwhile.
+      const current = this.store.getState().ownerTokens;
+      if (verdict === 'owner') {
+        this.store.updateState({
+          ownerTokens: current.map((o) => (o.token === token ? { token, verifiedAt: Date.now() } : o)),
+        });
+      } else {
+        this.store.updateState({ ownerTokens: current.filter((o) => o.token !== token) });
+        log.info('Removed an owner device token which plex.tv no longer accepts as the owner');
+      }
     }
   }
 

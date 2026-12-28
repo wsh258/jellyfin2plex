@@ -1,7 +1,4 @@
 import { PMS_DEFAULT_VERSION } from '../config.js';
-import { createLogger } from '../logger.js';
-
-const log = createLogger('plextv-client');
 
 export const PLEX_TV_BASE = 'https://plex.tv';
 export const SERVERS_PLEX_TV_BASE = 'https://servers.plex.tv';
@@ -196,13 +193,36 @@ function toBool(v: unknown): boolean {
   return false;
 }
 
+// Attribute values may contain ">", so elements are matched with their quoted strings.
+const XML_ATTRS = `(?:[^<>"']|"[^"]*"|'[^']*')*`;
+const TOKEN_LIST_ROOT = new RegExp(`^<(MediaContainer|access_tokens)(?=[\\s/>])${XML_ATTRS}>`);
+const TOKEN_ELEMENT = new RegExp(`<(?:access_token|token)(?=[\\s/>])${XML_ATTRS}>`, 'gi');
+
+/**
+ * Reads access_tokens.xml. Throws unless the whole document is there, so that an error page or a
+ * truncated answer is never mistaken for a list with nobody on it.
+ */
 export function parseAccessTokensXml(xml: string): string[] {
+  const doc = xml
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .trim()
+    .replace(/^<\?xml[^>]*\?>/, '')
+    .trim();
+  const root = TOKEN_LIST_ROOT.exec(doc);
+  const selfClosing = root?.[0].endsWith('/>') ?? false;
+  if (!root || (selfClosing ? doc !== root[0] : !doc.endsWith(`</${root[1]}>`))) {
+    throw new Error('plex.tv access list is not a complete XML document of the expected kind');
+  }
+
   const seen = new Set<string>();
-  const re = /<(?:access_token|token)\b[^>]*>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(xml)) !== null) {
-    const tok = xmlAttr(match[0], 'token');
-    if (tok) seen.add(tok);
+  for (const [element] of doc.matchAll(TOKEN_ELEMENT)) {
+    const tok = xmlAttr(element, 'token');
+    if (!tok) throw new Error('plex.tv access list has an entry without a token');
+    seen.add(tok);
+  }
+  const hasChildren = !selfClosing && doc.slice(root[0].length, doc.lastIndexOf('</')).trim() !== '';
+  if (seen.size === 0 && hasChildren) {
+    throw new Error('plex.tv access list has unrecognised contents');
   }
   return Array.from(seen);
 }
@@ -510,20 +530,15 @@ export class PlexTvClient {
     }));
   }
 
+  /** An empty result means nobody is listed; any failure to fetch the list throws. */
   async getAccessTokens(serverToken: string): Promise<string[]> {
-    try {
-      const res = await this.request({
-        method: 'GET',
-        path: `/api/servers/${encodeURIComponent(this.identity.clientIdentifier)}/access_tokens.xml`,
-        token: serverToken,
-        accept: 'application/xml',
-      });
-      return parseAccessTokensXml(res.body);
-    } catch (err) {
-      if (err instanceof PlexTvDisabledError) throw err;
-      log.debug('Failed to fetch shared access tokens', { err: err instanceof Error ? err.message : String(err) });
-      return [];
-    }
+    const res = await this.request({
+      method: 'GET',
+      path: `/api/servers/${encodeURIComponent(this.identity.clientIdentifier)}/access_tokens.xml`,
+      token: serverToken,
+      accept: 'application/xml',
+    });
+    return parseAccessTokensXml(res.body);
   }
 
   async getPubsubServers(serverToken: string): Promise<string[]> {

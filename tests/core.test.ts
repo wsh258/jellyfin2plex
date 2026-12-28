@@ -338,6 +338,34 @@ test('rewriteHlsPlaylist strips Jellyfin api_key and proxies URIs', () => {
   assert.match(out, /^\/video\/:\/transcode\/universal\/session\/sess-1\/main\.m3u8\?MediaSourceId=abc$/m);
 });
 
+test('parseAccessTokensXml reads an empty list and refuses anything which is not the whole document', () => {
+  for (const empty of [
+    '<?xml version="1.0" encoding="UTF-8"?>\n<MediaContainer size="0"/>\n',
+    '\uFEFF<?xml version="1.0"?><MediaContainer friendlyName="a>b" size="0">\n</MediaContainer>',
+    '<access_tokens type="array"/>',
+    '<!-- none --><access_tokens></access_tokens>',
+  ]) {
+    assert.deepEqual(parseAccessTokensXml(empty), [], empty);
+  }
+  assert.deepEqual(parseAccessTokensXml('<MediaContainer><access_token device="a>b" token="t"/></MediaContainer>'), ['t']);
+  for (const bad of [
+    '',
+    '<?xml version="1.0"?>',
+    '<!DOCTYPE html><html><body>Down for maintenance</body></html>',
+    '<html/>',
+    '<errors><error>Invalid token</error></errors>',
+    '{"errors":[]}',
+    '<MediaContainer',
+    '<MediaContainer size="2"><access_token token="a"/>',
+    '<MediaContainer size="2"><access_token token="a"/><access_token tok',
+    '<access_tokens><access_token><token>a</token></access_token></access_tokens>',
+    '<MediaContainer><SharedServer accessToken="a"/></MediaContainer>',
+    '<MediaContainer/><html></html>',
+  ]) {
+    assert.throws(() => parseAccessTokensXml(bad), /plex\.tv access list/, bad);
+  }
+});
+
 test('parseAccessTokensXml extracts deduplicated tokens from <access_token> and <token> elements', () => {
   const xml = `
     <access_tokens>
@@ -1382,17 +1410,22 @@ async function startPlayback(t: TestContext) {
   const port = await listenOnLoopback(t, createPlexHandler({ deps }));
 
   const get = (requestPath: string, method = 'GET') => localRequest(port, requestPath, { method });
-  const start = async (id: string, manifest: 'start.m3u8' | 'start.mpd', session = 'client-session') => {
+  const start = async (
+    id: string,
+    manifest: 'start.m3u8' | 'start.mpd',
+    session = 'client-session',
+    token = 'plex-token',
+  ) => {
     const ratingKey = store.getOrAssignRatingKey(id);
     const res = await get(
-      `/video/:/transcode/universal/${manifest}?path=/library/metadata/${ratingKey}&session=${session}&X-Plex-Token=plex-token`,
+      `/video/:/transcode/universal/${manifest}?path=/library/metadata/${ratingKey}&session=${session}&X-Plex-Token=${token}`,
     );
     assert.equal(res.status, 200);
     return res.body;
   };
   const control = (action: 'ping' | 'stop') =>
     get(`/video/:/transcode/universal/${action}?session=client-session&X-Plex-Token=plex-token`);
-  return { get, start, control, upstream, stopped };
+  return { get, start, control, upstream, stopped, store };
 }
 
 /** The URLs in a playlist, both on their own lines and in URI="..." attributes. */
@@ -1576,7 +1609,10 @@ test('without a chosen Jellyfin user only the Plex owner gets in', async (t) => 
   assert.equal(immediate('owner-listed'), false);
   assert.equal(await check('owner-listed'), true);
   assert.equal(immediate('owner-listed'), true);
-  assert.deepEqual(new Store(tmpDir).getState().ownerTokens, ['owner-listed']);
+  assert.deepEqual(
+    new Store(tmpDir).getState().ownerTokens.map((o) => o.token),
+    ['owner-listed'],
+  );
 
   // A sync does not re-admit a refused token.
   await registrar.syncSharedTokens();
@@ -2316,7 +2352,7 @@ function makeOutboundFixture(t: TestContext, enablePlexTv: boolean, claimed = tr
       claimed: true,
       plexToken: 'server-token',
       ownerId: 7,
-      ownerTokens: ['owner-token'],
+      ownerTokens: [{ token: 'owner-token', verifiedAt: Date.now() }],
       sharedTokens: ['shared-token'],
     });
   }
@@ -2351,6 +2387,8 @@ test('with ENABLE_PLEX_TV=false nothing is sent to plex.tv, at start-up, for tok
   const warnings: string[] = [];
   t.mock.method(console, 'warn', (line: string) => warnings.push(line));
   const { config, store, registrar, deps, outbound, check, settle, cert } = makeOutboundFixture(t, false);
+  // Due to be re-checked, were plex.tv allowed.
+  store.updateState({ ownerTokens: [{ token: 'owner-token', verifiedAt: 0 }] });
   const admin = await listenAdmin(t, deps);
   const plexPort = await listenOnLoopback(t, createPlexHandler({ deps }));
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
@@ -2365,6 +2403,7 @@ test('with ENABLE_PLEX_TV=false nothing is sent to plex.tv, at start-up, for tok
   registrar.presence.start();
   await registrar.publishNow();
   await registrar.syncSharedTokens();
+  await registrar.reverifyOwnerTokens();
   await pass();
   assert.equal(registrar.certManager.loadStoredCert()?.certPem, cert.certPem);
 
@@ -2463,4 +2502,264 @@ test('with ENABLE_PLEX_TV=true a claimed server still publishes, connects and ch
   const unclaimed = await admin.post('publish');
   assert.equal(unclaimed.status, 409);
   assert.match(unclaimed.body, /not been claimed/);
+});
+
+const accessList = (...tokens: string[]) =>
+  `<?xml version="1.0" encoding="UTF-8"?>\n<MediaContainer size="${tokens.length}">` +
+  tokens.map((token) => `<access_token token="${token}"/>`).join('') +
+  '</MediaContainer>';
+
+/**
+ * A claimed, shared server (owner id 7) with a real registrar and clients, on a stubbed fetch whose
+ * answers each test chooses.
+ */
+function makeRevocationFixture(t: TestContext) {
+  const tmpDir = tempDir(t, 'j2p-revoke-');
+  resetAuthCaches();
+  t.after(() => resetAuthCaches());
+  const warnings: string[] = [];
+  t.mock.method(console, 'warn', (line: string) => warnings.push(line));
+  const plexTv = {
+    accessList: async (): Promise<Response> => new Response(accessList()),
+    user: async (token: string): Promise<Response> =>
+      new Response(JSON.stringify({ id: token.startsWith('owner') ? 7 : 8, username: 'someone' })),
+    listCalls: 0,
+    asked: [] as string[],
+  };
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/access_tokens.xml')) {
+      plexTv.listCalls++;
+      return plexTv.accessList();
+    }
+    if (url.pathname === '/api/v2/user') {
+      const token = (init?.headers as Record<string, string>)['X-Plex-Token'];
+      plexTv.asked.push(token);
+      return plexTv.user(token);
+    }
+    return new Response('<MediaContainer/>');
+  });
+  const config = loadConfig({
+    JELLYFIN_URL: 'http://127.0.0.1:1',
+    JELLYFIN_API_KEY: 'k',
+    DATA_DIR: tmpDir,
+    ADVERTISE_IP: '192.168.1.2',
+    JELLYFIN_USERNAME: 'family',
+  });
+  const store = new Store(tmpDir);
+  store.updateState({ claimed: true, plexToken: 'server-token', ownerId: 7 });
+  const registrar = new PlexRegistrar({ config, store, onCertUpdated: () => {} });
+  t.after(() => registrar.stop());
+  t.mock.method(registrar.presence, 'start', () => {});
+  t.mock.method(registrar.certManager, 'ensureCertificate', async () => true);
+  const jellyfin = {} as unknown as PlexDeps['jellyfin'];
+  const deps: PlexDeps = { config, store, jellyfin, registrar, activeSessions: new Map() };
+  const check = (token: string) => {
+    const req = { url: '/library/sections', headers: { 'x-plex-token': token }, socket: { remoteAddress: '203.0.113.5' } };
+    return authenticateRequest(buildPlexContext(req as unknown as http.IncomingMessage, config, store), deps);
+  };
+  const ownerTokens = () => new Store(tmpDir).getState().ownerTokens.map((o) => o.token);
+  return { config, store, registrar, deps, plexTv, check, ownerTokens, warnings };
+}
+
+const settleAsync = async () => {
+  for (let i = 0; i < 30; i++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+test('an empty access list revokes on the next request; a failed fetch changes nothing', async (t) => {
+  const { store, registrar, plexTv, check, warnings } = makeRevocationFixture(t);
+  plexTv.accessList = async () => new Response(accessList('friend-token'));
+  // Admitted by the sync which this request itself triggers.
+  assert.equal(await check('friend-token'), true);
+
+  const failures: Array<() => Promise<Response>> = [
+    async () => new Response('<html><body>Error</body></html>'),
+    async () => new Response(''),
+    async () => new Response('<MediaContainer size="1"><access_token token="x"/>'),
+    async () => new Response('oops', { status: 500 }),
+    async () => new Response(accessList(), { status: 503 }),
+    async () => new Response('', { status: 429 }),
+    async () => new Response('', { status: 401 }),
+    async () => {
+      throw new Error('getaddrinfo ENOTFOUND plex.tv');
+    },
+  ];
+  for (const failure of failures) {
+    plexTv.accessList = failure;
+    await registrar.syncSharedTokens();
+    assert.deepEqual(store.getState().sharedTokens, ['friend-token']);
+    assert.equal(await check('friend-token'), true);
+  }
+  assert.equal(warnings.filter((line) => line.includes('keeping the stored one')).length, failures.length);
+  assert.doesNotMatch(warnings.join(), /friend-token|server-token/);
+
+  plexTv.accessList = async () => new Response(accessList());
+  await registrar.syncSharedTokens();
+  assert.deepEqual(store.getState().sharedTokens, []);
+  assert.equal(await check('friend-token'), false);
+  assert.equal(await check('server-token'), true);
+});
+
+test('PubSub sharing changes sync at once, one request at a time, and the newest answer wins', async (t) => {
+  const { store, registrar, plexTv } = makeRevocationFixture(t);
+  const pending: Array<(body: string) => void> = [];
+  plexTv.accessList = () => new Promise((resolve) => pending.push((body) => resolve(new Response(body))));
+  const { onCommand } = (registrar.presence as unknown as { options: { onCommand: (c: string, raw: string) => void } })
+    .options;
+
+  onCommand('notifySharingChange', '');
+  await settleAsync();
+  assert.equal(pending.length, 1);
+  // These arrive too late for the running request to be trusted with them: they share one more.
+  onCommand('notifySharingChange', '');
+  onCommand('notifyHomeChange', '');
+  const last = registrar.syncSharedTokens();
+  await settleAsync();
+  assert.equal(pending.length, 1);
+
+  pending[0](accessList('old-token'));
+  await settleAsync();
+  assert.equal(pending.length, 2);
+  pending[1](accessList('new-token'));
+  await last;
+  assert.deepEqual(store.getState().sharedTokens, ['new-token']);
+  await settleAsync();
+  assert.equal(plexTv.listCalls, 2);
+
+  // Idle again, so the next change is fetched straight away.
+  onCommand('notifyHomeChange', '');
+  await settleAsync();
+  assert.equal(pending.length, 3);
+  pending[2](accessList());
+  await settleAsync();
+  assert.deepEqual(store.getState().sharedTokens, []);
+});
+
+test('owner tokens are dropped only on a definite answer', async (t) => {
+  const { store, registrar, plexTv, check, ownerTokens, warnings } = makeRevocationFixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: 100 * 24 * 60 * 60 * 1000 });
+  assert.equal(await check('owner-device'), true);
+  const hours = (n: number) => t.mock.timers.tick(n * 60 * 60 * 1000);
+  const recheck = async (answer: () => Promise<Response>) => {
+    plexTv.user = answer;
+    plexTv.asked.length = 0;
+    await registrar.reverifyOwnerTokens();
+    return plexTv.asked.length;
+  };
+  const owner = async () => new Response(JSON.stringify({ id: 7 }));
+
+  hours(23);
+  assert.equal(await recheck(owner), 0);
+  hours(1);
+  for (const answer of [
+    async () => new Response('', { status: 500 }),
+    async () => new Response('', { status: 429 }),
+    async () => new Response('<html>captive portal</html>'),
+    async (): Promise<Response> => {
+      throw new Error('getaddrinfo ENOTFOUND plex.tv');
+    },
+  ]) {
+    assert.equal(await recheck(answer), 1);
+    assert.deepEqual(ownerTokens(), ['owner-device']);
+    assert.equal(await check('owner-device'), true);
+  }
+  assert.match(warnings.join(), /Could not re-check an owner device token/);
+  assert.equal(await recheck(owner), 1);
+  assert.equal(store.getState().ownerTokens[0].verifiedAt, Date.now());
+  assert.equal(await recheck(owner), 0);
+
+  for (const answer of [
+    async () => new Response('', { status: 401 }),
+    async () => new Response('', { status: 403 }),
+    async () => new Response(JSON.stringify({ id: 8 })),
+  ]) {
+    plexTv.user = owner;
+    assert.equal(await check('owner-device'), true);
+    hours(25);
+    assert.equal(await recheck(answer), 1);
+    assert.deepEqual(ownerTokens(), []);
+    // Refused from the next request on.
+    assert.equal(await check('owner-device'), false);
+    hours(1);
+    resetAuthCaches();
+  }
+  assert.equal(await check('server-token'), true);
+  assert.doesNotMatch(warnings.join(), /owner-device/);
+});
+
+test('owner re-checks go one at a time, a few per cycle, from start-up and the 30-minute timer', async (t) => {
+  const { store, registrar, plexTv } = makeRevocationFixture(t);
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 100 * 24 * 60 * 60 * 1000 });
+  const tokens = Array.from({ length: 12 }, (_, i) => `owner-${i}`);
+  store.updateState({ ownerTokens: [...tokens, 'server-token'].map((token) => ({ token, verifiedAt: 0 })) });
+  let running = 0;
+  let most = 0;
+  plexTv.user = async () => {
+    most = Math.max(most, ++running);
+    await new Promise((resolve) => setImmediate(resolve));
+    running--;
+    return new Response(JSON.stringify({ id: 7 }));
+  };
+
+  await registrar.start();
+  await settleAsync();
+  assert.deepEqual(plexTv.asked, tokens.slice(0, 5));
+  for (const expected of [10, 12, 12]) {
+    t.mock.timers.tick(30 * 60 * 1000);
+    await settleAsync();
+    assert.equal(plexTv.asked.length, expected);
+  }
+  assert.equal(most, 1);
+  assert.equal(store.getState().ownerTokens.length, 13);
+});
+
+test('an owner token which gets no answer does not hold up the others', async (t) => {
+  const { store, registrar, plexTv, ownerTokens } = makeRevocationFixture(t);
+  store.updateState({ ownerTokens: ['owner-stuck', 'owner-gone'].map((token) => ({ token, verifiedAt: 0 })) });
+  plexTv.user = async (token) => new Response('', { status: token === 'owner-stuck' ? 500 : 401 });
+  await registrar.reverifyOwnerTokens();
+  assert.deepEqual(plexTv.asked, ['owner-stuck']);
+  await registrar.reverifyOwnerTokens();
+  assert.deepEqual(ownerTokens(), ['owner-stuck']);
+});
+
+test('owner tokens stored by earlier versions are kept and are due for a check', (t) => {
+  const tmpDir = tempDir(t, 'j2p-migrate-');
+  fs.writeFileSync(
+    path.join(tmpDir, 'state.json'),
+    JSON.stringify({
+      machineIdentifier: 'm',
+      clientIdentifier: 'c',
+      ownerTokens: ['old-a', { token: 'new-b', verifiedAt: 123 }, 'old-a', '', null, 5, { verifiedAt: 1 }, { token: 'c', verifiedAt: 'x' }],
+    }),
+  );
+  const expected = [
+    { token: 'old-a', verifiedAt: 0 },
+    { token: 'new-b', verifiedAt: 123 },
+    { token: 'c', verifiedAt: 0 },
+  ];
+  const store = new Store(tmpDir);
+  assert.deepEqual(store.getState().ownerTokens, expected);
+  store.saveState();
+  assert.deepEqual(new Store(tmpDir).getState().ownerTokens, expected);
+});
+
+test('session URLs stop working when the token they were issued to is revoked', async (t) => {
+  const { get, start, store } = await startPlayback(t);
+  store.updateState({ ownerTokens: [{ token: 'device-token', verifiedAt: Date.now() }] });
+  const [, main] = playlistUrls(await start('local', 'start.m3u8', 'device-session', 'device-token'));
+  const [, segment] = playlistUrls((await get(main)).body);
+  const [, serverMain] = playlistUrls(await start('local', 'start.m3u8'));
+  assert.equal((await get(segment)).status, 200);
+
+  store.updateState({ ownerTokens: [] });
+  assert.equal((await get(segment)).status, 404);
+  assert.equal((await get(main)).status, 404);
+  assert.equal((await get(serverMain)).status, 200);
+
+  // The same session under another token gets URLs of its own, so the old ones stay dead.
+  const [, again] = playlistUrls(await start('local', 'start.m3u8', 'device-session'));
+  assert.notEqual(again.split('/')[6], main.split('/')[6]);
+  assert.equal((await get(again)).status, 200);
+  assert.equal((await get(main)).status, 404);
 });

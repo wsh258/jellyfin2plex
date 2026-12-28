@@ -7,6 +7,12 @@ import { ensurePrivateDir, tightenDataFiles, writePrivateFile } from './secureFi
 
 const log = createLogger('store');
 
+export interface OwnerToken {
+  token: string;
+  /** When plex.tv last confirmed it (ms since the epoch); 0 if that is not known. */
+  verifiedAt: number;
+}
+
 export interface PersistentState {
   machineIdentifier: string;
   clientIdentifier: string;
@@ -26,7 +32,7 @@ export interface PersistentState {
   /** The access list synced from plex.tv. It may include people the server is shared with. */
   sharedTokens: string[];
   /** Tokens which plex.tv has confirmed belong to the owner. */
-  ownerTokens: string[];
+  ownerTokens: OwnerToken[];
   assSubtitleMode?: AssSubtitleMode;
 }
 
@@ -56,6 +62,18 @@ export interface IdMapData {
   sections: VirtualSection[];
   nextSectionId: number;
   trackSelections: Record<string, TrackSelection>;
+}
+
+/** Earlier versions stored the bare tokens; those are due for checking. */
+function loadOwnerTokens(raw: unknown): OwnerToken[] {
+  if (!Array.isArray(raw)) return [];
+  const byToken = new Map<string, OwnerToken>();
+  for (const entry of raw as unknown[]) {
+    const { token, verifiedAt } = (typeof entry === 'string' ? { token: entry } : (entry ?? {})) as Partial<OwnerToken>;
+    if (typeof token !== 'string' || !token) continue;
+    byToken.set(token, { token, verifiedAt: Number.isFinite(verifiedAt) ? (verifiedAt as number) : 0 });
+  }
+  return Array.from(byToken.values());
 }
 
 function atomicWriteJson(filePath: string, data: unknown): void {
@@ -124,7 +142,7 @@ export class Store {
       // Earlier versions stored the error text unredacted.
       lastCsrError: loadedState?.lastCsrError && redactText(loadedState.lastCsrError),
       sharedTokens: Array.isArray(loadedState?.sharedTokens) ? loadedState.sharedTokens : [],
-      ownerTokens: Array.isArray(loadedState?.ownerTokens) ? loadedState.ownerTokens : [],
+      ownerTokens: loadOwnerTokens(loadedState?.ownerTokens),
       assSubtitleMode:
         loadedState?.assSubtitleMode === 'burn' || loadedState?.assSubtitleMode === 'sidecar'
           ? loadedState.assSubtitleMode

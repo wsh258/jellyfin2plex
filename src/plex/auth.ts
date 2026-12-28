@@ -1,14 +1,16 @@
+import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { isPrivateIp, type AppConfig } from '../config.js';
 import { createLogger } from '../logger.js';
 import { parseRequestUrl } from '../net/requestTarget.js';
-import { PlexTvError } from '../plextv/client.js';
+import { PlexTvError, type PlexTvClient } from '../plextv/client.js';
 import type { PersistentState, Store } from '../store.js';
 import type { PlexDeps } from './types.js';
 
 const log = createLogger('plex-auth');
 
-const POSITIVE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+// Only refusals are cached. Accepted tokens are kept in the stored state, so that removing one there
+// revokes it from the next request on.
 const NEGATIVE_CACHE_TTL_MS = 60 * 1000;
 // plex.tv could not be asked, so there is no verdict; this only stops a busy client hammering it.
 const UNVERIFIED_CACHE_TTL_MS = 5 * 1000;
@@ -16,7 +18,6 @@ const SYNC_COOLDOWN_MS = 15 * 1000;
 const REFUSAL_WARN_INTERVAL_MS = 10 * 60 * 1000;
 const OWNER_TOKENS_MAX = 100;
 
-const verifiedTokenCache = new Map<string, number>();
 const negativeTokenCache = new Map<string, number>();
 const inFlightTokenChecks = new Map<string, Promise<boolean>>();
 let lastDynamicSyncAt = 0;
@@ -24,7 +25,6 @@ let lastRefusalWarnAt = 0;
 
 /** Forgets every cached token verdict, so that tokens from a previous claim stop working at once. */
 export function resetAuthCaches(): void {
-  verifiedTokenCache.clear();
   negativeTokenCache.clear();
   inFlightTokenChecks.clear();
   lastDynamicSyncAt = 0;
@@ -40,33 +40,66 @@ function isSharingAllowed(config: AppConfig): boolean {
 }
 
 function isKnownOwnerToken(token: string, st: PersistentState): boolean {
-  return token === st.plexToken || st.ownerTokens.includes(token);
+  return token === st.plexToken || st.ownerTokens.some((owner) => owner.token === token);
 }
 
 function isStoredToken(token: string, st: PersistentState, config: AppConfig): boolean {
   return isKnownOwnerToken(token, st) || (isSharingAllowed(config) && st.sharedTokens.includes(token));
 }
 
-type OwnerVerdict = 'owner' | 'other' | 'unverified';
+const hashToken = (token: string) => crypto.createHash('sha256').update(token).digest('hex');
+
+/**
+ * For access which outlives the request (session URLs): identifies the stored token it rests on, or
+ * nothing if the request would be let in without one.
+ */
+export function tokenGrantHash(ctx: PlexRequestContext, deps: PlexDeps): string | undefined {
+  if (deps.config.allowUnauthenticatedLan && ctx.isLan) return undefined;
+  return isStoredToken(ctx.token, deps.store.getState(), deps.config) ? hashToken(ctx.token) : undefined;
+}
+
+export function isTokenHashStillAccepted(hash: string, deps: PlexDeps): boolean {
+  const st = deps.store.getState();
+  const candidates = [st.plexToken, ...st.ownerTokens.map((owner) => owner.token), ...st.sharedTokens];
+  return candidates.some(
+    (token) => token !== undefined && hashToken(token) === hash && isStoredToken(token, st, deps.config),
+  );
+}
+
+export type OwnerVerdict = 'owner' | 'other' | 'unverified';
+
+/** Asks plex.tv whose token this is. Only "owner" and "other" are definite answers. */
+export async function askTokenOwner(
+  token: string,
+  client: PlexTvClient,
+  store: Store,
+): Promise<{ verdict: OwnerVerdict; username?: string }> {
+  try {
+    const user = await client.getUser(token);
+    // Read after waiting: the server may have been unclaimed meanwhile.
+    const cur = store.getState();
+    if (!cur.claimed || !cur.ownerId || user.id !== cur.ownerId) return { verdict: 'other' };
+    return { verdict: 'owner', username: user.username };
+  } catch (err) {
+    if (err instanceof PlexTvError && (err.status === 401 || err.status === 403)) return { verdict: 'other' };
+    log.debug('Token verification failed', { err: err instanceof Error ? err.message : String(err) });
+    return { verdict: 'unverified' };
+  }
+}
 
 /** Asks plex.tv whose token this is, and remembers it if it is the owner's. */
 async function verifyOwnerToken(token: string, deps: PlexDeps): Promise<OwnerVerdict> {
   if (!deps.config.enablePlexTv) return 'unverified';
-  try {
-    const user = await deps.registrar.serverClient.getUser(token);
-    // Read after waiting: the server may have been unclaimed meanwhile.
+  const { verdict, username } = await askTokenOwner(token, deps.registrar.serverClient, deps.store);
+  if (verdict === 'owner') {
     const cur = deps.store.getState();
-    if (!cur.claimed || !cur.ownerId || user.id !== cur.ownerId) return 'other';
-    if (!cur.ownerTokens.includes(token)) {
-      deps.store.updateState({ ownerTokens: [...cur.ownerTokens, token].slice(-OWNER_TOKENS_MAX) });
-      log.info('Accepted verified owner device token', { username: user.username });
+    if (!isKnownOwnerToken(token, cur)) {
+      const ownerTokens = [...cur.ownerTokens, { token, verifiedAt: Date.now() }].slice(-OWNER_TOKENS_MAX);
+      deps.store.updateState({ ownerTokens });
+      log.info('Accepted verified owner device token', { username });
     }
-    return 'owner';
-  } catch (err) {
-    if (err instanceof PlexTvError && (err.status === 401 || err.status === 403)) return 'other';
-    log.debug('Dynamic token verification failed', { err: err instanceof Error ? err.message : String(err) });
-    return 'unverified';
   }
+  return verdict;
 }
 
 /** True only for the server's own token or one plex.tv confirms is the owner's. */
@@ -205,11 +238,6 @@ export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDep
   }
 
   const now = Date.now();
-  const cachedOkUntil = verifiedTokenCache.get(ctx.token);
-  if (cachedOkUntil && now < cachedOkUntil) {
-    ctx.authenticated = true;
-    return true;
-  }
   const cachedFailUntil = negativeTokenCache.get(ctx.token);
   if (cachedFailUntil && now < cachedFailUntil) {
     return false;
@@ -232,18 +260,12 @@ export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDep
         await deps.registrar.syncSharedTokens().catch((err) => {
           log.debug('Access token sync failed', { err: err instanceof Error ? err.message : String(err) });
         });
-        if (deps.store.getState().sharedTokens.includes(ctx.token)) {
-          verifiedTokenCache.set(ctx.token, Date.now() + POSITIVE_CACHE_TTL_MS);
-          return true;
-        }
+        if (deps.store.getState().sharedTokens.includes(ctx.token)) return true;
       }
 
       // 2. Fallback: verify directly with servers.plex.tv/api/v2/user (owner token check)
       const verdict = await verifyOwnerToken(ctx.token, deps);
-      if (verdict === 'owner') {
-        verifiedTokenCache.set(ctx.token, Date.now() + POSITIVE_CACHE_TTL_MS);
-        return true;
-      }
+      if (verdict === 'owner') return true;
       const ttl = verdict === 'other' ? NEGATIVE_CACHE_TTL_MS : UNVERIFIED_CACHE_TTL_MS;
       negativeTokenCache.set(ctx.token, Date.now() + ttl);
       if (!sharing) warnOwnerOnly(verdict);
