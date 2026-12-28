@@ -8,7 +8,7 @@ import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough, Readable } from 'node:stream';
+import { Readable } from 'node:stream';
 import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { test, type TestContext } from 'node:test';
@@ -21,24 +21,10 @@ import { DualServer, type DualServerOptions } from '../src/net/dualServer.js';
 import { pipeToResponse } from '../src/net/pipeToResponse.js';
 import { authenticateRequest, buildPlexContext, resetAuthCaches } from '../src/plex/auth.js';
 import { estimateMediaSize, mapJellyfinItemToPlex, normalizeContainer, ticksToMs } from '../src/plex/mapper.js';
-import { buildSplitDashMpd, resetFfmpegAvailability } from '../src/plex/playback/dashManager.js';
 import { decidePlayback } from '../src/plex/playback/decision.js';
 import { splitFmp4Init, splitFmp4Segment } from '../src/plex/playback/fmp4Split.js';
 import { buildTimelineDashMpd, extractMasterCodecs, parseJellyfinHlsPlaylist } from '../src/plex/playback/jellyfinDash.js';
-import {
-  buildLocalHlsMasterPlaylist,
-  buildLocalHlsVodPlaylist,
-  rewriteLocalHlsPlaylist,
-  LocalHlsManager,
-} from '../src/plex/playback/localHlsManager.js';
-import { readLines, sanitizeMediaOutput } from '../src/plex/playback/mediaOutput.js';
-import {
-  getStrmProbeCacheCount,
-  mapFormatToContainer,
-  needsStrmProbe,
-  probeStrmUrl,
-  resolveDirectContentType,
-} from '../src/plex/playback/strmProbe.js';
+import { sanitizeUrls } from '../src/plex/playback/sanitizeUrls.js';
 import {
   cleanSubtitleText,
   disposePlaybackManagers,
@@ -46,6 +32,7 @@ import {
   resolveTranscodeSubtitleFormat,
   rewriteHlsPlaylist,
   subtitleContentType,
+  resolveDirectContentType,
 } from '../src/plex/routes/playback.js';
 import { createPlexHandler } from '../src/plex/router.js';
 import { marshalPlex, sendPlex, setPlexCorsHeaders } from '../src/plex/serializer.js';
@@ -190,14 +177,14 @@ test('Store persists idMap, sections (including split mixed library), and track 
   }
 });
 
-test('mapper estimates STRM size and converts Jellyfin metadata accurately', () => {
+test('mapper estimates a missing size and converts Jellyfin metadata accurately', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-map-'));
   try {
     const store = new Store(tmpDir);
     const durationMs = ticksToMs(71_322_240_000)!;
     assert.equal(durationMs, 7_132_224);
 
-    const est = estimateMediaSize({ Id: 'x', Size: 160, Bitrate: 2_000_000 }, durationMs);
+    const est = estimateMediaSize({ Id: 'x', Bitrate: 2_000_000 }, durationMs);
     assert.ok(est > 1_000_000_000, `Expected estimated size > 1GB, got ${est}`);
 
     const mapped = mapJellyfinItemToPlex(
@@ -215,9 +202,7 @@ test('mapper estimates STRM size and converts Jellyfin metadata accurately', () 
           {
             Id: 'caef1f9e1aeb1c05edacad4d159f4c16',
             Container: 'mov,mp4,m4a,3gp,3g2,mj2',
-            Size: 160,
             Bitrate: 2_114_796,
-            IsRemote: true,
             RunTimeTicks: 71_322_240_000,
             MediaStreams: [
               { Type: 'Video', Index: 0, Codec: 'h264', Width: 1920, Height: 1080, AverageFrameRate: 23.976 },
@@ -228,7 +213,7 @@ test('mapper estimates STRM size and converts Jellyfin metadata accurately', () 
         ],
       },
       store,
-      { sectionId: 1, libraryId: 'lib-strm', type: 'movie', title: 'Movies strm', uuid: 'u1', sourceName: 'Movies strm', isSplit: false },
+      { sectionId: 1, libraryId: 'lib-films', type: 'movie', title: 'Films', uuid: 'u1', sourceName: 'Films', isSplit: false },
     );
 
     assert.equal(mapped.type, 'movie');
@@ -689,50 +674,12 @@ test('Store drops persisted non-Jellyfin sections', () => {
   }
 });
 
-test('STRM Content-Type sanitizer, needsStrmProbe, ASS sidecar preference', () => {
+test('direct play Content-Type sanitizer and ASS sidecar preference', () => {
   assert.equal(resolveDirectContentType('application/x-www-form-urlencoded; charset=utf-8', 'video/mp4'), 'video/mp4');
   assert.equal(resolveDirectContentType('text/html', 'video/x-matroska'), 'video/x-matroska');
   assert.equal(resolveDirectContentType('video/mp4', 'application/octet-stream'), 'video/mp4');
   assert.equal(resolveDirectContentType('audio/mp4', 'video/mp4'), 'audio/mp4');
   assert.equal(resolveDirectContentType(null, 'video/mp4'), 'video/mp4');
-
-  assert.equal(
-    needsStrmProbe(
-      { Id: '1', Name: 'LOTR', Type: 'Movie' },
-      { Id: '1', IsRemote: true, Protocol: 'Http', Container: 'strm', Path: 'https://example.com/a.mkv', MediaStreams: [] },
-    ),
-    true,
-  );
-  assert.equal(
-    needsStrmProbe(
-      { Id: '2', Name: 'Local', Type: 'Movie', RunTimeTicks: 10_000_000 },
-      {
-        Id: '2',
-        IsRemote: false,
-        Protocol: 'File',
-        Container: 'mkv',
-        Path: '/mnt/a.mkv',
-        RunTimeTicks: 10_000_000,
-        MediaStreams: [{ Type: 'Video', Index: 0 }],
-      },
-    ),
-    false,
-  );
-  assert.equal(
-    needsStrmProbe(
-      { Id: '3', Name: 'ProbedMp4', Type: 'Movie', RunTimeTicks: 10_000_000 },
-      {
-        Id: '3',
-        IsRemote: true,
-        Protocol: 'Http',
-        Container: 'mp4',
-        Path: 'https://example.com/b.mp4',
-        RunTimeTicks: 10_000_000,
-        MediaStreams: [{ Type: 'Video', Index: 0 }],
-      },
-    ),
-    false,
-  );
 
   const assSidecar = decidePlayback({
     container: 'mkv',
@@ -755,10 +702,7 @@ test('STRM Content-Type sanitizer, needsStrmProbe, ASS sidecar preference', () =
   assert.equal(assSidecar.subtitleDecision, 'sidecar');
 });
 
-test('RMVB container mapping, legacy codec rejection, HLS audio copy rules, and local HLS playlist rewriting', () => {
-  assert.equal(mapFormatToContainer('rm'), 'rmvb');
-  assert.equal(mapFormatToContainer('flv'), 'flv');
-  assert.equal(mapFormatToContainer('asf'), 'asf');
+test('RMVB container mapping, legacy codec rejection and HLS audio copy rules', () => {
   assert.equal(normalizeContainer('rmvb'), 'rmvb');
   assert.equal(normalizeContainer('rm'), 'rmvb');
   assert.equal(normalizeContainer(undefined, 'https://example.com/movie.rmvb'), 'rmvb');
@@ -825,122 +769,9 @@ test('RMVB container mapping, legacy codec rejection, HLS audio copy rules, and 
     assert.equal(dec.targetAudioCodec, audioCodec);
   }
 
-  const master = buildLocalHlsMasterPlaylist('sess-abc', {
-    width: 1280,
-    height: 720,
-    videoCodec: 'h264',
-    audioCodec: 'aac',
-    bandwidthBps: 4_000_000,
-    hasAudio: true,
-  });
-  assert.match(master, /^#EXTM3U/m);
-  assert.match(master, /\/video\/:\/transcode\/universal\/session\/sess-abc\/localhls\/index\.m3u8/);
-
-  const rewritten = rewriteLocalHlsPlaylist(
-    '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.000,\nseg_00000.ts\n#EXTINF:4.000,\nseg_00001.ts\n',
-    'sess-abc',
-  );
-  assert.match(rewritten, /^\/video\/:\/transcode\/universal\/session\/sess-abc\/localhls\/seg_00000\.ts$/m);
-  assert.match(rewritten, /^\/video\/:\/transcode\/universal\/session\/sess-abc\/localhls\/seg_00001\.ts$/m);
 });
 
-test('buildLocalHlsVodPlaylist emits full VOD playlist and remote STRMs ignore bitrate caps', () => {
-  const vod0 = buildLocalHlsVodPlaylist('sess-1', 10_500, 4, 0);
-  assert.match(vod0, /#EXT-X-PLAYLIST-TYPE:VOD/);
-  assert.match(vod0, /#EXT-X-ENDLIST/);
-  const segs0 = vod0.split('\n').filter((l) => l.endsWith('.ts'));
-  assert.equal(segs0.length, 3);
-  assert.match(segs0[0], /\/video\/:\/transcode\/universal\/session\/sess-1\/localhls\/seg_00000\.ts$/);
-  assert.match(segs0[2], /\/video\/:\/transcode\/universal\/session\/sess-1\/localhls\/seg_00002\.ts$/);
-  assert.match(vod0, /#EXTINF:2\.500000,/);
-
-  const vod4 = buildLocalHlsVodPlaylist('sess-1', 10_500, 4, 4);
-  const segs4 = vod4.split('\n').filter((l) => l.endsWith('.ts'));
-  assert.equal(segs4.length, 2);
-  assert.match(vod4, /#EXTINF:2\.500000,/);
-
-  for (const [label, platform, product, device, profileName, protocol] of [
-    ['android', 'Android', 'Plex for Android (Mobile)', 'Android', 'Generic', 'hls'],
-    ['ps5', 'PlayStation', 'Plex for PlayStation', 'PS5', 'PlayStation', 'dash'],
-  ] as const) {
-    const dec = decidePlayback({
-      container: 'mkv',
-      videoCodec: 'hevc',
-      audioCodec: 'truehd',
-      audioChannels: 8,
-      directPlayRequested: false,
-      directStreamRequested: true,
-      protocol,
-      subtitlesMode: 'auto',
-      sourceBitrateKbps: 60_000,
-      maxVideoBitrateKbps: 20_000,
-      platform,
-      product,
-      device,
-      profileName,
-      isRemoteStrm: true,
-    });
-    assert.equal(dec.videoDecision, 'copy', `${label} should copy STRM HEVC video`);
-    assert.equal(dec.audioDecision, 'transcode', `${label} should transcode TrueHD audio`);
-  }
-});
-
-test('buildSplitDashMpd picks accurate HEVC profile/level and PS5 skips PGS burn-in for remote STRMs', () => {
-  const base = {
-    sessionId: 'ps5-s1',
-    durationMs: 600_000,
-    segmentDurationSec: 6,
-    videoCodec: 'hevc',
-    audioCodec: 'aac',
-    audioChannels: 6,
-    audioSampleRate: 48000,
-    videoBitrateBps: 8_000_000,
-    audioBitrateBps: 256_000,
-  };
-  assert.match(buildSplitDashMpd({ ...base, width: 3840, height: 2160, videoBitDepth: 10 }), /codecs="hvc1\.2\.4\.L153\.B0"/);
-  assert.match(buildSplitDashMpd({ ...base, width: 1920, height: 1080, videoBitDepth: 10 }), /codecs="hvc1\.2\.4\.L120\.B0"/);
-  assert.match(buildSplitDashMpd({ ...base, width: 1920, height: 1080, videoBitDepth: 8 }), /codecs="hvc1\.1\.6\.L120\.90"/);
-
-  const strmPgs = decidePlayback({
-    container: 'mkv',
-    videoCodec: 'hevc',
-    audioCodec: 'ac3',
-    audioChannels: 6,
-    selectedSubtitleCodec: 'pgs',
-    directPlayRequested: false,
-    directStreamRequested: true,
-    protocol: 'dash',
-    subtitlesMode: 'auto',
-    platform: 'PlayStation',
-    product: 'Plex for PlayStation 5',
-    device: 'PS5',
-    profileName: 'Generic',
-    isRemoteStrm: true,
-  });
-  assert.equal(strmPgs.burnSubtitles, false);
-  assert.equal(strmPgs.videoDecision, 'copy');
-  assert.equal(strmPgs.subtitleDecision, 'none');
-
-  const strmPgsBurn = decidePlayback({
-    container: 'mkv',
-    videoCodec: 'hevc',
-    audioCodec: 'ac3',
-    audioChannels: 6,
-    selectedSubtitleCodec: 'pgs',
-    directPlayRequested: false,
-    directStreamRequested: true,
-    protocol: 'dash',
-    subtitlesMode: 'burn',
-    platform: 'PlayStation',
-    product: 'Plex for PlayStation 5',
-    device: 'PS5',
-    profileName: 'Generic',
-    isRemoteStrm: true,
-  });
-  assert.equal(strmPgsBurn.burnSubtitles, false);
-  assert.equal(strmPgsBurn.videoDecision, 'copy');
-  assert.equal(strmPgsBurn.subtitleDecision, 'none');
-
+test('PS5 burns PGS subtitles in', () => {
   const localPgs = decidePlayback({
     container: 'mkv',
     videoCodec: 'hevc',
@@ -955,7 +786,6 @@ test('buildSplitDashMpd picks accurate HEVC profile/level and PS5 skips PGS burn
     product: 'Plex for PlayStation 5',
     device: 'PS5',
     profileName: 'Generic',
-    isRemoteStrm: false,
   });
   assert.equal(localPgs.burnSubtitles, true);
   assert.equal(localPgs.videoDecision, 'transcode');
@@ -1380,7 +1210,6 @@ async function startPlayback(t: TestContext) {
     JELLYFIN_URL: jfUrl,
     JELLYFIN_API_KEY: 'SECRET',
     DATA_DIR: tmpDir,
-    TRANSCODE_DIR: path.join(tmpDir, 'transcode'),
   });
   const store = new Store(tmpDir);
   store.updateState({ claimed: true, plexToken: 'plex-token' });
@@ -1388,17 +1217,14 @@ async function startPlayback(t: TestContext) {
     { Type: 'Video', Index: 0, Codec: 'h264', Width: 1280, Height: 720 },
     { Type: 'Audio', Index: 1, Codec: 'aac', Channels: 2 },
   ];
-  const item = (id: string, source: Record<string, unknown> = {}) => ({
+  const item = (id: string) => ({
     Id: id,
     Name: id,
     Type: 'Movie',
     RunTimeTicks: 600_000_000,
-    MediaSources: [{ Id: 'src1', Container: 'mkv', RunTimeTicks: 600_000_000, MediaStreams: streams, ...source }],
+    MediaSources: [{ Id: 'src1', Container: 'mkv', RunTimeTicks: 600_000_000, MediaStreams: streams }],
   });
-  const items = new Map([
-    ['local', item('local')],
-    ['strm', item('strm', { IsRemote: true, Protocol: 'Http', Path: `${jfUrl}/remote.mkv` })],
-  ]);
+  const items = new Map([['local', item('local')]]);
   const stopped: string[] = [];
   const jellyfin = {
     baseUrl: jfUrl,
@@ -1523,46 +1349,19 @@ test('idle HLS sessions expire, ping keeps them alive, and stop ends them', asyn
   assert.equal((await get(again)).status, 404);
 });
 
-test('DASH and local HLS URLs carry the random session component', async (t) => {
-  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-bin-'));
-  const oldPath = process.env.PATH;
-  t.after(() => {
-    process.env.PATH = oldPath;
-    fs.rmSync(bin, { recursive: true, force: true });
-    resetFfmpegAvailability();
-  });
-  // Stands in for ffmpeg: writes one segment next to the requested output, then idles.
-  fs.writeFileSync(
-    path.join(bin, 'ffmpeg'),
-    '#!/bin/sh\n[ "$1" = "-version" ] && exit 0\nfor last; do :; done\necho x > "$(dirname "$last")/seg_00000.ts"\nexec sleep 30\n',
-    { mode: 0o755 },
-  );
-  process.env.PATH = `${bin}:${oldPath}`;
-  resetFfmpegAvailability();
+test('DASH URLs carry the random session component', async (t) => {
   const { get, start, control } = await startPlayback(t);
   const tokenOf = (body: string) => body.match(/session\/([0-9a-f]{32})\//)![1];
 
-  // Jellyfin DASH, then local DASH: PS5 fetches the MPD twice and must get the same URLs.
-  for (const [id, session] of [['local', 'dash-jf'], ['strm', 'dash-local']]) {
-    const mpd = await start(id, 'start.mpd', session);
-    assert.doesNotMatch(mpd, new RegExp(session));
-    assert.equal(tokenOf(await start(id, 'start.mpd', session)), tokenOf(mpd));
-    const byClientId = await get(`${SESSION_BASE}${session}/0/0.m4s`);
-    assert.equal(byClientId.status, 404);
-  }
-
-  const master = await start('strm', 'start.m3u8');
-  const [index] = playlistUrls(master);
-  assert.equal(index, `${SESSION_BASE}${tokenOf(master)}/localhls/index.m3u8`);
-  assert.equal(tokenOf(await start('strm', 'start.m3u8')), tokenOf(master));
-  const [segment] = playlistUrls((await get(index)).body);
-  assert.ok(segment.startsWith(`${SESSION_BASE}${tokenOf(master)}/localhls/seg_`));
-  assert.equal((await get(segment)).status, 200);
-  assert.equal((await get(segment.replace(tokenOf(master), 'client-session'))).status, 404);
+  // PS5 fetches the MPD twice and must get the same URLs.
+  const mpd = await start('local', 'start.mpd', 'client-session');
+  assert.doesNotMatch(mpd, /client-session/);
+  const token = tokenOf(mpd);
+  assert.equal(tokenOf(await start('local', 'start.mpd', 'client-session')), token);
+  assert.equal((await get(`${SESSION_BASE}client-session/0/0.m4s`)).status, 404);
 
   assert.equal((await control('ping')).status, 200);
   assert.equal((await control('stop')).status, 200);
-  assert.equal((await get(segment)).status, 404);
 });
 
 /** A claimed server (owner id 7) whose plex.tv stubs know an owner device and a shared user. */
@@ -1992,17 +1791,6 @@ function tempDir(t: TestContext, prefix: string): string {
 
 const modeOf = (file: string) => fs.statSync(file).mode & 0o777;
 
-/** Puts an executable shell script on PATH for the duration of the test. */
-function fakeExecutable(t: TestContext, name: string, script: string): void {
-  const bin = tempDir(t, 'j2p-bin-');
-  const oldPath = process.env.PATH;
-  t.after(() => {
-    process.env.PATH = oldPath;
-  });
-  fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${script}`, { mode: 0o755 });
-  process.env.PATH = `${bin}:${oldPath}`;
-}
-
 test('files holding secrets are created private, in a private new data directory', (t) => {
   const dataDir = path.join(tempDir(t, 'j2p-modes-'), 'nested', 'data');
   const store = new Store(dataDir);
@@ -2021,7 +1809,7 @@ test('files holding secrets are created private, in a private new data directory
 test('existing secret files are tightened at start-up, but not an existing directory', (t) => {
   const dataDir = tempDir(t, 'j2p-loose-');
   fs.chmodSync(dataDir, 0o755);
-  const secret = ['state.json', 'idmap.json', 'strm-probe.json', 'plex.key', 'plex.key.tmp', 'state.json.12.34.tmp', 'strm-probe.json.12.34.tmp', 'idmap.json.12.34.tmp'];
+  const secret = ['state.json', 'idmap.json', 'plex.key', 'plex.key.tmp', 'state.json.12.34.tmp', 'idmap.json.12.34.tmp'];
   for (const name of [...secret, 'other.txt']) {
     fs.writeFileSync(path.join(dataDir, name), '{}');
     fs.chmodSync(path.join(dataDir, name), 0o644);
@@ -2050,16 +1838,15 @@ test('a filesystem which refuses chmod only causes warnings', (t) => {
   assert.match(lines.join('\n'), /Could not restrict file permissions.*EPERM/);
 });
 
-test('the STRM probe cache drops stored URLs and is made private', (t) => {
+test('the .strm probe cache of earlier versions is deleted', (t) => {
   const dataDir = tempDir(t, 'j2p-probe-');
-  const file = path.join(dataDir, 'strm-probe.json');
-  const entry = { url: 'https://cdn.example/a?sig=hunter2', container: 'mkv', durationMs: 1, size: 1, bitrate: 1, streams: [], probedAt: Date.now() };
-  fs.writeFileSync(file, JSON.stringify({ fresh: entry, expired: { ...entry, probedAt: 0 } }));
-  fs.chmodSync(file, 0o644);
-
-  assert.equal(getStrmProbeCacheCount(dataDir), 1);
-  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /url|hunter2/);
-  assert.equal(modeOf(file), 0o600);
+  const names = ['strm-probe.json', 'strm-probe.json.12.34.tmp'];
+  for (const name of [...names, 'other.txt']) {
+    fs.writeFileSync(path.join(dataDir, name), '{"a":{"url":"https://cdn.example/a?sig=hunter2"}}');
+  }
+  new Store(dataDir);
+  for (const name of names) assert.equal(fs.existsSync(path.join(dataDir, name)), false, name);
+  assert.equal(fs.existsSync(path.join(dataDir, 'other.txt')), true);
 });
 
 test('redactText removes each form of secret and keeps the rest', () => {
@@ -2086,7 +1873,7 @@ test('redactText removes each form of secret and keeps the rest', () => {
     '{"AccessToken":"hunter2"}',
     '<authentication-token>hunter2</authentication-token>',
     '<user authToken="hunter2"/>',
-    '/video/:/transcode/universal/session/hunter2/localhls/index.m3u8',
+    '/video/:/transcode/universal/session/hunter2/main.m3u8',
   ];
   for (const text of cases) {
     const safe = redactText(text);
@@ -2153,62 +1940,18 @@ test('the Plex port logs a failed request without its query', async (t) => {
   assert.doesNotMatch(lines[0], /hunter/);
 });
 
-test('an ffprobe failure is logged without the command line or signed URL', async (t) => {
-  // Echoes its whole command line, as a worst case, then the URL as ffprobe does.
-  fakeExecutable(t, 'ffprobe', 'echo "$@" >&2\nfor last; do :; done\necho "$last: Server returned 403 Forbidden" >&2\nexit 3\n');
-  const lines = captureLogs(t);
-  const url = 'https://user:hunter2@cdn.example/d/hunter3/My Film.mkv?sig=hunter4&h=hunter5';
-
-  assert.equal(await probeStrmUrl(url, { Cookie: 'id=hunter6', 'X-Custom': 'hunter7' }), null);
-  assert.equal(lines.length, 1);
-  assert.doesNotMatch(lines[0], /hunter/);
-  assert.match(lines[0], /"code":3/);
-  assert.match(lines[0], /https:\/\/cdn\.example: Server returned 403 Forbidden/);
-});
-
-test('ffmpeg output is sanitised in logs and in the errors it causes', async (t) => {
-  fakeExecutable(t, 'ffmpeg', 'echo "https://cdn.example/d/hunter2?k=hunter3: Server returned 403" >&2\nexit 1\n');
-  const manager = new LocalHlsManager(tempDir(t, 'j2p-hls-'));
-  t.after(() => manager.dispose());
-  const lines = captureLogs(t);
-
-  await assert.rejects(
-    manager.startOrReuse({
-      sessionId: 's',
-      urlId: 'u',
-      signature: 'x',
-      inputUrl: 'https://cdn.example/d/hunter2?k=hunter3',
-      startSec: 0,
-      durationSec: 10,
-      copyVideo: true,
-      copyAudio: true,
-    } as unknown as Parameters<LocalHlsManager['startOrReuse']>[0]),
-    (err: Error) => !err.message.includes('hunter') && err.message.includes('https://cdn.example: Server returned 403'),
+test('URLs in error text are cut down to scheme and host', () => {
+  assert.equal(
+    sanitizeUrls('fetch https://user:hunter2@cdn.example/d/hunter3?sig=hunter4: failed'),
+    'fetch https://cdn.example: failed',
   );
-  assert.match(lines.join('\n'), /https:\/\/cdn\.example: Server returned 403/);
-  assert.doesNotMatch(lines.join('\n'), /hunter/);
-});
-
-test('ffmpeg output split between chunks is put back together before it is sanitised', async () => {
-  const stream = new PassThrough();
-  const seen: string[] = [];
-  readLines(stream, (lines) => seen.push(sanitizeMediaOutput(lines)));
-  stream.write('https://cdn.exam');
-  stream.write('ple/d/hunter2?k=');
-  stream.write('hunter3: failed\nx'.concat('y'.repeat(70_000)));
-  stream.write('hunter4\nlast');
-  stream.end();
-  await new Promise((resolve) => stream.on('end', resolve));
-  assert.equal(seen[0], 'https://cdn.example: failed');
-  assert.doesNotMatch(seen.join(), /hunter/);
-  assert.match(seen.at(-1)!, /last$/);
 });
 
 const SECRET_SOURCES: Array<{ name: string; source: Record<string, unknown> }> = [
   { name: 'a local file', source: { Path: '/srv/zqroot/zqfilms/Zq Secret (2020)/zqrelease.mkv', Protocol: 'File' } },
   { name: 'a Windows path', source: { Path: 'Q:\\zqmedia\\zqshows\\zqepisode.mkv', Protocol: 'File' } },
   {
-    name: 'a remote .strm URL',
+    name: 'a remote URL',
     source: {
       Path: 'https://zquser:zqpass@zqcdn.invalid:8443/zqdir/zqfile.mkv?zqexpires=1999999999&zqsig=zqsignature',
       Protocol: 'Http',
@@ -2227,7 +1970,6 @@ for (const { name, source } of SECRET_SOURCES) {
     const config = loadConfig({ JELLYFIN_URL: 'http://127.0.0.1:9', JELLYFIN_API_KEY: 'k', DATA_DIR: tmpDir });
     const store = new Store(tmpDir);
     store.updateState({ claimed: true, plexToken: 'plex-token' });
-    // Complete enough that a .strm item is not probed, so nothing is fetched.
     const item = {
       Id: 'item1',
       Name: 'Movie',
@@ -2303,10 +2045,10 @@ test('the advertised file extension matches the container', (t) => {
   assert.match(media[0].Part[0].file, /^\/media\/\d+\.ts$/);
 });
 
-test('the preferences do not reveal the transcode directory', async (t) => {
+test('the preferences name no transcode directory', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-prefs-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
-  const config = loadConfig({ DATA_DIR: tmpDir, TRANSCODE_DIR: path.join(tmpDir, 'zqtranscode') });
+  const config = loadConfig({ DATA_DIR: tmpDir });
   const store = new Store(tmpDir);
   store.updateState({ claimed: true, plexToken: 'plex-token' });
   const deps = { config, store, activeSessions: new Map() } as unknown as PlexDeps;
@@ -2314,7 +2056,6 @@ test('the preferences do not reveal the transcode directory', async (t) => {
   const res = await localRequest(port, '/:/prefs?X-Plex-Token=plex-token');
   assert.equal(res.status, 200);
   assert.match(res.body, /id="TranscoderTempDirectory"[^>]* value=""/);
-  assert.doesNotMatch(res.body, /zqtranscode/);
 });
 
 /**
@@ -3089,36 +2830,6 @@ test('pipeToResponse releases its source if the client has already gone', async 
   client.socket.destroy();
   await done;
   assert.equal(source?.destroyed, true);
-});
-
-test('a local HLS segment file is closed when the client leaves early', async (t) => {
-  if (!fs.existsSync('/proc/self/fd')) return t.skip('needs /proc');
-  const dir = fs.realpathSync(tempDir(t, 'j2p-seg-'));
-  const segment = path.join(dir, 'seg_00000.ts');
-  fs.writeFileSync(segment, Buffer.alloc(32 * 1024 * 1024));
-  const manager = new LocalHlsManager(path.join(dir, 'root'));
-  t.after(() => manager.dispose());
-  const session = { dir, stopping: false, baseSegNum: 0, generation: 0, restarting: null, lastAccess: 0 };
-  (manager as unknown as { sessions: Map<string, unknown> }).sessions.set('s', session);
-  const openCount = () =>
-    fs.readdirSync('/proc/self/fd').filter((fd) => {
-      try {
-        return fs.readlinkSync(`/proc/self/fd/${fd}`) === segment;
-      } catch {
-        return false;
-      }
-    }).length;
-  const port = await listenOnLoopback(t, (req, res) => void manager.serveAsset(req, res, 's', 'seg_00000.ts'));
-
-  const client = await openClient(port, false);
-  client.socket.write(GET);
-  await client.waitFor('200 OK');
-  client.socket.pause();
-  await pause(100);
-  assert.equal(openCount(), 1);
-  client.socket.destroy();
-  for (let i = 0; i < 100 && openCount() > 0; i++) await pause(20);
-  assert.equal(openCount(), 0);
 });
 
 test('an upstream stream is dropped when the client leaves a proxied direct play', async (t) => {

@@ -20,7 +20,6 @@ export interface DecisionInput {
   device: string;
   profileName: string;
   preferAssSidecar?: boolean;
-  isRemoteStrm?: boolean;
 }
 
 export interface PlaybackDecision {
@@ -101,11 +100,11 @@ export function decidePlayback(input: DecisionInput): PlaybackDecision {
   }
 
   let burnSubtitles = false;
-  if (subCodec && input.subtitlesMode === 'burn' && !input.isRemoteStrm) {
+  if (subCodec && input.subtitlesMode === 'burn') {
     burnSubtitles = true;
     directPlayOk = false;
     reasons.push('Selected subtitle requires burn-in.');
-  } else if (subCodec && isImageSubtitleCodec(subCodec) && clientKind !== 'native' && !input.isRemoteStrm) {
+  } else if (subCodec && isImageSubtitleCodec(subCodec) && clientKind !== 'native') {
     burnSubtitles = true;
     directPlayOk = false;
     reasons.push(`Image subtitle (${subCodec}) requires burn-in on ${clientKind}.`);
@@ -122,13 +121,11 @@ export function decidePlayback(input: DecisionInput): PlaybackDecision {
     reasons.push(`ASS subtitle (${subCodec}) requires burn-in on ${clientKind} to preserve styling and fonts.`);
   }
 
-  const bitrateExceeded =
-    !input.isRemoteStrm &&
-    Boolean(
-      input.maxVideoBitrateKbps &&
-        input.sourceBitrateKbps &&
-        input.sourceBitrateKbps > input.maxVideoBitrateKbps * 1.15,
-    );
+  const bitrateExceeded = Boolean(
+    input.maxVideoBitrateKbps &&
+      input.sourceBitrateKbps &&
+      input.sourceBitrateKbps > input.maxVideoBitrateKbps * 1.15,
+  );
   if (bitrateExceeded) {
     directPlayOk = false;
     reasons.push(`Source bitrate ${input.sourceBitrateKbps} kbps exceeds limit ${input.maxVideoBitrateKbps} kbps.`);

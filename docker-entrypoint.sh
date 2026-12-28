@@ -55,7 +55,7 @@ probe=$(mktemp "$dir/.write-test.XXXXXX" 2>/dev/null) ||
 rm -f -- "$probe"
 
 # An unreadable state file would be taken for a missing one, and replaced.
-for name in state.json idmap.json strm-probe.json plex.key plex.crt admin-token; do
+for name in state.json idmap.json plex.key plex.crt admin-token; do
   file=$dir/$name
   [ ! -e "$file" ] || head -c 1 -- "$file" >/dev/null 2>&1 ||
     fail "$file is not readable by uid $(id -u). $hint"

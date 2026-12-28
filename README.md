@@ -14,7 +14,7 @@ This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex
 ## Contents
 
 - [Core features](#core-features)
-- [Playback, STRM and subtitle strategy](#playback-strm-and-subtitle-strategy)
+- [Playback and subtitle strategy](#playback-and-subtitle-strategy)
 - [Quick start (Docker Compose)](#quick-start-docker-compose)
 - [PS5 connection and DNS troubleshooting](#ps5-connection-and-dns-troubleshooting)
 - [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user)
@@ -42,14 +42,10 @@ This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex
   - **Two-way sync of playback progress, On Deck / Continue Watching, and watched status (Scrobble)** with a chosen Jellyfin user;
   - `api_key` is stripped from every proxied playlist and segment URL, so **the Jellyfin API key is never leaked to clients**.
 
-### 2. PS5 / Android / Web playback and the `.strm` remote direct-link engine
+### 2. PS5 / Android / Web playback
 - **Direct Play first**: compatible containers and codecs (such as `MP4 + H.264/HEVC + AAC/AC3/EAC3`) play directly with no transcoding, with `Range` / `206 Partial Content` passed through.
-- **Pure TypeScript ISO-BMFF (fMP4) demuxed DASH engine**: parses and splits the audio and video tracks from Jellyfin transcodes or FFmpeg output in real time, and generates a `start.mpd` with an RLE-compressed `<SegmentTimeline>`. This avoids the seek freezes of progressive streams and gives near-instant seeking on PS5.
-- **Deep optimisation for `.strm` remote links**:
-  - For `.strm` files without complete media stream information, the first access triggers a lightweight local `ffprobe` to detect the real codecs, resolution, bit depth, audio/subtitle tracks and duration. The result is cached in `/data/strm-probe.json` (with support for estimating a virtual file size, which improves client compatibility);
-  - Three values of `STRM_MODE`: `jellyfin` (default), `proxy` (this service connects and forwards directly, refreshing the link automatically on 302), and `redirect` (returns a 302 redirect so the client connects directly. **This reveals the URL, including any credentials or signature in it, to every client that can play the item**, people the server is shared with included; use `jellyfin` or `proxy` if the URL must stay private);
-  - **Avoids heavy Jellyfin 4K HDR transcoding (`-c:v copy`)**: when remote `.strm` media has an incompatible audio codec or container, the local FFmpeg repackages it without re-encoding the video (a full **VOD HLS** playlist with `#EXT-X-PLAYLIST-TYPE:VOD` + `#EXT-X-ENDLIST` on Android; demuxed **DASH** on PS5). It adds the `hvc1` tag for HEVC, generates accurate profile/level declarations (such as `hvc1.2.4.L153.B0` for 4K 10-bit and `hvc1.2.4.L120.B0` for 1080p 10-bit), injects `-output_ts_offset` to align timestamps when restarting after a seek, and never triggers server-side PGS image subtitle burn-in or bitrate reduction for remote `.strm` files.
-  - **Legacy container and codec support**: full mapping of the `rm`/`rmvb`, `flv`, `asf`/`wmv`, `mpeg` and `ogg` containers, with codecs that clients do not support (such as `rv40`/`rv30`/`cook`) automatically routed to the transcoding path.
+- **Pure TypeScript ISO-BMFF (fMP4) demuxed DASH engine**: parses and splits the audio and video tracks from Jellyfin transcodes in real time, and generates a `start.mpd` with an RLE-compressed `<SegmentTimeline>`. This avoids the seek freezes of progressive streams and gives near-instant seeking on PS5.
+- **Legacy container and codec support**: full mapping of the `rm`/`rmvb`, `flv`, `asf`/`wmv`, `mpeg` and `ogg` containers, with codecs that clients do not support (such as `rv40`/`rv30`/`cook`) automatically routed to the transcoding path.
 
 ### 3. Cross-device subtitle compatibility engine
 - **Universal subtitle endpoints for PS5 / HTML TV / Plex Web (`/video/:/transcode/universal/subtitles` and `/subtitles/:/transcode/universal/start`)**:
@@ -65,16 +61,23 @@ This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex
 
 ---
 
-## Playback, STRM and subtitle strategy
+## Playback and subtitle strategy
 
 | Scenario | PS5 / HTML TV | Plex Web | Android / iOS / Infuse |
 | --- | --- | --- | --- |
 | **Local compatible MP4 (`H.264/HEVC + AAC`)** | Direct Play | Direct Play or DASH, depending on codec | Direct Play |
 | **Local MKV / incompatible audio or video** | Jellyfin hardware transcode → demuxed DASH (near-instant seeking) | Jellyfin transcode → DASH / HLS | Direct Play or local compatibility transcode |
-| **`.strm` remote link (including 4K HDR)** | Local FFmpeg `-c:v copy` demuxed DASH (adds `hvc1` automatically; no PGS burn-in) | Lightweight local remux to DASH / HLS | Local FFmpeg `-c:v copy` full VOD HLS (seek at any time) |
 | **Embedded SRT / TEXT subtitles** | SRT by default from `/transcode/universal/subtitles` (or as specified by `profileExtra`) | ASS by default (libjass rendering supported) | Demuxed from the container during Direct Play (no time spent on full-file extraction) |
 | **Styled ASS / SSA subtitles** | `sidecar` cleaned SRT by default (optional `burn`) | `ASS` soft subtitles or server-side burn-in | Native clients keep ASS and render it directly |
-| **PGS / VOBSUB image subtitles** | Local files are burned in on the server; skipped automatically for remote `.strm` to avoid crashes | Server-side burn-in | Decoded directly by native clients |
+| **PGS / VOBSUB image subtitles** | Server-side burn-in | Server-side burn-in | Decoded directly by native clients |
+
+---
+
+## `.strm` files
+
+`.strm` files are not specifically supported. Such an item is handled like any other, using only what Jellyfin reports about it, and all streaming and transcoding goes through Jellyfin. If Jellyfin has no stream information or duration for it, playback may fail or start in the wrong mode.
+
+Versions which did support them kept a probe cache, `strm-probe.json`, in the data directory. It is deleted at start-up, as it may hold URLs with credentials in them. The `STRM_MODE`, `MAX_TRANSCODES` and `TRANSCODE_DIR` settings are no longer read.
 
 ---
 
@@ -100,14 +103,13 @@ docker compose up -d --build
 > - **Linux / software router / NAS (recommended)**: `docker-compose.yml` uses `network_mode: host` by default. This allows the host's LAN IP to be detected automatically, supports UDP `32414` GDM LAN discovery, and avoids the overhead of port forwarding.
 > - **Windows / macOS Docker Desktop or bridge mode**: edit `docker-compose.yml`, comment out `network_mode: host` and uncomment `ports` (`32400/tcp`, `32401/tcp`, `32414/udp`). Also set `ADVERTISE_IP=your host's LAN IP` explicitly in `.env` (e.g. `192.168.1.100`).
 
-> **Persistent data volume (`/data`)**: `docker-compose.yml` mounts `./data:/data` by default. It holds the claim state (`state.json`), rating key mappings (`idmap.json`), the `.strm` probe cache (`strm-probe.json`) and the generated admin token (`admin-token`), so your configuration survives upgrading and rebuilding the container. These files, and the TLS key `plex.key`, are readable by their owner only, and files left open by earlier versions are tightened at start-up. A data directory which the service creates is private too; the permissions of an existing directory are not changed.
+> **Persistent data volume (`/data`)**: `docker-compose.yml` mounts `./data:/data` by default. It holds the claim state (`state.json`), rating key mappings (`idmap.json`) and the generated admin token (`admin-token`), so your configuration survives upgrading and rebuilding the container. These files, and the TLS key `plex.key`, are readable by their owner only, and files left open by earlier versions are tightened at start-up. A data directory which the service creates is private too; the permissions of an existing directory are not changed.
 
-> **The service does not run as root**: the container starts as root only to give the data directory to the unprivileged `node` user (uid and gid 1000), then runs Node and ffmpeg as that user. On the host, `./data` therefore belongs to uid 1000, and you may need `sudo` to read or back it up. (With rootless Docker or user namespaces it appears as the corresponding subordinate uid.)
+> **The service does not run as root**: the container starts as root only to give the data directory to the unprivileged `node` user (uid and gid 1000), then runs Node as that user. On the host, `./data` therefore belongs to uid 1000, and you may need `sudo` to read or back it up. (With rootless Docker or user namespaces it appears as the corresponding subordinate uid.)
 >
 > **Upgrading**: if you cloned `wsh258/jellyfin2plex`, first run `git remote set-url origin https://github.com/sam-truscott/jellyfin2plex.git`. Then run `git pull`, then `docker compose up -d --build`. Root-owned data from earlier versions is taken over automatically; no manual `chown` is needed. Use the new `docker-compose.yml` as it is, or keep the `CHOWN`, `SETGID` and `SETUID` capabilities if you drop the others.
 >
 > - To run as another user, set `user: "<uid>:<gid>"` in `docker-compose.yml`. Nothing is then chowned, so run `sudo chown -R <uid>:<gid> ./data` first; the container stops with a message if it cannot write to the directory or read its files.
-> - If you mount your own `TRANSCODE_DIR`, make it writable by uid 1000 (or your `user:`). Only the data directory is taken over.
 > - `PLEX_PORT` and `ADMIN_PORT` must be 1024 or higher with host networking.
 
 4. Open the admin panel and **claim the server with your Plex account** (required for PS5):
@@ -167,9 +169,9 @@ The panel listens on `http://<host IP>:32401` by default. It is served only on `
 
 **Transcode segment URLs work without a Plex token**, because some native players omit it on segment requests. Instead, each URL carries a random per-session token, and Jellyfin HLS URLs are also signed, so only the exact URLs handed out in a playlist can be fetched (`GET` and `HEAD` only). They stop working after 30 minutes of inactivity, after which playback has to be started again, and as soon as the Plex token they were issued to is revoked (a transcode already running is then left to expire when idle). URLs handed to a LAN client which needed no token stop working once the server is claimed, unless `ALLOW_UNAUTHENTICATED_LAN=true`. A response which is already being sent, such as a direct play download, is not cut off. Treat them as secrets.
 
-**Server paths stay on the server.** The file name reported to Plex clients is a made-up one (`/media/<rating key>.<extension>`), so your directory layout and `.strm` URLs are not part of the metadata. The one deliberate exception is `STRM_MODE=redirect`, which sends the `.strm` URL itself to the client.
+**Server paths stay on the server.** The file name reported to Plex clients is a made-up one (`/media/<rating key>.<extension>`), so your directory layout and remote media URLs are not part of the metadata.
 
-**Logs are redacted.** Known token parameters and headers, URL credentials, claim codes and session tokens are replaced with `REDACTED`, and URLs in ffmpeg and ffprobe output are cut down to scheme and host. The one exception is a newly generated admin token, which is logged once so that you can read it. Redaction cannot recognise every secret, so check a log before sharing it.
+**Logs are redacted.** Known token parameters and headers, URL credentials, claim codes and session tokens are replaced with `REDACTED`, and URLs in direct play errors are cut down to scheme and host. The one exception is a newly generated admin token, which is logged once so that you can read it. Redaction cannot recognise every secret, so check a log before sharing it.
 
 Claiming through the Plex port (`POST /myplex/claim`) is refused for requests from other websites (any `Origin` other than the server's own or `https://app.plex.tv`; before the first claim, also any `Host` not listed under [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user)), and once claimed only the owner may call it.
 
@@ -179,7 +181,7 @@ It covers all day-to-day administration:
 
 - **Plex claim and connection status**: one-click OAuth PIN claim, manual `claim-` claim, unclaiming, republishing the LAN connection, manually requesting or refreshing the `*.plex.direct` certificate, and viewing the PubSub heartbeat and GDM status.
 - **Source server and library management**: view the Jellyfin server version and currently bound user, and refresh all Jellyfin library sections with one click.
-- **Playback and subtitle settings**: switch the global ASS subtitle mode on the fly (`sidecar` soft subtitles without burn-in / `burn` server-side burn-in), view and clear the `.strm` `ffprobe` probe cache, and check that `ffmpeg` is available.
+- **Playback and subtitle settings**: switch the global ASS subtitle mode on the fly (`sidecar` soft subtitles without burn-in / `burn` server-side burn-in).
 - **Active session status**: view connected clients and details of the library `sectionId` and type mappings.
 
 ---
@@ -240,9 +242,6 @@ This applies when `ENABLE_PLEX_TV` is `true` (the default). Nothing is sent on a
 | `ADVERTISE_PORT` | Same as `PLEX_PORT` | Port reported to `plex.tv` |
 | `PLEX_CLAIM` | Empty | `claim-xxxx` code for automatic claiming on first start (valid for 4 minutes; you can instead claim via OAuth login in the admin panel after startup) |
 | `DATA_DIR` | `./data` | Persistent data directory (always mounted at `/data` in Docker deployments) |
-| `TRANSCODE_DIR` | `jellyfin2plex-transcode` in the system temp directory | Temporary directory for FFmpeg segments and remux cache (cleaned up automatically when playback ends or on idle timeout) |
-| `MAX_TRANSCODES` | `8` | How many local FFmpeg sessions (used for `.strm` files) may exist at once. Each user may have at most half, rounded up (the owner's devices count as one user, as do all LAN clients without a token): beyond that their least recently used one is stopped. When others have filled the rest, playback is refused with `503` |
-| `STRM_MODE` | `jellyfin` | Connection mode for `.strm` remote files: `jellyfin` / `proxy` / `redirect`. `redirect` reveals the URL, credentials included, to every client that can play the item. Where this service follows a `.strm` URL itself, only HTTP(S) redirects are accepted (at most 5), and a redirect to another origin is sent only the `User-Agent`, `Referer`, `Accept` and `Accept-Language` of the item's required headers |
 | `ASS_SUBTITLE_MODE` | `sidecar` | ASS/SSA subtitle handling: `sidecar` (convert to external SRT without burn-in, recommended) / `burn` (server-side burn-in) |
 | `ENABLE_PLEX_TV` | `true` | Allow this service to contact `plex.tv` and Plex PubSub. See [Turning plex.tv off](#turning-plextv-off) |
 | `ENABLE_GDM` | `true` | Enable GDM LAN broadcast auto-discovery on UDP `32414` |
@@ -260,7 +259,7 @@ src/
 ├── jellyfin/       # Jellyfin API wrapper, library sync and mixed-library splitting
 ├── net/            # Single-port HTTP/HTTPS server
 ├── plex/
-│   ├── playback/   # Playback decision engine, ISO-BMFF demuxed DASH, VOD HLS, STRM ffprobe
+│   ├── playback/   # Playback decision engine, ISO-BMFF demuxed DASH
 │   └── routes/     # Plex routes (libraries, metadata, Hubs/search, PlayQueue, progress sync, playback and subtitles)
 ├── plextv/         # plex.tv account claiming, CSR/TLS certificate requests, PubSub heartbeat, GDM LAN discovery
 ├── config.ts       # Loading and parsing of environment variables and .env
@@ -270,7 +269,7 @@ tests/              # Unit tests using Node's built-in test runner
 
 ### Local development and testing
 
-Requires **Node.js >= 22.0.0** (some media tool tests need `ffmpeg` / `ffprobe` installed on the system for local verification):
+Requires **Node.js >= 22.0.0**:
 
 ```bash
 npm install

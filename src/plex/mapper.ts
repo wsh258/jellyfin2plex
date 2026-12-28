@@ -160,14 +160,9 @@ export function buildGuid(item: JellyfinItem): { primary: string; all: PlexNode[
   return { primary, all };
 }
 
-/**
- * For .strm files Jellyfin reports Size = ~160 bytes (the size of the .strm text file).
- * Synthesize an estimated byte size from bitrate * duration so Plex clients (including PS5)
- * never treat the video as corrupt/empty.
- */
+/** The file's size, or an estimate if Jellyfin reports none, so that clients do not take the video as empty. */
 export function estimateMediaSize(source: JellyfinMediaSource, durationMs: number): number {
-  const rawSize = source.Size ?? 0;
-  if (rawSize >= 100_000) return rawSize;
+  if (source.Size) return source.Size;
   const bitrateBps = source.Bitrate ?? 4_000_000;
   if (durationMs > 0) {
     return Math.max(10_000_000, Math.round((bitrateBps / 8) * (durationMs / 1000)));
@@ -345,7 +340,7 @@ export function mapMediaSource(opts: MapMediaOptions): PlexNode | null {
     id: ratingKey,
     key: `/library/parts/${ratingKey}/${ts}/file.${fileExt}`,
     duration: durationMs || undefined,
-    // Always synthetic: the real path or .strm URL would show clients the server's directories, or credentials.
+    // Always synthetic: the real path or remote URL would show clients the server's directories, or credentials.
     file: `/media/${ratingKey}.${fileExt}`,
     size,
     container,

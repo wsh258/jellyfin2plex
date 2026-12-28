@@ -6,11 +6,14 @@ const log = createLogger('files');
 
 const PRIVATE_MODE = 0o600;
 /** The data files holding secrets, and the temporary files they are written through. */
-const PRIVATE_FILE = /^(?:(?:state|strm-probe|idmap)\.json|plex\.key)(?:(?:\.\d+\.\d+)?\.tmp)?$/;
+const PRIVATE_FILE = /^(?:(?:state|idmap)\.json|plex\.key)(?:(?:\.\d+\.\d+)?\.tmp)?$/;
 
 function warn(file: string, err: unknown): void {
   log.warn('Could not restrict file permissions', { file, err: err instanceof Error ? err.message : String(err) });
 }
+
+/** The .strm probe cache of earlier versions. It may hold URLs with credentials in them. */
+const OBSOLETE_FILE = /^strm-probe\.json(?:(?:\.\d+\.\d+)?\.tmp)?$/;
 
 /** Creates the directory for its owner only. The mode of an existing directory is left alone. */
 export function ensurePrivateDir(dir: string): void {
@@ -28,7 +31,20 @@ export function tightenFile(file: string): void {
   }
 }
 
-/** Tightens secret files left with looser modes by earlier versions. */
+function removeObsoleteFile(file: string): void {
+  try {
+    fs.rmSync(file, { force: true });
+    log.info('Deleted a file which is no longer used', { file });
+  } catch (err) {
+    log.warn('Could not delete an unused file which may hold credentials', {
+      file,
+      err: err instanceof Error ? err.message : String(err),
+    });
+    tightenFile(file);
+  }
+}
+
+/** Tightens secret files left with looser modes by earlier versions, and deletes those no longer used. */
 export function tightenDataFiles(dataDir: string): void {
   let names: string[];
   try {
@@ -38,7 +54,9 @@ export function tightenDataFiles(dataDir: string): void {
     return;
   }
   for (const name of names) {
-    if (PRIVATE_FILE.test(name)) tightenFile(path.join(dataDir, name));
+    const file = path.join(dataDir, name);
+    if (PRIVATE_FILE.test(name)) tightenFile(file);
+    else if (OBSOLETE_FILE.test(name)) removeObsoleteFile(file);
   }
 }
 

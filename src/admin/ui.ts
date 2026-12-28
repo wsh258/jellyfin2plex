@@ -5,8 +5,6 @@ import { createLogger, redactText } from '../logger.js';
 import { isSameOrigin } from '../net/origin.js';
 import { answerFailure, BadRequestError, parseRequestUrl } from '../net/requestTarget.js';
 import { AddressBuckets } from '../net/tokenBucket.js';
-import { isFfmpegAvailable } from '../plex/playback/dashManager.js';
-import { clearStrmProbeCache, getStrmProbeCacheCount } from '../plex/playback/strmProbe.js';
 import type { PlexDeps } from '../plex/types.js';
 import { PlexTvDisabledError } from '../plextv/client.js';
 import type { GdmResponder } from '../plextv/gdm.js';
@@ -227,10 +225,6 @@ function buildHtml(nonce: string): string {
       </select>
       <button id="btnSettings" class="secondary">Save settings</button>
     </div>
-    <div class="row" style="margin-top:12px;">
-      <span style="font-size:13px;color:var(--muted);">STRM probe cache entries: <b id="strmProbeCount">0</b></span>
-      <button id="btnClearStrm" class="secondary">Clear STRM probe cache</button>
-    </div>
     <div id="settingsMsg" class="msg" style="display:none;"></div>
   </div>
 
@@ -334,7 +328,6 @@ async function loadStatus() {
       kv('PubSub online', d.plex.presence.connected ? 'Connected (' + (d.plex.presence.host || '') + ')' : 'Not connected' + (d.plex.presence.lastError ? ' - ' + d.plex.presence.lastError : '')),
       kv('plex.direct certificate', d.plex.certReady ? 'Ready (' + (d.plex.certSubject || '') + ')' : (d.plex.lastCsrError || 'Not requested')),
       kv('GDM LAN discovery', d.gdmActive ? 'Running (UDP 32414)' : 'Disabled'),
-      kv('FFmpeg DASH segmenting', d.ffmpegAvailable ? 'Available' : 'Unavailable (falling back to HLS fMP4)'),
       kv('Published addresses', (d.plex.publishedUris || []).join(', ') || '-'),
     ].join('');
 
@@ -343,14 +336,11 @@ async function loadStatus() {
       kv('Server name', d.jellyfin.serverName || '-'),
       kv('Version', d.jellyfin.version || '-'),
       kv('Mapped user', d.jellyfin.userName || '-'),
-      kv('STRM mode', d.strmMode),
       kv('ASS subtitle mode', d.assSubtitleMode === 'burn' ? 'Server burn-in' : 'External SRT (no burn-in)'),
     ].join('');
 
     const assSel = document.getElementById('assSubtitleMode');
     if (assSel && d.assSubtitleMode) assSel.value = d.assSubtitleMode;
-    const strmCnt = document.getElementById('strmProbeCount');
-    if (strmCnt) strmCnt.textContent = String(d.strmProbeCount || 0);
 
     const secBody = document.getElementById('secBody');
     if (d.sections.length === 0) {
@@ -458,18 +448,6 @@ async function savePlaybackSettings() {
   }
 }
 
-async function clearStrmCache() {
-  try {
-    const res = await fetch('/api/strm/clear-cache', { method: 'POST', headers: headers() });
-    const d = await res.json();
-    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
-    showMsg('settingsMsg', esc(d.message || 'STRM probe cache cleared'), 'ok');
-    loadStatus();
-  } catch (e) {
-    showMsg('settingsMsg', 'Action failed: ' + esc(e.message), 'err');
-  }
-}
-
 // Listeners rather than onclick attributes, which the Content-Security-Policy blocks.
 document.getElementById('btnRefresh').addEventListener('click', loadStatus);
 document.getElementById('btnLibraries').addEventListener('click', () => postAction('refresh-libraries'));
@@ -480,7 +458,6 @@ document.getElementById('btnCert').addEventListener('click', () => postAction('r
 document.getElementById('btnUnclaim').addEventListener('click', unclaim);
 document.getElementById('btnClaim').addEventListener('click', submitClaim);
 document.getElementById('btnSettings').addEventListener('click', savePlaybackSettings);
-document.getElementById('btnClearStrm').addEventListener('click', clearStrmCache);
 
 loadStatus();
 </script>
@@ -556,10 +533,7 @@ export async function handleAdminRequest(
       sendJson(res, 200, {
         serverName: ctx.deps.config.plexServerName,
         plexPort: ctx.deps.config.plexPort,
-        strmMode: ctx.deps.config.strmMode,
         assSubtitleMode: ctx.deps.store.getState().assSubtitleMode ?? ctx.deps.config.assSubtitleMode,
-        strmProbeCount: getStrmProbeCacheCount(ctx.deps.config.dataDir),
-        ffmpegAvailable: isFfmpegAvailable(),
         gdmActive: ctx.gdm?.isActive() ?? false,
         realCertLoaded: ctx.hasRealCert(),
         plex: ctx.deps.registrar.getStatus(),
@@ -628,12 +602,6 @@ export async function handleAdminRequest(
         assSubtitleMode: mode,
         message: mode === 'burn' ? 'Switched to server-side ASS burn-in' : 'Switched to external SRT soft subtitles (no burn-in)',
       });
-      return true;
-    }
-
-    if (subPath === '/api/strm/clear-cache' && req.method === 'POST') {
-      clearStrmProbeCache(ctx.deps.config.dataDir);
-      sendJson(res, 200, { ok: true, message: 'STRM probe cache cleared', strmProbeCount: 0 });
       return true;
     }
 

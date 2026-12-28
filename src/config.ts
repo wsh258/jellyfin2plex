@@ -2,9 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { LogLevel } from './logger.js';
-import { DEFAULT_MAX_TRANSCODES } from './plex/playback/transcodeSlots.js';
 
-export type StrmMode = 'jellyfin' | 'proxy' | 'redirect';
 export type AssSubtitleMode = 'sidecar' | 'burn';
 
 export interface AppConfig {
@@ -19,15 +17,12 @@ export interface AppConfig {
   advertisePort: number;
   plexClaim?: string;
   dataDir: string;
-  strmMode: StrmMode;
   assSubtitleMode: AssSubtitleMode;
   enablePlexTv: boolean;
   enableGdm: boolean;
   allowUnauthenticatedLan: boolean;
   adminToken?: string;
   logLevel: LogLevel;
-  transcodeDir: string;
-  maxTranscodes: number;
   serverVersion: string;
   apiVersion: string;
 }
@@ -69,17 +64,6 @@ function parseIntPort(val: string | undefined, fallback: number): number {
   return n;
 }
 
-function parsePositiveInt(val: string | undefined, fallback: number): number {
-  const n = /^\d+$/.test(val?.trim() ?? '') ? Number(val) : 0;
-  return n > 0 ? n : fallback;
-}
-
-function parseStrmMode(val: string | undefined): StrmMode {
-  const lower = (val ?? '').trim().toLowerCase();
-  if (lower === 'proxy' || lower === 'redirect' || lower === 'jellyfin') return lower;
-  return 'jellyfin';
-}
-
 function parseAssSubtitleMode(val: string | undefined): AssSubtitleMode {
   return (val ?? '').trim().toLowerCase() === 'burn' ? 'burn' : 'sidecar';
 }
@@ -102,9 +86,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const adminPort = parseIntPort(env.ADMIN_PORT, 32401);
   const advertisePort = parseIntPort(env.ADVERTISE_PORT, plexPort);
   const dataDir = path.resolve((env.DATA_DIR ?? './data').trim() || './data');
-  const transcodeDir = path.resolve(
-    (env.TRANSCODE_DIR ?? path.join(os.tmpdir(), 'jellyfin2plex-transcode')).trim(),
-  );
 
   return {
     jellyfinUrl,
@@ -118,15 +99,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     advertisePort,
     plexClaim: env.PLEX_CLAIM?.trim() || undefined,
     dataDir,
-    strmMode: parseStrmMode(env.STRM_MODE),
     assSubtitleMode: parseAssSubtitleMode(env.ASS_SUBTITLE_MODE),
     enablePlexTv: parseBool(env.ENABLE_PLEX_TV, true),
     enableGdm: parseBool(env.ENABLE_GDM, true),
     allowUnauthenticatedLan: parseBool(env.ALLOW_UNAUTHENTICATED_LAN, false),
     adminToken: env.ADMIN_TOKEN?.trim() || undefined,
     logLevel: parseLogLevel(env.LOG_LEVEL),
-    transcodeDir,
-    maxTranscodes: parsePositiveInt(env.MAX_TRANSCODES, DEFAULT_MAX_TRANSCODES),
     serverVersion: PMS_DEFAULT_VERSION,
     apiVersion: PMS_API_VERSION,
   };

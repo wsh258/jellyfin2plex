@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
@@ -15,7 +14,6 @@ import {
   type PlexRequestContext,
 } from '../auth.js';
 import {
-  estimateMediaSize,
   isImageSubtitleCodec,
   mapJellyfinItemToPlex,
   mapJellyfinStreamsToPlex,
@@ -26,25 +24,15 @@ import {
   parseStreamId,
   ticksToMs,
 } from '../mapper.js';
-import { buildSplitDashMpd, DashManager, isFfmpegAvailable, sanitizeSessionId } from '../playback/dashManager.js';
-import { LocalHlsManager } from '../playback/localHlsManager.js';
-import { sanitizeMediaOutput } from '../playback/mediaOutput.js';
+import { sanitizeUrls } from '../playback/sanitizeUrls.js';
 import { classifyClient, decidePlayback, type ClientKind, type PlaybackDecision } from '../playback/decision.js';
 import {
   buildTimelineDashMpd,
   extractMasterCodecs,
   JellyfinDashManager,
   parseJellyfinHlsPlaylist,
+  sanitizeSessionId,
 } from '../playback/jellyfinDash.js';
-import {
-  enrichStrmItemIfNeeded,
-  invalidateDirectStrmUrl,
-  isRemoteStrmSource,
-  resolveDirectContentType,
-  resolveDirectStrmUrl,
-  type DirectStrmTarget,
-} from '../playback/strmProbe.js';
-import { TranscodeLimitError, TranscodeSlots } from '../playback/transcodeSlots.js';
 import { sendEmptyOk, sendHttpError, sendPlex, type PlexNode } from '../serializer.js';
 import { PLEX_LIBRARY_IDENTIFIER, type PlexDeps } from '../types.js';
 
@@ -112,29 +100,12 @@ let sweepTimer: NodeJS.Timeout | null = null;
 const hlsSessions = new Map<string, HlsProxySession>();
 const sessionDecisions = new Map<string, StoredPlayDecision>();
 let sharedJellyfinDash: JellyfinDashManager | null = null;
-let sharedLocalDash: DashManager | null = null;
-let sharedLocalHls: LocalHlsManager | null = null;
-const transcodeSlots = new TranscodeSlots();
 
 export function getJellyfinDashManager(): JellyfinDashManager {
   if (!sharedJellyfinDash) {
     sharedJellyfinDash = new JellyfinDashManager();
   }
   return sharedJellyfinDash;
-}
-
-export function getLocalDashManager(transcodeDir?: string): DashManager {
-  if (!sharedLocalDash) {
-    sharedLocalDash = new DashManager(`${transcodeDir ?? '/tmp/jellyfin2plex-transcode'}/strm`, transcodeSlots);
-  }
-  return sharedLocalDash;
-}
-
-export function getLocalHlsManager(transcodeDir?: string): LocalHlsManager {
-  if (!sharedLocalHls) {
-    sharedLocalHls = new LocalHlsManager(`${transcodeDir ?? '/tmp/jellyfin2plex-transcode'}/localhls`, transcodeSlots);
-  }
-  return sharedLocalHls;
 }
 
 export function disposePlaybackManagers(): void {
@@ -146,10 +117,6 @@ export function disposePlaybackManagers(): void {
   assetTokensBySession.clear();
   sharedJellyfinDash?.dispose();
   sharedJellyfinDash = null;
-  sharedLocalDash?.dispose();
-  sharedLocalDash = null;
-  sharedLocalHls?.dispose();
-  sharedLocalHls = null;
   hlsSessions.clear();
   sessionDecisions.clear();
 }
@@ -414,18 +381,25 @@ async function resolvePlayItem(ctx: PlexRequestContext, deps: PlexDeps): Promise
   ratingKey: string;
   item: JellyfinItem;
   source: JellyfinMediaSource;
-  probedLocally: boolean;
 } | null> {
   const pathParam = ctx.url.searchParams.get('path') ?? ctx.url.searchParams.get('key') ?? '';
   const ratingKey = parseRatingKeyFromPlayPath(pathParam);
   if (!ratingKey) return null;
   const jfId = deps.store.getJellyfinId(ratingKey);
   if (!jfId) return null;
-  const rawItem = await deps.jellyfin.getItem(jfId);
-  const { item, probedLocally } = await enrichStrmItemIfNeeded(rawItem, deps.config.dataDir);
+  const item = await deps.jellyfin.getItem(jfId);
   const source = item.MediaSources?.[0];
   if (!source) return null;
-  return { ratingKey, item, source, probedLocally };
+  return { ratingKey, item, source };
+}
+
+export function resolveDirectContentType(
+  upstreamCt: string | null | undefined,
+  fallbackContentType: string,
+): string {
+  const clean = upstreamCt?.trim() ?? '';
+  if (/^(?:video|audio)\//i.test(clean)) return clean;
+  return fallbackContentType;
 }
 
 function pipeWebStream(res: ServerResponse, webBody: ReadableStream<Uint8Array> | null): void {
@@ -539,7 +513,6 @@ export async function handleDecision(
     device: ctx.device,
     profileName: ctx.profileName,
     preferAssSidecar: preferAssSidecar(deps),
-    isRemoteStrm: isRemoteStrmSource(source),
   });
 
   const exposeEmbeddedSubtitleKeys = clientKind !== 'native';
@@ -710,8 +683,7 @@ export async function handleDirectPart(
     return;
   }
 
-  const rawItem = await deps.jellyfin.getItem(jfId);
-  const { item } = await enrichStrmItemIfNeeded(rawItem, deps.config.dataDir);
+  const item = await deps.jellyfin.getItem(jfId);
   const source = item.MediaSources?.[0];
   const mediaSourceId = source?.Id ?? jfId;
   const container = normalizeContainer(source?.Container ?? item.Container, source?.Path ?? item.Path);
@@ -725,27 +697,16 @@ export async function handleDirectPart(
           : 'application/octet-stream';
 
   const durationMs = ticksToMs(source?.RunTimeTicks ?? item.RunTimeTicks) ?? 0;
-  const isRemoteStrm = isRemoteStrmSource(source);
 
-  // Handle HEAD safely without hanging on slow remote STRM servers.
+  const streamUrl = () =>
+    deps.jellyfin.buildUrl(`/Videos/${jfId}/stream`, { static: true, MediaSourceId: mediaSourceId });
+
+  // Handle HEAD safely without hanging on a slow upstream.
   if (req.method === 'HEAD') {
-    if (isRemoteStrm) {
-      const estSize = estimateMediaSize(source!, durationMs);
-      res.statusCode = 200;
-      res.setHeader('Content-Type', contentType);
-      res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Content-Length', estSize);
-      res.end();
-      return;
-    }
-    const streamUrl = deps.jellyfin.buildUrl(`/Videos/${jfId}/stream`, {
-      static: true,
-      MediaSourceId: mediaSourceId,
-    });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6000);
     try {
-      const upstream = await fetch(streamUrl, {
+      const upstream = await fetch(streamUrl(), {
         method: 'HEAD',
         headers: deps.jellyfin.authHeaders(),
         signal: controller.signal,
@@ -768,60 +729,20 @@ export async function handleDirectPart(
     return;
   }
 
-  // Handle remote STRM modes
-  if (isRemoteStrm && deps.config.strmMode === 'redirect' && source?.Path) {
-    res.statusCode = 302;
-    res.setHeader('Location', source.Path);
-    res.end();
-    return;
-  }
-
-  const useProxyDirect = isRemoteStrm && deps.config.strmMode === 'proxy' && Boolean(source?.Path);
   const controller = new AbortController();
   req.on('close', () => {
     if (!res.writableEnded) controller.abort();
   });
 
-  const withRange = (headers: Record<string, string>): Record<string, string> =>
-    req.headers.range ? { ...headers, Range: String(req.headers.range) } : headers;
-
   try {
-    const target: DirectStrmTarget = useProxyDirect
-      ? await resolveDirectStrmUrl(source!.Path!, source!.RequiredHttpHeaders)
-      : {
-          url: deps.jellyfin.buildUrl(`/Videos/${jfId}/stream`, { static: true, MediaSourceId: mediaSourceId }),
-          headers: deps.jellyfin.authHeaders(),
-        };
-    let upstream = await fetch(target.url, {
+    const headers = deps.jellyfin.authHeaders();
+    if (req.headers.range) headers.Range = String(req.headers.range);
+    const upstream = await fetch(streamUrl(), {
       method: 'GET',
-      headers: withRange(target.headers),
+      headers,
       redirect: 'follow',
       signal: controller.signal,
     });
-    if (useProxyDirect && (upstream.status === 403 || upstream.status === 410) && source?.Path) {
-      void upstream.body?.cancel().catch(() => {});
-      invalidateDirectStrmUrl(source.Path);
-      const refreshed = await resolveDirectStrmUrl(source.Path, source.RequiredHttpHeaders, true);
-      upstream = await fetch(refreshed.url, {
-        method: 'GET',
-        headers: withRange(refreshed.headers),
-        redirect: 'follow',
-        signal: controller.signal,
-      });
-    } else if (isRemoteStrm && !useProxyDirect && !upstream.ok && upstream.status !== 206 && source?.Path) {
-      void upstream.body?.cancel().catch(() => {});
-      log.warn('Jellyfin direct STRM stream failed, falling back to direct remote URL', {
-        partId,
-        status: upstream.status,
-      });
-      const fallback = await resolveDirectStrmUrl(source.Path, source.RequiredHttpHeaders, true);
-      upstream = await fetch(fallback.url, {
-        method: 'GET',
-        headers: withRange(fallback.headers),
-        redirect: 'follow',
-        signal: controller.signal,
-      });
-    }
     if (!upstream.ok && upstream.status !== 206) {
       sendHttpError(res, upstream.status, 'Upstream stream failed');
       return;
@@ -855,15 +776,11 @@ export async function handleDirectPart(
   } catch (err) {
     if (!res.headersSent) {
       const reason = err instanceof Error ? err.message : String(err);
-      // A fetch error may quote a signed .strm URL.
-      log.warn('Direct stream error', { partId, err: sanitizeMediaOutput(reason) });
+      // A fetch error may quote a URL, which may be signed.
+      log.warn('Direct stream error', { partId, err: sanitizeUrls(reason) });
       sendHttpError(res, 502, 'Direct stream proxy error');
     }
   }
-}
-
-function sendBusy(res: ServerResponse): void {
-  sendHttpError(res, 503, 'Too many transcodes running');
 }
 
 export async function handleStartHLS(
@@ -890,11 +807,9 @@ export async function handleStartHLS(
     return;
   }
 
-  const { streams, audio, audioRelativeIndex, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
+  const { streams, audio, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
   const video = streams.find((s) => s.Type === 'Video');
   const durationMs = ticksToMs(source.RunTimeTicks ?? item.RunTimeTicks) ?? 0;
-  const width = video?.Width ?? 1920;
-  const height = video?.Height ?? 1080;
   const container = normalizeContainer(source.Container ?? item.Container, source.Path ?? item.Path);
   const videoCodec = normalizeVideoCodec(video?.Codec);
   const audioCodec = normalizeAudioCodec(audio?.Codec);
@@ -925,114 +840,12 @@ export async function handleStartHLS(
           device: ctx.device,
           profileName: ctx.profileName,
           preferAssSidecar: preferAssSidecar(deps),
-          isRemoteStrm: isRemoteStrmSource(source),
         });
 
   const subIndex = stored?.subtitleStreamIndex ?? selectedSub?.Index;
-  const audioIdx = stored?.audioStreamIndex ?? audio?.Index;
-  const isRemoteStrm = isRemoteStrmSource(source);
   const burnSub =
-    !isRemoteStrm &&
-    (Boolean(effectiveDecision.burnSubtitles) || (ctx.url.searchParams.get('subtitles') ?? '').toLowerCase() === 'burn');
-  const transcodeVideo = burnSub || effectiveDecision.videoDecision === 'transcode';
-  const transcodeAudio = burnSub || effectiveDecision.audioDecision === 'transcode';
+    Boolean(effectiveDecision.burnSubtitles) || (ctx.url.searchParams.get('subtitles') ?? '').toLowerCase() === 'burn';
   const startSec = Number.parseInt(ctx.url.searchParams.get('offset') ?? '0', 10) || 0;
-
-  const startLocalStrmHls = async (): Promise<void> => {
-    const signature = `strm:hls:${assetToken}:${item.Id}:${transcodeVideo}:${transcodeAudio}:${audioIdx ?? -1}:${startSec}:${maxBitrateKbps ?? 0}`;
-    const targetVideoCodec = transcodeVideo ? 'h264' : videoCodec;
-    const targetAudioCodec = transcodeAudio ? 'aac' : audioCodec;
-    const bandwidthBps = transcodeVideo
-      ? Math.min(Math.max((maxBitrateKbps ?? 6000) * 1000, 1_500_000), 20_000_000)
-      : source.Bitrate ?? 6_000_000;
-    const mgr = getLocalHlsManager(deps.config.transcodeDir);
-    transcodeSlots.max = deps.config.maxTranscodes;
-    const launch = ({ url: inputUrl, headers: inputHeaders }: DirectStrmTarget) =>
-      mgr.startOrReuse({
-        sessionId,
-        owner: namespace,
-        urlId: assetToken,
-        signature,
-        inputUrl,
-        inputHeaders,
-        hasAudio: Boolean(audio),
-        copyVideo: !transcodeVideo,
-        copyAudio: !transcodeAudio,
-        audioChannels: Math.min(audioChannels, 6),
-        audioRelativeIndex,
-        startSec,
-        durationMs,
-        segmentDurationSec: 4,
-        videoBitrateKbps: maxBitrateKbps,
-        width,
-        height,
-        videoCodec: targetVideoCodec,
-        audioCodec: targetAudioCodec,
-        bandwidthBps,
-      });
-    let master: string;
-    const direct = await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders);
-    try {
-      master = await launch(direct);
-    } catch (firstErr) {
-      if (firstErr instanceof TranscodeLimitError) throw firstErr;
-      log.warn('Local STRM HLS first attempt failed, refreshing direct URL and retrying', {
-        sessionId,
-        err: firstErr instanceof Error ? firstErr.message : String(firstErr),
-      });
-      invalidateDirectStrmUrl(source.Path!);
-      master = await launch(await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders, true));
-    }
-    deps.activeSessions.set(sessionId, {
-      sessionId: clientSessionId,
-      owner: namespace,
-      ratingKey,
-      jellyfinId: item.Id,
-      title: item.Name,
-      clientId: ctx.clientId,
-      product: ctx.product || 'Plex',
-      platform: ctx.platform || 'Unknown',
-      state: 'playing',
-      positionMs: startSec * 1000,
-      durationMs,
-      updatedAt: Date.now(),
-      mode: 'hls',
-    });
-    log.info('Started local ffmpeg STRM HLS session', {
-      sessionId,
-      title: item.Name,
-      container,
-      videoCodec,
-      audioCodec,
-      copyVideo: !transcodeVideo,
-      copyAudio: !transcodeAudio,
-      startSec,
-    });
-    const buf = Buffer.from(master, 'utf8');
-    res.statusCode = 200;
-    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-    res.setHeader('Content-Length', buf.length);
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    if (req.method === 'HEAD') {
-      res.end();
-      return;
-    }
-    res.end(buf);
-  };
-
-  if (isRemoteStrm && isFfmpegAvailable() && source.Path && !burnSub) {
-    try {
-      await startLocalStrmHls();
-      return;
-    } catch (err) {
-      // Not to be got around by having Jellyfin transcode instead.
-      if (err instanceof TranscodeLimitError) return sendBusy(res);
-      log.warn('Local STRM HLS start failed, falling back to Jellyfin', {
-        sessionId,
-        err: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
 
   const masterParams: Record<string, string | number | boolean | undefined> = {
     MediaSourceId: mediaSourceId,
@@ -1059,26 +872,10 @@ export async function handleStartHLS(
   try {
     const upstream = await fetch(masterUrl, { headers: deps.jellyfin.authHeaders() });
     if (!upstream.ok) {
-      if (isRemoteStrm && isFfmpegAvailable() && source.Path) {
-        log.warn('Jellyfin HLS failed for STRM, falling back to local ffmpeg VOD HLS', {
-          ratingKey,
-          status: upstream.status,
-        });
-        await startLocalStrmHls();
-        return;
-      }
       sendHttpError(res, upstream.status, 'Jellyfin HLS master failed');
       return;
     }
     const masterText = await upstream.text();
-    if (isRemoteStrm && isFfmpegAvailable() && source.Path && /live\.m3u8/i.test(masterText)) {
-      log.warn('Jellyfin returned unprobed live.m3u8 for STRM, switching to local ffmpeg VOD HLS', {
-        ratingKey,
-        sessionId,
-      });
-      await startLocalStrmHls();
-      return;
-    }
     hlsSessions.set(sessionId, {
       sessionId,
       jellyfinId: item.Id,
@@ -1116,7 +913,6 @@ export async function handleStartHLS(
     res.setHeader('Cache-Control', 'no-cache');
     res.end(buf);
   } catch (err) {
-    if (err instanceof TranscodeLimitError) return sendBusy(res);
     log.warn('HLS start failed', { ratingKey, err: err instanceof Error ? err.message : String(err) });
     sendHttpError(res, 502, 'Failed to start HLS stream');
   }
@@ -1137,7 +933,7 @@ export async function handleStartDASH(
   const { ratingKey, item, source } = resolved;
   const sessionId = internalSessionKey(namespace, ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
   const clientSessionId = sanitizeSessionId(ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
-  const { streams, audio, audioRelativeIndex, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
+  const { streams, audio, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
   const video = streams.find((s) => s.Type === 'Video');
 
   const durationMs = ticksToMs(source.RunTimeTicks ?? item.RunTimeTicks) ?? 600_000;
@@ -1174,7 +970,6 @@ export async function handleStartDASH(
           device: ctx.device,
           profileName: ctx.profileName,
           preferAssSidecar: preferAssSidecar(deps),
-          isRemoteStrm: isRemoteStrmSource(source),
         });
 
   const subIndex = stored?.subtitleStreamIndex ?? selectedSub?.Index;
@@ -1183,98 +978,10 @@ export async function handleStartDASH(
   const transcodeVideo = burnSub || effectiveDecision.videoDecision === 'transcode';
   const transcodeAudio = burnSub || effectiveDecision.audioDecision === 'transcode';
   const videoBitrateBps = Math.min(Math.max((maxBitrateKbps ?? 12000) * 1000, 1_500_000), 20_000_000);
-  const isRemoteStrm = isRemoteStrmSource(source);
   const assetToken = issueAssetToken(sessionId, item.Id, ctx, deps);
   if (!assetToken) {
     sendHttpError(res, 401);
     return;
-  }
-
-  const startLocalStrmDash = async (): Promise<void> => {
-    const direct = await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders);
-    const startSec = Number.parseInt(ctx.url.searchParams.get('offset') ?? '0', 10) || 0;
-    const localSig = `localdash:${item.Id}:${transcodeVideo}:${transcodeAudio}:${audioIdx ?? -1}:${startSec}:${videoBitrateBps}`;
-    const segmentDurationSec = 6;
-    const localDash = getLocalDashManager(deps.config.transcodeDir);
-    transcodeSlots.max = deps.config.maxTranscodes;
-    localDash.startSession({
-      sessionId,
-      owner: namespace,
-      signature: localSig,
-      buildInputUrl: () => direct.url,
-      inputHeaders: direct.headers,
-      hasAudio: Boolean(audio),
-      serverSideSeek: false,
-      copyVideo: !transcodeVideo,
-      copyAudio: !transcodeAudio,
-      videoCodec: transcodeVideo ? 'h264' : videoCodec,
-      targetAudioCodec: effectiveDecision.targetAudioCodec,
-      audioChannels: Math.min(audioChannels, 6),
-      audioRelativeIndex,
-      segmentDurationSec,
-      startSec,
-      videoBitrateKbps: maxBitrateKbps,
-    });
-    const localMpd = buildSplitDashMpd({
-      sessionId: assetToken,
-      durationMs,
-      segmentDurationSec,
-      width,
-      height,
-      videoCodec: transcodeVideo ? 'h264' : videoCodec,
-      videoBitDepth: transcodeVideo ? 8 : video?.BitDepth,
-      audioCodec: transcodeAudio ? 'aac' : audioCodec,
-      audioChannels: Math.min(audioChannels, 6),
-      audioSampleRate: transcodeAudio ? 48000 : audioSampleRate,
-      videoBitrateBps: transcodeVideo ? videoBitrateBps : source.Bitrate ?? 6_000_000,
-      audioBitrateBps: transcodeAudio ? 256_000 : audio?.BitRate ?? 192_000,
-      hasAudio: Boolean(audio),
-    });
-    deps.activeSessions.set(sessionId, {
-      sessionId: clientSessionId,
-      owner: namespace,
-      ratingKey,
-      jellyfinId: item.Id,
-      title: item.Name,
-      clientId: ctx.clientId,
-      product: ctx.product || 'Plex',
-      platform: ctx.platform || 'Unknown',
-      state: 'playing',
-      positionMs: startSec * 1000,
-      durationMs,
-      updatedAt: Date.now(),
-      mode: 'dash',
-    });
-    log.info('Started local ffmpeg STRM DASH session', {
-      sessionId,
-      title: item.Name,
-      container,
-      videoCodec,
-      audioCodec,
-      copyVideo: !transcodeVideo,
-      copyAudio: !transcodeAudio,
-      startSec,
-    });
-    const buf = Buffer.from(localMpd, 'utf8');
-    res.statusCode = 200;
-    res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
-    res.setHeader('Content-Length', buf.length);
-    res.setHeader('Cache-Control', 'no-cache');
-    res.end(buf);
-  };
-
-  if (isRemoteStrm && isFfmpegAvailable() && source.Path && !burnSub) {
-    try {
-      await startLocalStrmDash();
-      return;
-    } catch (err) {
-      // Not to be got around by having Jellyfin transcode instead.
-      if (err instanceof TranscodeLimitError) return sendBusy(res);
-      log.warn('Local STRM DASH start failed, falling back to Jellyfin', {
-        sessionId,
-        err: err instanceof Error ? err.message : String(err),
-      });
-    }
   }
 
   // The cached MPD embeds the asset token, so a new token must not reuse it.
@@ -1325,14 +1032,6 @@ export async function handleStartDASH(
       fetch(mainUrl, { headers: deps.jellyfin.authHeaders() }),
     ]);
     if (!mainRes.ok) {
-      if (isRemoteStrm && isFfmpegAvailable() && source.Path) {
-        log.warn('Jellyfin DASH playlist failed for STRM, falling back to local ffmpeg DASH', {
-          sessionId,
-          status: mainRes.status,
-        });
-        await startLocalStrmDash();
-        return;
-      }
       sendHttpError(res, mainRes.status, 'Jellyfin HLS playlist failed');
       return;
     }
@@ -1396,7 +1095,6 @@ export async function handleStartDASH(
       audioCodecStr,
     });
   } catch (err) {
-    if (err instanceof TranscodeLimitError) return sendBusy(res);
     log.warn('Failed to start Jellyfin fMP4 DASH session', {
       sessionId,
       err: err instanceof Error ? err.message : String(err),
@@ -1462,37 +1160,12 @@ export async function handleTranscodeSessionAsset(
   grant.lastAccess = Date.now();
   const { sessionId } = grant;
 
-  // 0a2. Local VOD ffmpeg HLS assets (STRM)
-  if (restPath.startsWith('localhls/')) {
-    const filename = restPath.slice(9);
-    await getLocalHlsManager(deps.config.transcodeDir).serveAsset(req, res, sessionId, filename);
-    return;
-  }
-
-  const localDash = getLocalDashManager(deps.config.transcodeDir);
   const dashMgr = getJellyfinDashManager();
 
-  // 1. Split-track DASH init header (local STRM DashManager or Jellyfin fMP4)
+  // 1. Split-track DASH init header
   const dashHeaderMatch = restPath.match(/^(\d+)\/header$/);
   if (dashHeaderMatch) {
     const repId = dashHeaderMatch[1];
-    if (localDash.hasSession(sessionId)) {
-      const filePath = await localDash.waitForInit(sessionId, repId);
-      if (!filePath) {
-        sendHttpError(res, 404, 'DASH header not ready');
-        return;
-      }
-      if (req.method === 'HEAD') {
-        const stat = fs.statSync(filePath);
-        res.statusCode = 200;
-        res.setHeader('Content-Type', repId === '1' ? 'audio/mp4' : 'video/mp4');
-        res.setHeader('Content-Length', stat.size);
-        res.end();
-        return;
-      }
-      serveLocalFile(res, filePath, repId === '1' ? 'audio/mp4' : 'video/mp4');
-      return;
-    }
     try {
       const buf = await dashMgr.getInitBuffer(sessionId, repId);
       if (!buf || buf.length === 0) {
@@ -1512,28 +1185,11 @@ export async function handleTranscodeSessionAsset(
     }
   }
 
-  // 2. Split-track DASH media segment (local STRM DashManager or Jellyfin fMP4)
+  // 2. Split-track DASH media segment
   const dashSegMatch = restPath.match(/^(\d+)\/(\d+)\.m4s$/);
   if (dashSegMatch) {
     const [, repId, segStr] = dashSegMatch;
     const segNum = Number.parseInt(segStr, 10);
-    if (localDash.hasSession(sessionId)) {
-      const filePath = await localDash.waitForSegment(sessionId, repId, segNum);
-      if (!filePath) {
-        sendHttpError(res, 404, 'DASH segment not ready');
-        return;
-      }
-      if (req.method === 'HEAD') {
-        const stat = fs.statSync(filePath);
-        res.statusCode = 200;
-        res.setHeader('Content-Type', repId === '1' ? 'audio/mp4' : 'video/mp4');
-        res.setHeader('Content-Length', stat.size);
-        res.end();
-        return;
-      }
-      serveLocalFile(res, filePath, repId === '1' ? 'audio/mp4' : 'video/mp4');
-      return;
-    }
     try {
       const buf = await dashMgr.getSegmentBuffer(sessionId, repId, segNum);
       if (!buf || buf.length === 0) {
@@ -1558,7 +1214,7 @@ export async function handleTranscodeSessionAsset(
     }
   }
 
-  // 2. HLS proxy (main.m3u8, hls1/main/0.mp4, etc.)
+  // 3. HLS proxy (main.m3u8, hls1/main/0.mp4, etc.)
   const hls = hlsSessions.get(sessionId);
   if (!hls || hls.jellyfinId !== grant.itemId || !HLS_ASSET_PATHS.some((pattern) => pattern.test(restPath))) {
     sendHttpError(res, 404, 'Transcode session not found');
@@ -1629,15 +1285,6 @@ async function proxySimpleAsset(
   }
 }
 
-function serveLocalFile(res: ServerResponse, filePath: string, contentType: string): void {
-  const stat = fs.statSync(filePath);
-  res.statusCode = 200;
-  res.setHeader('Content-Type', contentType);
-  res.setHeader('Content-Length', stat.size);
-  res.setHeader('Cache-Control', 'public, max-age=60');
-  pipeToResponse(fs.createReadStream(filePath), res);
-}
-
 function collectTranscodeSessionKeys(ctx: PlexRequestContext, deps: PlexDeps): string[] {
   const namespace = sessionNamespace(ctx, deps);
   const ids = new Set<string>();
@@ -1656,8 +1303,6 @@ export function handleTranscodePing(
 ): void {
   for (const sessionId of collectTranscodeSessionKeys(ctx, deps)) {
     getJellyfinDashManager().touch(sessionId);
-    getLocalDashManager().touch(sessionId);
-    getLocalHlsManager().touch(sessionId);
     const hls = hlsSessions.get(sessionId);
     if (hls) hls.lastAccess = Date.now();
     const grant = assetGrants.get(assetTokensBySession.get(sessionId) ?? '');
@@ -1675,8 +1320,6 @@ export async function handleTranscodeStop(
 ): Promise<void> {
   for (const sessionId of collectTranscodeSessionKeys(ctx, deps)) {
     getJellyfinDashManager().stopSession(sessionId);
-    getLocalDashManager().stopSession(sessionId);
-    getLocalHlsManager().stopSession(sessionId);
     const hls = hlsSessions.get(sessionId);
     if (hls) {
       hlsSessions.delete(sessionId);

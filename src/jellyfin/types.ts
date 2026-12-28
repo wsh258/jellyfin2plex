@@ -53,18 +53,15 @@ export interface JellyfinMediaSource {
   Id: string;
   Name?: string;
   Path?: string;
-  Protocol?: 'File' | 'Http' | 'Rtmp' | 'Rtsp' | 'Udp' | 'Rtp' | 'Ftp' | string;
   Container?: string;
   Size?: number;
   Bitrate?: number;
   RunTimeTicks?: number;
-  IsRemote?: boolean;
   SupportsDirectPlay?: boolean;
   SupportsDirectStream?: boolean;
   SupportsTranscoding?: boolean;
   ETag?: string;
   MediaStreams?: JellyfinMediaStream[];
-  RequiredHttpHeaders?: Record<string, string>;
 }
 
 export interface JellyfinPerson {

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import type { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -8,9 +7,6 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import vm from 'node:vm';
 import { createAdminHandler } from '../src/admin/ui.js';
-import { isFfmpegAvailable, resetFfmpegAvailability } from '../src/plex/playback/dashManager.js';
-import { LocalHlsManager } from '../src/plex/playback/localHlsManager.js';
-import { probeStrmUrl, resolveDirectStrmUrl } from '../src/plex/playback/strmProbe.js';
 import { isPrivateIp, loadConfig } from '../src/config.js';
 import {
   authenticateRequest,
@@ -323,14 +319,10 @@ const SESSION_BASE = '/video/:/transcode/universal/session/';
 
 /** A server in front of a loopback stand-in for Jellyfin, playing one film. */
 async function makePlayback(t: TestContext, env: Record<string, string> = {}) {
-  const transcodeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-sec-tc-'));
   // Real fetch, to reach the stand-in.
-  const fixture = makeFixture(t, { TRANSCODE_DIR: transcodeDir, ...env }, { realFetch: true });
+  const fixture = makeFixture(t, env, { realFetch: true });
   disposePlaybackManagers();
-  t.after(() => {
-    disposePlaybackManagers();
-    fs.rmSync(transcodeDir, { recursive: true, force: true });
-  });
+  t.after(() => disposePlaybackManagers());
   const jfPort = await listenOnLoopback(t, (req, res) => {
     if (req.url?.includes('master.m3u8')) res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?a=1\n');
     else if (req.url?.includes('main.m3u8')) {
@@ -347,7 +339,6 @@ async function makePlayback(t: TestContext, env: Record<string, string> = {}) {
     Container: 'mkv',
     RunTimeTicks: 600_000_000,
     MediaStreams: streams,
-    ...(env.STRM ? { IsRemote: true, Protocol: 'Http', Path: `${jfUrl}/remote.mkv` } : {}),
   };
   const hooks: { onGetItem?: () => void } = {};
   fixture.deps.jellyfin = {
@@ -370,7 +361,7 @@ async function makePlayback(t: TestContext, env: Record<string, string> = {}) {
   const ratingKey = fixture.store.getOrAssignRatingKey('film');
   const start = (manifest: 'start.m3u8' | 'start.mpd', query: string) =>
     localRequest(port, `/video/:/transcode/universal/${manifest}?path=/library/metadata/${ratingKey}&${query}`);
-  return { ...fixture, port, ratingKey, hooks, source, start };
+  return { ...fixture, port, ratingKey, hooks, start };
 }
 
 /** The first playlist URL, which is served without a token. */
@@ -530,191 +521,6 @@ test('the LAN bypass sees every session', async (t) => {
   assert.match((await localRequest(port, '/status/sessions')).body, /sessionKey="owners"/);
 });
 
-/** Puts an executable shell script on PATH for the duration of the test. */
-function fakeExecutable(t: TestContext, name: string, script: string): void {
-  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-sec-bin-'));
-  const oldPath = process.env.PATH;
-  t.after(() => {
-    process.env.PATH = oldPath;
-    fs.rmSync(bin, { recursive: true, force: true });
-    resetFfmpegAvailability();
-  });
-  fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${script}`, { mode: 0o755 });
-  process.env.PATH = `${bin}:${oldPath}`;
-  resetFfmpegAvailability();
-}
-
-// Stands in for ffmpeg: writes one segment next to the requested output, then idles.
-const FAKE_FFMPEG =
-  '[ "$1" = "-version" ] && exit 0\nfor last; do :; done\n' +
-  'echo x > "$(dirname "$last")/seg_00000.ts"\nexec sleep 30\n';
-
-test('local transcodes are limited, in total and for each user', async (t) => {
-  fakeExecutable(t, 'ffmpeg', FAKE_FFMPEG);
-  const env = { STRM: '1', MAX_TRANSCODES: '3', JELLYFIN_USERNAME: 'family' };
-  const { store, claim, start, port } = await makePlayback(t, env);
-  claim();
-  store.updateState({ sharedTokens: ['friend', 'other'] });
-  const play = (session: string, token: string, offset = 0, manifest: 'start.m3u8' | 'start.mpd' = 'start.m3u8') =>
-    start(manifest, `session=${session}&offset=${offset}&X-Plex-Token=${token}`);
-  const alive = async (url: string) => (await localRequest(port, url)).status === 200;
-  const urlOf = async (session: string, token: string) => {
-    const res = await play(session, token);
-    assert.equal(res.status, 200);
-    return assetUrl(res.body);
-  };
-
-  const a = await urlOf('a', 'server-token');
-  const b = await urlOf('b', 'server-token');
-  // Half of three, rounded up, is two: a third takes the place of the least recently used, which is b.
-  assert.ok(await alive(a));
-  const c = await urlOf('c', 'server-token');
-  assert.deepEqual([await alive(a), await alive(b), await alive(c)], [true, false, true]);
-
-  const friends = await urlOf('d', 'friend');
-  // Every slot is taken by others: refused for either protocol, and not handed to Jellyfin instead.
-  assert.equal((await play('e', 'other')).status, 503);
-  assert.equal((await play('e', 'other', 0, 'start.mpd')).status, 503);
-  assert.ok(await alive(friends));
-  // Seeking and refetching an existing session are not refused.
-  assert.equal((await play('d', 'friend', 60)).status, 200);
-  assert.equal((await play('d', 'friend', 60)).status, 200);
-});
-
-test('MAX_TRANSCODES must be a positive integer', () => {
-  const max = (value?: string) => loadConfig({ JELLYFIN_URL: 'http://j', MAX_TRANSCODES: value }).maxTranscodes;
-  assert.equal(max('3'), 3);
-  for (const bad of [undefined, '', '0', '-1', '2.5', '4x', 'lots']) assert.equal(max(bad), 8, String(bad));
-});
-
-test('only a few ffprobe runs happen at once', async (t) => {
-  t.mock.method(console, 'warn', () => {});
-  const log = path.join(os.tmpdir(), `j2p-sec-probes-${process.pid}`);
-  t.after(() => fs.rmSync(log, { force: true }));
-  fakeExecutable(t, 'ffprobe', `echo start >> ${log}\nsleep 0.3\necho end >> ${log}\nexit 1\n`);
-  await Promise.all(Array.from({ length: 10 }, (_, i) => probeStrmUrl(`http://127.0.0.1:1/${i}`)));
-  let running = 0;
-  let peak = 0;
-  for (const line of fs.readFileSync(log, 'utf8').trim().split('\n')) {
-    running += line === 'start' ? 1 : -1;
-    peak = Math.max(peak, running);
-  }
-  assert.equal(peak, 4);
-});
-
-const SECRET_HEADERS = { 'User-Agent': 'ua', Referer: 'r', Authorization: 'Bearer s3cret', Cookie: 'c=1', 'X-Api-Key': 'k' };
-
-/** Two origins: "/hop" on the first leads to the second, and everything received is recorded. */
-async function makeRedirects(t: TestContext) {
-  const seen: { path: string; headers: http.IncomingHttpHeaders }[] = [];
-  const otherPort = await listenOnLoopback(t, (req, res) => {
-    seen.push({ path: `other${req.url}`, headers: req.headers });
-    res.end('media');
-  });
-  const port = await listenOnLoopback(t, (req, res) => {
-    seen.push({ path: req.url!, headers: req.headers });
-    const to: Record<string, string> = {
-      '/same': '/media',
-      '/hop': `http://127.0.0.1:${otherPort}/media`,
-      '/data': 'data:video/mp4;base64,AAAA',
-      '/loop': '/loop',
-      '/n4': '/n3',
-      '/n3': '/n2',
-      '/n2': '/n1',
-      '/n1': '/n0',
-      '/n0': 'file:///etc/passwd',
-    };
-    if (to[req.url!]) res.writeHead(302, { location: to[req.url!] }).end();
-    else res.end('media');
-  });
-  return { seen, base: `http://127.0.0.1:${port}`, other: `http://127.0.0.1:${otherPort}` };
-}
-
-test('a .strm redirect can only lead to HTTP(S)', async (t) => {
-  const { base } = await makeRedirects(t);
-  for (const from of ['/data', '/n4', '/n0', '/loop']) {
-    await assert.rejects(resolveDirectStrmUrl(`${base}${from}`, {}, true), /\.strm URL/, from);
-  }
-  await assert.rejects(resolveDirectStrmUrl('file:///etc/passwd'), /not HTTP/);
-});
-
-test('.strm headers are not passed to another origin', async (t) => {
-  const { seen, base, other } = await makeRedirects(t);
-  const safe = { 'User-Agent': 'ua', Referer: 'r' };
-  const same = await resolveDirectStrmUrl(`${base}/same`, SECRET_HEADERS);
-  assert.deepEqual(same, { url: `${base}/media`, headers: SECRET_HEADERS });
-  for (const attempt of ['fetched', 'cached']) {
-    const moved = await resolveDirectStrmUrl(`${base}/hop`, SECRET_HEADERS);
-    assert.deepEqual(moved, { url: `${other}/media`, headers: safe }, attempt);
-  }
-  const received = seen.find((r) => r.path === 'other/media')!.headers;
-  assert.equal(received.referer, 'r');
-  for (const name of ['authorization', 'cookie', 'x-api-key']) assert.equal(received[name], undefined, name);
-});
-
-test('proxied direct play and ffmpeg get only safe headers after a redirect', async (t) => {
-  const argsFile = path.join(os.tmpdir(), `j2p-sec-args-${process.pid}`);
-  t.after(() => fs.rmSync(argsFile, { force: true }));
-  fakeExecutable(t, 'ffmpeg', `[ "$1" = "-version" ] && exit 0\necho "$@" > ${argsFile}\n${FAKE_FFMPEG}`);
-  const { seen, base } = await makeRedirects(t);
-  const { claim, start, port, ratingKey, source } = await makePlayback(t, { STRM: '1', STRM_MODE: 'proxy' });
-  claim();
-  Object.assign(source, { Path: `${base}/hop`, RequiredHttpHeaders: SECRET_HEADERS });
-
-  const part = `/library/parts/${ratingKey}?X-Plex-Token=server-token`;
-  assert.equal((await localRequest(port, part, { headers: { range: 'bytes=0-' } })).body, 'media');
-  const media = seen.filter((r) => r.path === 'other/media');
-  assert.equal(media.at(-1)!.headers.range, 'bytes=0-');
-  for (const request of media) assert.equal(request.headers.authorization, undefined);
-
-  assert.equal((await start('start.m3u8', 'session=a&X-Plex-Token=server-token')).status, 200);
-  const args = fs.readFileSync(argsFile, 'utf8');
-  assert.match(args, /-protocol_whitelist http,https,httpproxy,tls,tcp,crypto,data -i /);
-  assert.match(args, /-user_agent ua/);
-  assert.doesNotMatch(args, /s3cret|c=1|X-Api-Key/);
-
-  Object.assign(source, { Path: `${base}/data` });
-  assert.equal((await localRequest(port, part)).status, 502);
-});
-
-test('real ffmpeg still probes and plays an http input', { skip: !isFfmpegAvailable() }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-sec-media-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, 'clip.ts');
-  const made = spawnSync('ffmpeg', [
-    ...['-f', 'lavfi', '-i', 'testsrc=size=64x64:rate=24', '-f', 'lavfi', '-i', 'sine'],
-    ...['-t', '1', '-c:v', 'libx264', '-c:a', 'aac', file],
-  ]);
-  assert.equal(made.status, 0);
-  const port = await listenOnLoopback(t, (_req, res) => {
-    res.writeHead(200, { 'content-length': fs.statSync(file).size });
-    fs.createReadStream(file).pipe(res);
-  });
-  const url = `http://127.0.0.1:${port}/clip.ts`;
-  const probed = await probeStrmUrl(url);
-  assert.ok(probed?.streams.some((s) => s.Type === 'Video'));
-
-  const manager = new LocalHlsManager(path.join(dir, 'hls'));
-  t.after(() => manager.dispose());
-  await manager.startOrReuse({
-    sessionId: 's',
-    urlId: 's',
-    signature: 's',
-    inputUrl: url,
-    hasAudio: true,
-    copyVideo: true,
-    copyAudio: true,
-    audioChannels: 2,
-    startSec: 0,
-    durationMs: 1000,
-    width: 64,
-    height: 64,
-    videoCodec: 'h264',
-    audioCodec: 'aac',
-    bandwidthBps: 1_000_000,
-  });
-});
-
 function adminHandler(deps: PlexDeps, adminToken = 'admin-secret') {
   return createAdminHandler({ deps, hasRealCert: () => false, adminToken });
 }
@@ -760,7 +566,7 @@ test('the admin page is locked down and its buttons work without inline handlers
     },
   });
   const buttons = [...body.matchAll(/<button\b[^>]*>/g)].map((m) => m[0].match(/id="([^"]+)"/)![1]);
-  assert.equal(buttons.length, 10);
+  assert.equal(buttons.length, 9);
   requested.length = 0;
   for (const id of buttons) void listeners.get(id)!();
   assert.deepEqual(requested.sort(), [
@@ -772,7 +578,6 @@ test('the admin page is locked down and its buttons work without inline handlers
     '/api/settings/playback',
     '/api/status',
     '/api/status',
-    '/api/strm/clear-cache',
     '/api/unclaim',
   ]);
 });

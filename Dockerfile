@@ -12,7 +12,7 @@ RUN npm run build
 
 # Runtime stage
 FROM node:22.24-alpine3.25 AS runtime
-RUN apk add --no-cache ffmpeg tzdata ca-certificates su-exec
+RUN apk add --no-cache tzdata ca-certificates su-exec
 WORKDIR /app
 
 ENV NODE_ENV=production \
@@ -34,7 +34,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://127.0.0.1:${PLEX_PORT}/identity >/dev/null 2>&1 || exit 1
 
 # There is deliberately no USER: the entrypoint starts as root to fix the ownership of DATA_DIR, then
-# runs the service (and so ffmpeg) as "node".
+# runs the service as "node".
 COPY docker-entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 755 /usr/local/bin/entrypoint.sh
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

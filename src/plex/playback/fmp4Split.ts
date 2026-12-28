@@ -1,7 +1,7 @@
 /**
  * Pure-Node ISO-BMFF (fMP4) track splitter.
  * Splits a muxed Jellyfin HLS fMP4 init/segment (video + audio) into separate
- * single-track DASH initialization and media segments in < 1 ms with zero ffmpeg overhead.
+ * single-track DASH initialization and media segments in < 1 ms without re-encoding.
  */
 
 interface BoxRange {

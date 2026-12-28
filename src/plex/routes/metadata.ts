@@ -2,7 +2,6 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { PlexRequestContext } from '../auth.js';
 import { mapJellyfinItemToPlex } from '../mapper.js';
 import { classifyClient } from '../playback/decision.js';
-import { enrichStrmItemIfNeeded } from '../playback/strmProbe.js';
 import { sendHttpError, sendPlex, type PlexNode } from '../serializer.js';
 import { PLEX_LIBRARY_IDENTIFIER, type PlexDeps } from '../types.js';
 
@@ -35,9 +34,7 @@ export async function handleMetadata(
     const jfId = deps.store.getJellyfinId(key);
     if (!jfId) continue;
     try {
-      const rawItem = await deps.jellyfin.getItem(jfId);
-      const item =
-        keys.length === 1 ? (await enrichStrmItemIfNeeded(rawItem, deps.config.dataDir)).item : rawItem;
+      const item = await deps.jellyfin.getItem(jfId);
       const sec = await deps.jellyfin.findSectionForItem(item);
       if (sec && sectionId === undefined) {
         sectionId = sec.sectionId;

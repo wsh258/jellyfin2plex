@@ -1,5 +1,4 @@
 import { createLogger } from '../../logger.js';
-import { formatIsoDuration, sanitizeSessionId } from './dashManager.js';
 import { splitFmp4Init, splitFmp4Segment } from './fmp4Split.js';
 
 const log = createLogger('jellyfin-dash');
@@ -13,6 +12,19 @@ export interface ParsedHlsSegment {
 export interface ParsedHlsPlaylist {
   initUrl: string;
   segments: ParsedHlsSegment[];
+}
+
+export function sanitizeSessionId(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '');
+  return cleaned.slice(0, 64) || `s${Date.now()}`;
+}
+
+export function formatIsoDuration(durationMs: number): string {
+  const totalSec = Math.max(1, durationMs / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const secs = (totalSec % 60).toFixed(3);
+  return `PT${hours}H${minutes}M${secs}S`;
 }
 
 export function extractMasterCodecs(masterM3u8: string): { videoCodecStr?: string; audioCodecStr?: string } {
