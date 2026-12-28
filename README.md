@@ -15,7 +15,7 @@ The project is written in **Node.js 22 + TypeScript** with **zero third-party np
 - [Playback, STRM and subtitle strategy](#playback-strm-and-subtitle-strategy)
 - [Quick start (Docker Compose)](#quick-start-docker-compose)
 - [PS5 connection and DNS troubleshooting](#ps5-connection-and-dns-troubleshooting)
-- [Web admin panel (Chinese)](#web-admin-panel-chinese)
+- [Web admin panel](#web-admin-panel)
 - [Environment variables](#environment-variables)
 - [Project layout and local development](#project-layout-and-local-development)
 - [License](#license)
@@ -99,13 +99,13 @@ docker compose up -d --build
 
 4. Open the admin panel and **claim the server with your Plex account** (required for PS5):
    - In a browser, go to `http://<host IP>:32401` (or `http://<host IP>:32400/jellyfin2plex`);
-   - Click the **one-click Plex account claim (OAuth PIN)** button (the first button in the claim card), then sign in and authorise on the `app.plex.tv` page that opens;
+   - Click **Claim with Plex login (OAuth PIN)**, then sign in and authorise on the `app.plex.tv` page that opens;
    - Alternatively, get a `claim-xxxx` code from `https://plex.tv/claim` (valid for 4 minutes), then either enter it in the admin panel or set it as `PLEX_CLAIM` in `.env` and restart.
 
 5. Wait about 15–30 seconds, then confirm in the admin panel that all three of these are green / ready:
    - **Claimed** (shows your Plex username)
-   - **PubSub online** (shows as connected)
-   - **plex.direct certificate** (shows as ready, followed by `*.xxxx.plex.direct`)
+   - **PubSub online** (shows `Connected`)
+   - **plex.direct certificate** (shows `Ready (*.xxxx.plex.direct)`)
 
 ---
 
@@ -121,9 +121,9 @@ docker compose up -d --build
 
 ---
 
-## Web admin panel (Chinese)
+## Web admin panel
 
-The panel's interface is in Chinese; this README gives button and status names in English. It listens on `http://<host IP>:32401` by default (and is also mounted at `http://<host IP>:32400/jellyfin2plex`; if `ADMIN_TOKEN` is set, actions require the admin password). It covers all day-to-day administration:
+The panel listens on `http://<host IP>:32401` by default (and is also mounted at `http://<host IP>:32400/jellyfin2plex`; if `ADMIN_TOKEN` is set, actions require the admin password). It covers all day-to-day administration:
 
 - **Plex claim and connection status**: one-click OAuth PIN claim, manual `claim-` claim, republishing the LAN connection, manually requesting or refreshing the `*.plex.direct` certificate, and viewing the PubSub heartbeat and GDM status.
 - **Source server and library management**: view the Jellyfin server version and currently bound user, and refresh all Jellyfin library sections with one click.
@@ -162,7 +162,7 @@ The panel's interface is in Chinese; this README gives button and status names i
 
 ```text
 src/
-├── admin/          # Embedded Chinese web admin panel and status/action API
+├── admin/          # Embedded web admin panel and status/action API
 ├── jellyfin/       # Jellyfin API wrapper, library sync and mixed-library splitting
 ├── net/            # Single-port HTTP/HTTPS server
 ├── plex/

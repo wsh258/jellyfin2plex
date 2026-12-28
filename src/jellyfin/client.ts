@@ -268,14 +268,14 @@ export class JellyfinClient {
           desired.push({
             libraryId: view.Id,
             type: 'show',
-            title: `${view.Name} (剧集)`,
+            title: `${view.Name} (TV Shows)`,
             sourceName: view.Name,
             isSplit: true,
           });
           desired.push({
             libraryId: view.Id,
             type: 'movie',
-            title: `${view.Name} (电影)`,
+            title: `${view.Name} (Movies)`,
             sourceName: view.Name,
             isSplit: true,
           });

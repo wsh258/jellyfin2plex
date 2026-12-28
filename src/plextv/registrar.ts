@@ -185,7 +185,7 @@ export class PlexRegistrar {
   async claimWithCode(claimToken: string): Promise<void> {
     const clean = claimToken.trim();
     if (!clean.startsWith('claim-')) {
-      throw new Error('Claim token 必须以 "claim-" 开头');
+      throw new Error('Claim token must start with "claim-"');
     }
     const serverToken = await this.serverClient.exchangeClaim(clean);
     const owner = await this.serverClient.getUser(serverToken);
@@ -230,7 +230,7 @@ export class PlexRegistrar {
       }
       if (Date.now() - startedAt > 5 * 60 * 1000) {
         this.pendingPin.status = 'expired';
-        this.pendingPin.error = '授权超时，请重新发起';
+        this.pendingPin.error = 'Authorisation timed out; please start again';
         if (this.pinPollTimer) {
           clearInterval(this.pinPollTimer);
           this.pinPollTimer = null;
@@ -253,7 +253,7 @@ export class PlexRegistrar {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('HTTP 404')) {
           this.pendingPin.status = 'expired';
-          this.pendingPin.error = 'PIN 已过期';
+          this.pendingPin.error = 'PIN has expired';
           if (this.pinPollTimer) {
             clearInterval(this.pinPollTimer);
             this.pinPollTimer = null;
@@ -350,7 +350,7 @@ export class PlexRegistrar {
   async refreshCertificate(force = true): Promise<boolean> {
     const st = this.store.getState();
     if (!st.claimed || !st.plexToken) {
-      throw new Error('服务器尚未认领 Plex 账号');
+      throw new Error('The server has not been claimed with a Plex account yet');
     }
     return this.certManager.ensureCertificate(st.plexToken, force);
   }

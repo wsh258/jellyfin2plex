@@ -58,11 +58,11 @@ function checkAdminAuth(req: IncomingMessage, url: URL, adminToken?: string): bo
 
 function buildHtml(basePath: string, requireToken: boolean): string {
   return `<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Jellyfin2Plex 管理面板</title>
+<title>Jellyfin2Plex Admin</title>
 <style>
   :root {
     --bg: #0f1117;
@@ -79,7 +79,7 @@ function buildHtml(basePath: string, requireToken: boolean): string {
   * { box-sizing: border-box; }
   body {
     margin: 0; padding: 24px;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     background: var(--bg); color: var(--text); line-height: 1.5;
   }
   .wrap { max-width: 920px; margin: 0 auto; }
@@ -123,80 +123,80 @@ function buildHtml(basePath: string, requireToken: boolean): string {
 <body>
 <div class="wrap">
   <header>
-    <h1>Jellyfin2Plex <span id="claimBadge" class="badge">加载中...</span></h1>
+    <h1>Jellyfin2Plex <span id="claimBadge" class="badge">Loading...</span></h1>
     <div style="display:flex;gap:8px;">
-      <button class="secondary" onclick="loadStatus()">刷新状态</button>
-      <button class="secondary" onclick="postAction('refresh-libraries')">刷新媒体库</button>
+      <button class="secondary" onclick="loadStatus()">Refresh status</button>
+      <button class="secondary" onclick="postAction('refresh-libraries')">Refresh libraries</button>
     </div>
   </header>
 
   <div id="tokenBox" class="card" style="display:${requireToken ? 'block' : 'none'};margin-bottom:16px;">
-    <h2>管理密码</h2>
+    <h2>Admin password</h2>
     <div class="row">
-      <input id="adminToken" type="password" placeholder="输入 ADMIN_TOKEN" />
-      <button onclick="saveToken()">确认</button>
+      <input id="adminToken" type="password" placeholder="Enter ADMIN_TOKEN" />
+      <button onclick="saveToken()">Confirm</button>
     </div>
   </div>
 
   <div class="card" style="margin-bottom:16px;">
-    <h2>Plex 账号认领（PS5 必须完成）</h2>
+    <h2>Claim with your Plex account (required for PS5)</h2>
     <p style="margin:0 0 10px;font-size:13px;color:var(--muted);">
-      PS5 官方 Plex App 需要通过 plex.tv 找到本服务并信任 <code>*.plex.direct</code> 证书。推荐使用下方 OAuth 一键登录认领，或粘贴 <a href="https://plex.tv/claim" target="_blank" rel="noreferrer">plex.tv/claim</a> 的认领码。
+      The official PS5 Plex app needs to find this server through plex.tv and trust its <code>*.plex.direct</code> certificate. Use the one-click OAuth claim below (recommended), or paste a claim code from <a href="https://plex.tv/claim" target="_blank" rel="noreferrer">plex.tv/claim</a>.
     </p>
     <div class="row">
-      <button id="btnOauth" onclick="startPin()">通过 Plex 账号一键登录认领 (OAuth PIN)</button>
-      <button class="secondary" onclick="postAction('publish')">重新发布连接</button>
-      <button class="secondary" onclick="postAction('refresh-cert')">申请/刷新 plex.direct 证书</button>
+      <button id="btnOauth" onclick="startPin()">Claim with Plex login (OAuth PIN)</button>
+      <button class="secondary" onclick="postAction('publish')">Republish connection</button>
+      <button class="secondary" onclick="postAction('refresh-cert')">Request/renew plex.direct certificate</button>
     </div>
     <div id="pinBox" class="msg" style="display:none;"></div>
     <div class="row" style="margin-top:14px;">
-      <input id="claimCode" type="text" placeholder="或输入 claim-xxxxxxxxxxxxxxxxxxxx" />
-      <button class="secondary" onclick="submitClaim()">手动认领</button>
+      <input id="claimCode" type="text" placeholder="Or enter claim-xxxxxxxxxxxxxxxxxxxx" />
+      <button class="secondary" onclick="submitClaim()">Claim manually</button>
     </div>
     <div id="actionMsg" class="msg" style="display:none;"></div>
   </div>
 
   <div class="grid">
     <div class="card">
-      <h2>Plex 服务状态</h2>
+      <h2>Plex server status</h2>
       <div id="plexInfo"></div>
     </div>
     <div class="card">
-      <h2>Jellyfin 源站状态</h2>
+      <h2>Jellyfin server status</h2>
       <div id="jfInfo"></div>
     </div>
   </div>
 
   <div class="card" style="margin-bottom:16px;">
-    <h2>播放与字幕设置</h2>
+    <h2>Playback and subtitle settings</h2>
     <div class="row" style="margin-top:0;">
-      <label for="assSubtitleMode" style="font-size:13px;color:var(--muted);white-space:nowrap;">ASS 字幕模式</label>
+      <label for="assSubtitleMode" style="font-size:13px;color:var(--muted);white-space:nowrap;">ASS subtitle mode</label>
       <select id="assSubtitleMode" style="background:#10131c;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 12px;font-size:13px;flex:1;min-width:220px;">
-        <option value="sidecar">免烧录转外挂 SRT 软字幕（推荐，零 CPU，避免 500）</option>
-        <option value="burn">服务端烧录 ASS（保留特效，耗 CPU）</option>
+        <option value="sidecar">External SRT soft subtitles, no burn-in (recommended: no CPU cost, avoids 500 errors)</option>
+        <option value="burn">Burn in ASS on the server (keeps effects, uses CPU)</option>
       </select>
-      <button class="secondary" onclick="savePlaybackSettings()">保存设置</button>
+      <button class="secondary" onclick="savePlaybackSettings()">Save settings</button>
     </div>
     <div class="row" style="margin-top:12px;">
-      <span style="font-size:13px;color:var(--muted);">STRM 探测缓存：<b id="strmProbeCount">0</b> 条</span>
-      <button class="secondary" onclick="clearStrmCache()">清空 STRM 探测缓存</button>
+      <span style="font-size:13px;color:var(--muted);">STRM probe cache entries: <b id="strmProbeCount">0</b></span>
+      <button class="secondary" onclick="clearStrmCache()">Clear STRM probe cache</button>
     </div>
     <div id="settingsMsg" class="msg" style="display:none;"></div>
   </div>
 
   <div class="card" style="margin-bottom:16px;">
-    <h2>已映射媒体库 (Sections)</h2>
+    <h2>Mapped libraries (sections)</h2>
     <table>
-      <thead><tr><th>ID</th><th>Plex 名称</th><th>类型</th><th>Jellyfin 原库</th></tr></thead>
-      <tbody id="secBody"><tr><td colspan="4" style="color:var(--muted);">加载中...</td></tr></tbody>
+      <thead><tr><th>ID</th><th>Plex name</th><th>Type</th><th>Jellyfin library</th></tr></thead>
+      <tbody id="secBody"><tr><td colspan="4" style="color:var(--muted);">Loading...</td></tr></tbody>
     </table>
   </div>
 
   <div class="card">
-    <h2>当前播放会话</h2>
+    <h2>Current playback sessions</h2>
     <table>
-      <thead><tr><th>片名</th><th>客户端</th><th>模式</th><th>状态</th><th>进度</th></tr></thead>
-      <tbody id="sessBody"><tr><td colspan="5" style="color:var(--muted);">暂无活跃会话</td></tr></tbody>
+      <thead><tr><th>Title</th><th>Client</th><th>Mode</th><th>State</th><th>Progress</th></tr></thead>
+      <tbody id="sessBody"><tr><td colspan="5" style="color:var(--muted);">No active sessions</td></tr></tbody>
     </table>
   </div>
 </div>
@@ -245,41 +245,41 @@ async function loadStatus() {
     const res = await fetch(BASE + '/api/status', { headers: headers() });
     if (res.status === 401) {
       document.getElementById('tokenBox').style.display = 'block';
-      document.getElementById('claimBadge').textContent = '需要管理密码';
+      document.getElementById('claimBadge').textContent = 'Admin password required';
       return;
     }
     const d = await res.json();
     const badge = document.getElementById('claimBadge');
     if (d.plex.claimed) {
       badge.className = 'badge ok';
-      badge.textContent = '已认领: ' + (d.plex.ownerUsername || 'OK');
+      badge.textContent = 'Claimed: ' + (d.plex.ownerUsername || 'OK');
     } else if (!d.plex.enabled) {
       badge.className = 'badge warn';
-      badge.textContent = 'plex.tv 已禁用';
+      badge.textContent = 'plex.tv disabled';
     } else {
       badge.className = 'badge warn';
-      badge.textContent = '未认领';
+      badge.textContent = 'Not claimed';
     }
 
     document.getElementById('plexInfo').innerHTML = [
-      kv('服务名称', d.serverName),
+      kv('Server name', d.serverName),
       kv('Machine ID', d.plex.machineIdentifier.slice(0, 16) + '...'),
-      kv('监听端口', d.plexPort + ' (HTTP+HTTPS)'),
+      kv('Listening port', d.plexPort + ' (HTTP+HTTPS)'),
       kv('LAN IP', (d.plex.lanAddresses || []).join(', ') || '-'),
-      kv('PubSub 在线', d.plex.presence.connected ? '已连接 (' + (d.plex.presence.host || '') + ')' : '未连接' + (d.plex.presence.lastError ? ' - ' + d.plex.presence.lastError : '')),
-      kv('plex.direct 证书', d.plex.certReady ? '已就绪 (' + (d.plex.certSubject || '') + ')' : (d.plex.lastCsrError || '未申请')),
-      kv('GDM 局域网发现', d.gdmActive ? '运行中 (UDP 32414)' : '未启用'),
-      kv('FFmpeg DASH 分片', d.ffmpegAvailable ? '可用' : '不可用 (回退 HLS fMP4)'),
-      kv('已发布地址', (d.plex.publishedUris || []).join(', ') || '-'),
+      kv('PubSub online', d.plex.presence.connected ? 'Connected (' + (d.plex.presence.host || '') + ')' : 'Not connected' + (d.plex.presence.lastError ? ' - ' + d.plex.presence.lastError : '')),
+      kv('plex.direct certificate', d.plex.certReady ? 'Ready (' + (d.plex.certSubject || '') + ')' : (d.plex.lastCsrError || 'Not requested')),
+      kv('GDM LAN discovery', d.gdmActive ? 'Running (UDP 32414)' : 'Disabled'),
+      kv('FFmpeg DASH segmenting', d.ffmpegAvailable ? 'Available' : 'Unavailable (falling back to HLS fMP4)'),
+      kv('Published addresses', (d.plex.publishedUris || []).join(', ') || '-'),
     ].join('');
 
     document.getElementById('jfInfo').innerHTML = [
-      kv('源站地址', d.jellyfin.url),
-      kv('服务器名', d.jellyfin.serverName || '-'),
-      kv('版本', d.jellyfin.version || '-'),
-      kv('映射用户', d.jellyfin.userName || '-'),
-      kv('STRM 模式', d.strmMode),
-      kv('ASS 字幕模式', d.assSubtitleMode === 'burn' ? '服务端烧录' : '免烧录外挂 SRT'),
+      kv('Server URL', d.jellyfin.url),
+      kv('Server name', d.jellyfin.serverName || '-'),
+      kv('Version', d.jellyfin.version || '-'),
+      kv('Mapped user', d.jellyfin.userName || '-'),
+      kv('STRM mode', d.strmMode),
+      kv('ASS subtitle mode', d.assSubtitleMode === 'burn' ? 'Server burn-in' : 'External SRT (no burn-in)'),
     ].join('');
 
     const assSel = document.getElementById('assSubtitleMode');
@@ -289,16 +289,16 @@ async function loadStatus() {
 
     const secBody = document.getElementById('secBody');
     if (d.sections.length === 0) {
-      secBody.innerHTML = '<tr><td colspan="4" style="color:var(--muted);">暂无媒体库</td></tr>';
+      secBody.innerHTML = '<tr><td colspan="4" style="color:var(--muted);">No libraries</td></tr>';
     } else {
       secBody.innerHTML = d.sections.map(s =>
-        '<tr><td>' + s.sectionId + '</td><td>' + esc(s.title) + '</td><td>' + esc(s.type) + '</td><td>' + esc(s.sourceName) + (s.isSplit ? ' <span class="badge">自动拆分</span>' : '') + '</td></tr>'
+        '<tr><td>' + s.sectionId + '</td><td>' + esc(s.title) + '</td><td>' + esc(s.type) + '</td><td>' + esc(s.sourceName) + (s.isSplit ? ' <span class="badge">Auto-split</span>' : '') + '</td></tr>'
       ).join('');
     }
 
     const sessBody = document.getElementById('sessBody');
     if (!d.sessions || d.sessions.length === 0) {
-      sessBody.innerHTML = '<tr><td colspan="5" style="color:var(--muted);">暂无活跃会话</td></tr>';
+      sessBody.innerHTML = '<tr><td colspan="5" style="color:var(--muted);">No active sessions</td></tr>';
     } else {
       sessBody.innerHTML = d.sessions.map(s =>
         '<tr><td>' + esc(s.title) + '</td><td>' + esc(s.product + '/' + s.platform) + '</td><td>' + esc(s.mode) + '</td><td>' + esc(s.state) + '</td><td>' + fmtMs(s.positionMs) + ' / ' + fmtMs(s.durationMs) + '</td></tr>'
@@ -308,21 +308,21 @@ async function loadStatus() {
     if (d.plex.pendingPin) {
       const p = d.plex.pendingPin;
       if (p.status === 'waiting' || p.status === 'claiming') {
-        showMsg('pinBox', '请在浏览器打开链接完成授权：<br><a href="' + esc(p.authUrl) + '" target="_blank" rel="noreferrer">' + esc(p.authUrl) + '</a><br>当前状态：' + esc(p.status));
+        showMsg('pinBox', 'Open this link in your browser to authorise:<br><a href="' + esc(p.authUrl) + '" target="_blank" rel="noreferrer">' + esc(p.authUrl) + '</a><br>Current status: ' + esc(p.status));
         if (!pinPollTimer) {
           pinPollTimer = setInterval(loadStatus, 2500);
         }
       } else {
         if (pinPollTimer) { clearInterval(pinPollTimer); pinPollTimer = null; }
         if (p.status === 'claimed') {
-          showMsg('pinBox', '认领成功！正在向 plex.tv 注册与申请证书，稍等约 10-30 秒即可在 PS5 Plex 中看到本服务器。', 'ok');
+          showMsg('pinBox', 'Claimed. Registering with plex.tv and requesting a certificate; the server should appear in Plex on your PS5 in about 10-30 seconds.', 'ok');
         } else {
-          showMsg('pinBox', 'PIN 状态：' + esc(p.status) + (p.error ? ' - ' + esc(p.error) : ''), 'err');
+          showMsg('pinBox', 'PIN status: ' + esc(p.status) + (p.error ? ' - ' + esc(p.error) : ''), 'err');
         }
       }
     }
   } catch (e) {
-    showMsg('actionMsg', '加载失败：' + esc(e.message), 'err');
+    showMsg('actionMsg', 'Failed to load: ' + esc(e.message), 'err');
   }
 }
 
@@ -332,11 +332,11 @@ async function startPin() {
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
     window.open(d.authUrl, '_blank', 'noopener');
-    showMsg('pinBox', '已创建授权请求！若浏览器未自动打开，请点击：<br><a href="' + esc(d.authUrl) + '" target="_blank" rel="noreferrer">' + esc(d.authUrl) + '</a><br>等待您授权中...');
+    showMsg('pinBox', 'Authorisation request created. If your browser did not open it, click:<br><a href="' + esc(d.authUrl) + '" target="_blank" rel="noreferrer">' + esc(d.authUrl) + '</a><br>Waiting for you to authorise...');
     if (pinPollTimer) clearInterval(pinPollTimer);
     pinPollTimer = setInterval(loadStatus, 2500);
   } catch (e) {
-    showMsg('actionMsg', '发起 OAuth 失败：' + esc(e.message), 'err');
+    showMsg('actionMsg', 'Could not start OAuth: ' + esc(e.message), 'err');
   }
 }
 
@@ -347,11 +347,11 @@ async function submitClaim() {
     const res = await fetch(BASE + '/api/claim', { method: 'POST', headers: headers(), body: JSON.stringify({ claimToken: code }) });
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
-    showMsg('actionMsg', '认领成功！', 'ok');
+    showMsg('actionMsg', 'Claimed successfully.', 'ok');
     document.getElementById('claimCode').value = '';
     loadStatus();
   } catch (e) {
-    showMsg('actionMsg', '认领失败：' + esc(e.message), 'err');
+    showMsg('actionMsg', 'Claim failed: ' + esc(e.message), 'err');
   }
 }
 
@@ -360,10 +360,10 @@ async function postAction(action) {
     const res = await fetch(BASE + '/api/' + action, { method: 'POST', headers: headers() });
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
-    showMsg('actionMsg', esc(d.message || '操作已完成'), 'ok');
+    showMsg('actionMsg', esc(d.message || 'Done'), 'ok');
     loadStatus();
   } catch (e) {
-    showMsg('actionMsg', '操作失败：' + esc(e.message), 'err');
+    showMsg('actionMsg', 'Action failed: ' + esc(e.message), 'err');
   }
 }
 
@@ -377,10 +377,10 @@ async function savePlaybackSettings() {
     });
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
-    showMsg('settingsMsg', esc(d.message || '设置已保存'), 'ok');
+    showMsg('settingsMsg', esc(d.message || 'Settings saved'), 'ok');
     loadStatus();
   } catch (e) {
-    showMsg('settingsMsg', '保存失败：' + esc(e.message), 'err');
+    showMsg('settingsMsg', 'Save failed: ' + esc(e.message), 'err');
   }
 }
 
@@ -389,10 +389,10 @@ async function clearStrmCache() {
     const res = await fetch(BASE + '/api/strm/clear-cache', { method: 'POST', headers: headers() });
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
-    showMsg('settingsMsg', esc(d.message || '已清空 STRM 探测缓存'), 'ok');
+    showMsg('settingsMsg', esc(d.message || 'STRM probe cache cleared'), 'ok');
     loadStatus();
   } catch (e) {
-    showMsg('settingsMsg', '操作失败：' + esc(e.message), 'err');
+    showMsg('settingsMsg', 'Action failed: ' + esc(e.message), 'err');
   }
 }
 
@@ -468,13 +468,13 @@ export async function handleAdminRequest(
       const body = await readJsonBody(req);
       const token = String(body.claimToken ?? '').trim();
       await ctx.deps.registrar.claimWithCode(token);
-      sendJson(res, 200, { ok: true, message: '认领成功' });
+      sendJson(res, 200, { ok: true, message: 'Claimed successfully' });
       return true;
     }
 
     if (subPath === '/api/publish' && req.method === 'POST') {
       await ctx.deps.registrar.publishNow();
-      sendJson(res, 200, { ok: true, message: '已重新发布连接信息到 plex.tv' });
+      sendJson(res, 200, { ok: true, message: 'Connection details republished to plex.tv' });
       return true;
     }
 
@@ -482,7 +482,7 @@ export async function handleAdminRequest(
       const ok = await ctx.deps.registrar.refreshCertificate(true);
       sendJson(res, ok ? 200 : 500, {
         ok,
-        message: ok ? 'plex.direct 证书已获取并热重载' : '证书申请失败，请查看日志或状态提示',
+        message: ok ? 'plex.direct certificate obtained and reloaded' : 'Certificate request failed; check the logs or the status panel',
       });
       return true;
     }
@@ -491,7 +491,7 @@ export async function handleAdminRequest(
       ctx.deps.jellyfin.invalidateCache();
       await ctx.deps.jellyfin.refreshSections(true);
       const sections = ctx.deps.store.getSections();
-      sendJson(res, 200, { ok: true, message: `已刷新 ${sections.length} 个媒体库`, sections });
+      sendJson(res, 200, { ok: true, message: `Libraries refreshed: ${sections.length}`, sections });
       return true;
     }
 
@@ -502,14 +502,14 @@ export async function handleAdminRequest(
       sendJson(res, 200, {
         ok: true,
         assSubtitleMode: mode,
-        message: mode === 'burn' ? '已切换为服务端烧录 ASS' : '已切换为免烧录外挂 SRT 软字幕',
+        message: mode === 'burn' ? 'Switched to server-side ASS burn-in' : 'Switched to external SRT soft subtitles (no burn-in)',
       });
       return true;
     }
 
     if (subPath === '/api/strm/clear-cache' && req.method === 'POST') {
       clearStrmProbeCache(ctx.deps.config.dataDir);
-      sendJson(res, 200, { ok: true, message: '已清空 STRM 探测缓存', strmProbeCount: 0 });
+      sendJson(res, 200, { ok: true, message: 'STRM probe cache cleared', strmProbeCount: 0 });
       return true;
     }
 

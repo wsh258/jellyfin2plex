@@ -45,7 +45,7 @@ export async function handleHubsHome(
     hubs.push({
       hubKey: '/hubs/continueWatching',
       key: '/hubs/home/continueWatching',
-      title: '继续观看',
+      title: 'Continue Watching',
       type: 'mixed',
       hubIdentifier: 'home.continue',
       context: 'hub.home.continue',
@@ -63,7 +63,7 @@ export async function handleHubsHome(
     const meta = latest.map((item) => mapJellyfinItemToPlex(item, deps.store, sec, { exposeEmbeddedSubtitleKeys }));
     hubs.push({
       key: `/library/sections/${sec.sectionId}/recentlyAdded`,
-      title: `最近添加 - ${sec.title}`,
+      title: `Recently Added - ${sec.title}`,
       type: sec.type === 'show' ? 'episode' : 'movie',
       hubIdentifier: `home.recentlyadded.${sec.sectionId}`,
       context: `hub.home.recentlyadded`,
@@ -109,7 +109,7 @@ export async function handleContinueWatching(
   const hub: PlexNode = {
     hubKey: '/hubs/continueWatching',
     key: '/hubs/continueWatching/items',
-    title: '继续观看',
+    title: 'Continue Watching',
     type: 'mixed',
     hubIdentifier: 'home.continue',
     context: 'hub.home.continue',
@@ -146,7 +146,7 @@ export async function handleSectionHubs(
   if (cw.length > 0) {
     hubs.push({
       key: `/library/sections/${sec.sectionId}/onDeck`,
-      title: '继续观看',
+      title: 'Continue Watching',
       type: sec.type === 'show' ? 'episode' : 'movie',
       hubIdentifier: `${sec.type}.inprogress.${sec.sectionId}`,
       context: 'hub.inprogress',
@@ -162,7 +162,7 @@ export async function handleSectionHubs(
     const meta = latest.map((item) => mapJellyfinItemToPlex(item, deps.store, sec, { exposeEmbeddedSubtitleKeys }));
     hubs.push({
       key: `/library/sections/${sec.sectionId}/recentlyAdded`,
-      title: '最近添加',
+      title: 'Recently Added',
       type: sec.type === 'show' ? 'episode' : 'movie',
       hubIdentifier: `${sec.type}.recentlyadded.${sec.sectionId}`,
       context: 'hub.recentlyadded',
@@ -184,7 +184,7 @@ export async function handleSectionHubs(
     );
     hubs.push({
       key: `/library/sections/${sec.sectionId}/all?sort=audienceRating:desc`,
-      title: '高分推荐',
+      title: 'Top Rated',
       type: sec.type,
       hubIdentifier: `${sec.type}.toprated.${sec.sectionId}`,
       context: 'hub.toprated',
@@ -234,7 +234,7 @@ export async function handleHubSearch(
 
   const hubs: PlexNode[] = [
     {
-      title: '电影',
+      title: 'Movies',
       type: 'movie',
       hubIdentifier: 'movie',
       size: movies.length,
@@ -242,7 +242,7 @@ export async function handleHubSearch(
       Metadata: movies,
     },
     {
-      title: '剧集',
+      title: 'TV Shows',
       type: 'show',
       hubIdentifier: 'show',
       size: shows.length,
@@ -250,7 +250,7 @@ export async function handleHubSearch(
       Metadata: shows,
     },
     {
-      title: '单集',
+      title: 'Episodes',
       type: 'episode',
       hubIdentifier: 'episode',
       size: episodes.length,

@@ -194,7 +194,7 @@ export async function handleMetadataRelated(
     identifier: PLEX_LIBRARY_IDENTIFIER,
     Hub: [
       {
-        title: '相似推荐',
+        title: 'Similar',
         type: metadata[0].type,
         hubIdentifier: 'movie.similar',
         context: 'hub.movie.similar',
