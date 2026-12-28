@@ -6,20 +6,26 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import { buildPlexContext, resetAuthCaches, tokenGrantHash } from '../src/plex/auth.js';
+import { cleanSubtitleText } from '../src/plex/routes/playback.js';
 import { createPlexHandler } from '../src/plex/router.js';
 import type { PlexDeps } from '../src/plex/types.js';
 import { PlexRegistrar } from '../src/plextv/registrar.js';
 import { Store } from '../src/store.js';
 
+const nativeFetch = globalThis.fetch;
+
 /** A server whose plex.tv calls are stubbed; any other fetch by the service fails. */
-function makeFixture(t: TestContext, env: Record<string, string> = {}) {
+function makeFixture(t: TestContext, env: Record<string, string> = {}, { realFetch = false } = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-sec-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   resetAuthCaches();
   t.after(() => resetAuthCaches());
-  t.mock.method(globalThis, 'fetch', async () => {
-    throw new Error('Tests must not contact outside hosts');
-  });
+  // Only once per test: stacked mocks of one method are not restored to the original.
+  if (!realFetch && globalThis.fetch === nativeFetch) {
+    t.mock.method(globalThis, 'fetch', async () => {
+      throw new Error('Tests must not contact outside hosts');
+    });
+  }
   const config = loadConfig({
     JELLYFIN_URL: 'http://127.0.0.1:1',
     JELLYFIN_API_KEY: 'k',
@@ -153,5 +159,72 @@ test('ALLOW_UNAUTHENTICATED_LAN never admits an internet address, claimed or not
     for (const address of ['192.168.1.50', '::ffff:192.168.1.50', '::1']) {
       assert.equal(fixture.context({}, address).authenticated, true, `${address} claimed=${claimed}`);
     }
+  }
+});
+
+test('hostile subtitles are cleaned in linear time', () => {
+  const size = 1024 * 1024;
+  const run = ' '.repeat(size);
+  const inputs = [
+    '{\\'.repeat(size / 2),
+    `00:00:01.000 --> 00:00:02.000${run}x`,
+    `00:00:01.000 --> 00:00:02.000${run}region:`,
+    `00:00:01.000 --> 00:00:02.000${run}line:5`,
+    `WEBVTT${'\n'.repeat(size)}x`,
+    ' \t'.repeat(size / 2),
+  ];
+  for (const [index, input] of inputs.entries()) {
+    for (const format of ['srt', 'vtt'] as const) {
+      const started = process.hrtime.bigint();
+      cleanSubtitleText(input, format);
+      const ms = Number(process.hrtime.bigint() - started) / 1e6;
+      assert.ok(ms < 1500, `input ${index} as ${format} took ${Math.round(ms)} ms`);
+    }
+  }
+  assert.equal(
+    cleanSubtitleText('00:00:01.000 --> 00:00:02.000  region:a \t line:90%\n{\\an8}Hi', 'vtt'),
+    '00:00:01.000 --> 00:00:02.000\nHi',
+  );
+});
+
+test('an oversized upstream subtitle is refused, not buffered', async (t) => {
+  // Real fetch, to reach the stand-in for Jellyfin below.
+  const { deps, store, claim } = makeFixture(t, {}, { realFetch: true });
+  claim();
+  const chunk = Buffer.alloc(1024 * 1024, 'a');
+  let megabytes = 33;
+  const jfPort = await listenOnLoopback(t, (_req, res) => {
+    let sent = 0;
+    const write = () => {
+      while (sent < megabytes) {
+        sent++;
+        if (!res.write(chunk)) return void res.once('drain', write);
+      }
+      res.end();
+    };
+    write();
+  });
+  const source = { Id: 'src1', Container: 'mkv', MediaStreams: [] };
+  deps.jellyfin = {
+    canAccess: async () => true,
+    authHeaders: () => ({}),
+    buildUrl: (p: string) => `http://127.0.0.1:${jfPort}${p}`,
+    getItem: async () => ({ Id: 'film', Name: 'film', Type: 'Movie', MediaSources: [source] }),
+  } as unknown as PlexDeps['jellyfin'];
+  const port = await listenOnLoopback(t, createPlexHandler({ deps }));
+  const ratingKey = store.getOrAssignRatingKey('film');
+  const paths = [
+    `/library/streams/${ratingKey * 1000 + 2}?format=srt`,
+    `/video/:/transcode/universal/subtitles?path=/library/metadata/${ratingKey}&subtitleStreamID=${ratingKey * 1000 + 2}`,
+  ];
+  const headers = { 'x-plex-token': 'server-token' };
+  for (const requestPath of paths) {
+    assert.equal((await localRequest(port, requestPath, { headers })).status, 502, requestPath);
+  }
+  megabytes = 2;
+  for (const requestPath of paths) {
+    const res = await localRequest(port, requestPath, { headers });
+    assert.equal(res.status, 200, requestPath);
+    assert.equal(res.body.length, 2 * chunk.length);
   }
 });
