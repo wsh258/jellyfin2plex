@@ -4,6 +4,8 @@ A reverse-proxy compatibility layer that exposes your existing **Jellyfin** libr
 
 The project is written in **Node.js 22 + TypeScript** with **zero third-party npm runtime dependencies**. The image is lean and memory use is low, which makes it well suited to **OpenWrt / software routers / NAS / Linux Docker**.
 
+This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex).
+
 > The protocol design and streaming implementation draw on the following open-source projects, with thanks:
 > - [braedonsaunders/ether](https://github.com/braedonsaunders/ether) (Plex front-end protocol details, `plex.direct` registration, and the subtitle/playback decision mechanism)
 
@@ -81,7 +83,7 @@ The project is written in **Node.js 22 + TypeScript** with **zero third-party np
 1. Clone the repository and copy the environment variable template:
 
 ```bash
-git clone https://github.com/wsh258/jellyfin2plex.git
+git clone https://github.com/sam-truscott/jellyfin2plex.git
 cd jellyfin2plex
 cp .env.example .env
 ```
@@ -102,7 +104,7 @@ docker compose up -d --build
 
 > **The service does not run as root**: the container starts as root only to give the data directory to the unprivileged `node` user (uid and gid 1000), then runs Node and ffmpeg as that user. On the host, `./data` therefore belongs to uid 1000, and you may need `sudo` to read or back it up. (With rootless Docker or user namespaces it appears as the corresponding subordinate uid.)
 >
-> **Upgrading**: run `git pull`, then `docker compose up -d --build`. Root-owned data from earlier versions is taken over automatically; no manual `chown` is needed. Use the new `docker-compose.yml` as it is, or keep the `CHOWN`, `SETGID` and `SETUID` capabilities if you drop the others.
+> **Upgrading**: if you cloned `wsh258/jellyfin2plex`, first run `git remote set-url origin https://github.com/sam-truscott/jellyfin2plex.git`. Then run `git pull`, then `docker compose up -d --build`. Root-owned data from earlier versions is taken over automatically; no manual `chown` is needed. Use the new `docker-compose.yml` as it is, or keep the `CHOWN`, `SETGID` and `SETUID` capabilities if you drop the others.
 >
 > - To run as another user, set `user: "<uid>:<gid>"` in `docker-compose.yml`. Nothing is then chowned, so run `sudo chown -R <uid>:<gid> ./data` first; the container stops with a message if it cannot write to the directory or read its files.
 > - If you mount your own `TRANSCODE_DIR`, make it writable by uid 1000 (or your `user:`). Only the data directory is taken over.
