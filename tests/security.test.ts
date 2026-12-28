@@ -6,6 +6,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import vm from 'node:vm';
+import { createAdminHandler } from '../src/admin/ui.js';
 import { isFfmpegAvailable, resetFfmpegAvailability } from '../src/plex/playback/dashManager.js';
 import { LocalHlsManager } from '../src/plex/playback/localHlsManager.js';
 import { probeStrmUrl, resolveDirectStrmUrl } from '../src/plex/playback/strmProbe.js';
@@ -650,4 +652,66 @@ test('real ffmpeg still probes and plays an http input', { skip: !isFfmpegAvaila
     audioCodec: 'aac',
     bandwidthBps: 1_000_000,
   });
+});
+
+function adminHandler(deps: PlexDeps, adminToken = 'admin-secret') {
+  return createAdminHandler({ deps, hasRealCert: () => false, adminToken });
+}
+
+test('the admin page is locked down and its buttons work without inline handlers', async (t) => {
+  const port = await listenOnLoopback(t, adminHandler(makeFixture(t).deps));
+  const { headers, body } = await localRequest(port, '/');
+  const nonce = body.match(/<script nonce="([^"]+)">/)![1];
+  assert.equal(
+    headers['content-security-policy'],
+    `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'self'; ` +
+      "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  );
+  assert.equal(headers['x-frame-options'], 'DENY');
+  assert.equal(headers['x-content-type-options'], 'nosniff');
+  assert.equal(headers['referrer-policy'], 'no-referrer');
+  assert.equal(headers['cache-control'], 'no-store');
+  assert.ok(!(await localRequest(port, '/')).body.includes(nonce), 'a nonce for each response');
+  assert.equal((await localRequest(port, '/api/status')).headers['x-content-type-options'], 'nosniff');
+
+  assert.doesNotMatch(body, /[\s"']on[a-z]+\s*=/i);
+  for (const [, id] of body.matchAll(/(?:getElementById|showMsg)\('([^']+)'/g)) {
+    assert.ok(body.includes(`id="${id}"`), id);
+  }
+
+  // Run against a stand-in page: every button must be wired to something.
+  const script = new vm.Script(body.match(/<script[^>]*>([\s\S]*)<\/script>/)![1]);
+  const listeners = new Map<string, () => unknown>();
+  const requested: string[] = [];
+  script.runInNewContext({
+    document: {
+      getElementById: (id: string) => ({
+        value: 'x',
+        style: {},
+        addEventListener: (_type: string, listener: () => unknown) => listeners.set(id, listener),
+      }),
+    },
+    localStorage: { getItem: () => '', setItem: () => {} },
+    confirm: () => true,
+    fetch: (url: string) => {
+      requested.push(url);
+      return new Promise(() => {});
+    },
+  });
+  const buttons = [...body.matchAll(/<button\b[^>]*>/g)].map((m) => m[0].match(/id="([^"]+)"/)![1]);
+  assert.equal(buttons.length, 10);
+  requested.length = 0;
+  for (const id of buttons) void listeners.get(id)!();
+  assert.deepEqual(requested.sort(), [
+    '/api/claim',
+    '/api/pin/start',
+    '/api/publish',
+    '/api/refresh-cert',
+    '/api/refresh-libraries',
+    '/api/settings/playback',
+    '/api/status',
+    '/api/status',
+    '/api/strm/clear-cache',
+    '/api/unclaim',
+  ]);
 });

@@ -26,6 +26,7 @@ function sendJson(res: ServerResponse, statusCode: number, data: unknown): void 
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Length', buf.length);
   res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.end(buf);
 }
 
@@ -75,7 +76,7 @@ function isJsonContentType(req: IncomingMessage): boolean {
   return (req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase() === 'application/json';
 }
 
-function buildHtml(): string {
+function buildHtml(nonce: string): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -144,8 +145,8 @@ function buildHtml(): string {
   <header>
     <h1>Jellyfin2Plex <span id="claimBadge" class="badge">Loading...</span></h1>
     <div style="display:flex;gap:8px;">
-      <button class="secondary" onclick="loadStatus()">Refresh status</button>
-      <button class="secondary" onclick="postAction('refresh-libraries')">Refresh libraries</button>
+      <button id="btnRefresh" class="secondary">Refresh status</button>
+      <button id="btnLibraries" class="secondary">Refresh libraries</button>
     </div>
   </header>
 
@@ -156,7 +157,7 @@ function buildHtml(): string {
     </p>
     <div class="row">
       <input id="adminToken" type="password" placeholder="Admin token" />
-      <button onclick="saveToken()">Confirm</button>
+      <button id="btnToken">Confirm</button>
     </div>
   </div>
 
@@ -166,15 +167,15 @@ function buildHtml(): string {
       The official PS5 Plex app needs to find this server through plex.tv and trust its <code>*.plex.direct</code> certificate. Use the one-click OAuth claim below (recommended), or paste a claim code from <a href="https://plex.tv/claim" target="_blank" rel="noreferrer">plex.tv/claim</a>.
     </p>
     <div class="row">
-      <button id="btnOauth" onclick="startPin()">Claim with Plex login (OAuth PIN)</button>
-      <button id="btnPublish" class="secondary" onclick="postAction('publish')">Republish connection</button>
-      <button id="btnCert" class="secondary" onclick="postAction('refresh-cert')">Request/renew plex.direct certificate</button>
-      <button id="btnUnclaim" class="secondary" style="display:none;" onclick="unclaim()">Unclaim server</button>
+      <button id="btnOauth">Claim with Plex login (OAuth PIN)</button>
+      <button id="btnPublish" class="secondary">Republish connection</button>
+      <button id="btnCert" class="secondary">Request/renew plex.direct certificate</button>
+      <button id="btnUnclaim" class="secondary" style="display:none;">Unclaim server</button>
     </div>
     <div id="pinBox" class="msg" style="display:none;"></div>
     <div class="row" style="margin-top:14px;">
       <input id="claimCode" type="text" placeholder="Or enter claim-xxxxxxxxxxxxxxxxxxxx" />
-      <button id="btnClaim" class="secondary" onclick="submitClaim()">Claim manually</button>
+      <button id="btnClaim" class="secondary">Claim manually</button>
     </div>
     <div id="actionMsg" class="msg" style="display:none;"></div>
   </div>
@@ -198,11 +199,11 @@ function buildHtml(): string {
         <option value="sidecar">External SRT soft subtitles, no burn-in (recommended: no CPU cost, avoids 500 errors)</option>
         <option value="burn">Burn in ASS on the server (keeps effects, uses CPU)</option>
       </select>
-      <button class="secondary" onclick="savePlaybackSettings()">Save settings</button>
+      <button id="btnSettings" class="secondary">Save settings</button>
     </div>
     <div class="row" style="margin-top:12px;">
       <span style="font-size:13px;color:var(--muted);">STRM probe cache entries: <b id="strmProbeCount">0</b></span>
-      <button class="secondary" onclick="clearStrmCache()">Clear STRM probe cache</button>
+      <button id="btnClearStrm" class="secondary">Clear STRM probe cache</button>
     </div>
     <div id="settingsMsg" class="msg" style="display:none;"></div>
   </div>
@@ -224,7 +225,7 @@ function buildHtml(): string {
   </div>
 </div>
 
-<script>
+<script nonce="${nonce}">
 let adminToken = localStorage.getItem('j2p_admin_token') || '';
 if (adminToken) {
   const el = document.getElementById('adminToken');
@@ -438,10 +439,41 @@ async function clearStrmCache() {
   }
 }
 
+// Listeners rather than onclick attributes, which the Content-Security-Policy blocks.
+document.getElementById('btnRefresh').addEventListener('click', loadStatus);
+document.getElementById('btnLibraries').addEventListener('click', () => postAction('refresh-libraries'));
+document.getElementById('btnToken').addEventListener('click', saveToken);
+document.getElementById('btnOauth').addEventListener('click', startPin);
+document.getElementById('btnPublish').addEventListener('click', () => postAction('publish'));
+document.getElementById('btnCert').addEventListener('click', () => postAction('refresh-cert'));
+document.getElementById('btnUnclaim').addEventListener('click', unclaim);
+document.getElementById('btnClaim').addEventListener('click', submitClaim);
+document.getElementById('btnSettings').addEventListener('click', savePlaybackSettings);
+document.getElementById('btnClearStrm').addEventListener('click', clearStrmCache);
+
 loadStatus();
 </script>
 </body>
 </html>`;
+}
+
+/** The page holds the admin token: nothing may be loaded into it from elsewhere, and nothing may frame it. */
+function sendPage(res: ServerResponse): void {
+  const nonce = crypto.randomBytes(16).toString('base64');
+  const buf = Buffer.from(buildHtml(nonce), 'utf8');
+  res.statusCode = 200;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Content-Length', buf.length);
+  res.setHeader(
+    'Content-Security-Policy',
+    `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'self'; ` +
+      "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  );
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(buf);
 }
 
 export async function handleAdminRequest(
@@ -453,12 +485,7 @@ export async function handleAdminRequest(
   const subPath = pathname || '/';
 
   if (subPath === '/' || subPath === '/index.html') {
-    const html = buildHtml();
-    const buf = Buffer.from(html, 'utf8');
-    res.statusCode = 200;
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('Content-Length', buf.length);
-    res.end(buf);
+    sendPage(res);
     return true;
   }
 
