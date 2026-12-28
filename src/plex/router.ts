@@ -63,14 +63,13 @@ const log = createLogger('plex-router');
 
 export interface PlexRouterOptions {
   deps: PlexDeps;
-  handleAdmin?: (req: IncomingMessage, res: ServerResponse, pathname: string) => Promise<boolean>;
 }
 
 export function createPlexHandler(options: PlexRouterOptions): (req: IncomingMessage, res: ServerResponse) => void {
-  const { deps, handleAdmin } = options;
+  const { deps } = options;
 
   return (req: IncomingMessage, res: ServerResponse) => {
-    void dispatch(req, res, deps, handleAdmin).catch((err) => {
+    void dispatch(req, res, deps).catch((err) => {
       log.error('Unhandled request error', {
         method: req.method,
         url: req.url,
@@ -87,7 +86,6 @@ async function dispatch(
   req: IncomingMessage,
   res: ServerResponse,
   deps: PlexDeps,
-  handleAdmin?: (req: IncomingMessage, res: ServerResponse, pathname: string) => Promise<boolean>,
 ): Promise<void> {
   setPlexCorsHeaders(req, res);
 
@@ -108,12 +106,6 @@ async function dispatch(
     client: ctx.product || ctx.platform || undefined,
     auth: ctx.authenticated,
   });
-
-  // Optional embedded admin panel route (/jellyfin2plex)
-  if (handleAdmin && (pathname === '/jellyfin2plex' || pathname.startsWith('/jellyfin2plex/'))) {
-    const handled = await handleAdmin(req, res, pathname);
-    if (handled) return;
-  }
 
   // Public endpoints (no auth required)
   if (pathname === '/identity') {

@@ -1,13 +1,16 @@
+import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isFfmpegAvailable } from '../plex/playback/dashManager.js';
 import { clearStrmProbeCache, getStrmProbeCacheCount } from '../plex/playback/strmProbe.js';
 import type { PlexDeps } from '../plex/types.js';
 import type { GdmResponder } from '../plextv/gdm.js';
+import { ClaimRefusedError } from '../plextv/registrar.js';
 
 export interface AdminContext {
   deps: PlexDeps;
   gdm?: GdmResponder;
   hasRealCert: () => boolean;
+  adminToken: string;
 }
 
 function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
@@ -47,16 +50,38 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   });
 }
 
-function checkAdminAuth(req: IncomingMessage, url: URL, adminToken?: string): boolean {
-  if (!adminToken) return true;
-  const auth = req.headers.authorization ?? '';
-  if (auth.startsWith('Bearer ') && auth.slice(7).trim() === adminToken) return true;
-  if (req.headers['x-admin-token'] === adminToken) return true;
-  if (url.searchParams.get('token') === adminToken) return true;
-  return false;
+function tokensMatch(presented: string, expected: string): boolean {
+  // Hashing first gives equal-length inputs, so the comparison time does not depend on the token.
+  const digest = (value: string) => crypto.createHash('sha256').update(value).digest();
+  return crypto.timingSafeEqual(digest(presented), digest(expected));
 }
 
-function buildHtml(basePath: string, requireToken: boolean): string {
+function checkAdminAuth(req: IncomingMessage, adminToken: string): boolean {
+  if (!adminToken) return false;
+  const auth = req.headers.authorization ?? '';
+  if (auth.startsWith('Bearer ') && tokensMatch(auth.slice(7).trim(), adminToken)) return true;
+  const header = req.headers['x-admin-token'];
+  return typeof header === 'string' && tokensMatch(header, adminToken);
+}
+
+/** True when the request carries no Origin header, or one naming the same host as the Host header. */
+function isSameOrigin(req: IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  try {
+    const from = new URL(origin);
+    // Parsed with the Origin's scheme so that default ports and letter case normalise alike.
+    return from.host === new URL(`${from.protocol}//${req.headers.host ?? ''}`).host;
+  } catch {
+    return false;
+  }
+}
+
+function isJsonContentType(req: IncomingMessage): boolean {
+  return (req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase() === 'application/json';
+}
+
+function buildHtml(): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -130,10 +155,13 @@ function buildHtml(basePath: string, requireToken: boolean): string {
     </div>
   </header>
 
-  <div id="tokenBox" class="card" style="display:${requireToken ? 'block' : 'none'};margin-bottom:16px;">
-    <h2>Admin password</h2>
+  <div id="tokenBox" class="card" style="display:none;margin-bottom:16px;">
+    <h2>Admin token</h2>
+    <p style="margin:0;font-size:13px;color:var(--muted);">
+      Enter the value of <code>ADMIN_TOKEN</code>. If you did not set one, it was generated on first start: read the <code>admin-token</code> file in the data directory (<code>/data</code> in Docker), or see the log of that first start.
+    </p>
     <div class="row">
-      <input id="adminToken" type="password" placeholder="Enter ADMIN_TOKEN" />
+      <input id="adminToken" type="password" placeholder="Admin token" />
       <button onclick="saveToken()">Confirm</button>
     </div>
   </div>
@@ -147,11 +175,12 @@ function buildHtml(basePath: string, requireToken: boolean): string {
       <button id="btnOauth" onclick="startPin()">Claim with Plex login (OAuth PIN)</button>
       <button class="secondary" onclick="postAction('publish')">Republish connection</button>
       <button class="secondary" onclick="postAction('refresh-cert')">Request/renew plex.direct certificate</button>
+      <button id="btnUnclaim" class="secondary" style="display:none;" onclick="unclaim()">Unclaim server</button>
     </div>
     <div id="pinBox" class="msg" style="display:none;"></div>
     <div class="row" style="margin-top:14px;">
       <input id="claimCode" type="text" placeholder="Or enter claim-xxxxxxxxxxxxxxxxxxxx" />
-      <button class="secondary" onclick="submitClaim()">Claim manually</button>
+      <button id="btnClaim" class="secondary" onclick="submitClaim()">Claim manually</button>
     </div>
     <div id="actionMsg" class="msg" style="display:none;"></div>
   </div>
@@ -202,7 +231,6 @@ function buildHtml(basePath: string, requireToken: boolean): string {
 </div>
 
 <script>
-const BASE = ${JSON.stringify(basePath)};
 let adminToken = localStorage.getItem('j2p_admin_token') || '';
 if (adminToken) {
   const el = document.getElementById('adminToken');
@@ -242,13 +270,20 @@ function fmtMs(ms) {
 
 async function loadStatus() {
   try {
-    const res = await fetch(BASE + '/api/status', { headers: headers() });
+    const res = await fetch('/api/status', { headers: headers() });
     if (res.status === 401) {
       document.getElementById('tokenBox').style.display = 'block';
-      document.getElementById('claimBadge').textContent = 'Admin password required';
+      document.getElementById('claimBadge').className = 'badge warn';
+      document.getElementById('claimBadge').textContent = 'Admin token required';
+      if (pinPollTimer) { clearInterval(pinPollTimer); pinPollTimer = null; }
       return;
     }
     const d = await res.json();
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    document.getElementById('tokenBox').style.display = 'none';
+    document.getElementById('btnUnclaim').style.display = d.plex.claimed ? '' : 'none';
+    document.getElementById('btnOauth').disabled = d.plex.claimed;
+    document.getElementById('btnClaim').disabled = d.plex.claimed;
     const badge = document.getElementById('claimBadge');
     if (d.plex.claimed) {
       badge.className = 'badge ok';
@@ -320,6 +355,9 @@ async function loadStatus() {
           showMsg('pinBox', 'PIN status: ' + esc(p.status) + (p.error ? ' - ' + esc(p.error) : ''), 'err');
         }
       }
+    } else {
+      if (pinPollTimer) { clearInterval(pinPollTimer); pinPollTimer = null; }
+      document.getElementById('pinBox').style.display = 'none';
     }
   } catch (e) {
     showMsg('actionMsg', 'Failed to load: ' + esc(e.message), 'err');
@@ -328,7 +366,7 @@ async function loadStatus() {
 
 async function startPin() {
   try {
-    const res = await fetch(BASE + '/api/pin/start', { method: 'POST', headers: headers() });
+    const res = await fetch('/api/pin/start', { method: 'POST', headers: headers() });
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
     window.open(d.authUrl, '_blank', 'noopener');
@@ -344,7 +382,7 @@ async function submitClaim() {
   const code = document.getElementById('claimCode').value.trim();
   if (!code) return;
   try {
-    const res = await fetch(BASE + '/api/claim', { method: 'POST', headers: headers(), body: JSON.stringify({ claimToken: code }) });
+    const res = await fetch('/api/claim', { method: 'POST', headers: headers(), body: JSON.stringify({ claimToken: code }) });
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
     showMsg('actionMsg', 'Claimed successfully.', 'ok');
@@ -355,9 +393,15 @@ async function submitClaim() {
   }
 }
 
+function unclaim() {
+  if (confirm('Unclaim this server? Plex clients signed in with the current account will lose access until it is claimed again.')) {
+    postAction('unclaim');
+  }
+}
+
 async function postAction(action) {
   try {
-    const res = await fetch(BASE + '/api/' + action, { method: 'POST', headers: headers() });
+    const res = await fetch('/api/' + action, { method: 'POST', headers: headers() });
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
     showMsg('actionMsg', esc(d.message || 'Done'), 'ok');
@@ -370,7 +414,7 @@ async function postAction(action) {
 async function savePlaybackSettings() {
   const mode = document.getElementById('assSubtitleMode').value;
   try {
-    const res = await fetch(BASE + '/api/settings/playback', {
+    const res = await fetch('/api/settings/playback', {
       method: 'POST',
       headers: headers(),
       body: JSON.stringify({ assSubtitleMode: mode }),
@@ -386,7 +430,7 @@ async function savePlaybackSettings() {
 
 async function clearStrmCache() {
   try {
-    const res = await fetch(BASE + '/api/strm/clear-cache', { method: 'POST', headers: headers() });
+    const res = await fetch('/api/strm/clear-cache', { method: 'POST', headers: headers() });
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
     showMsg('settingsMsg', esc(d.message || 'STRM probe cache cleared'), 'ok');
@@ -405,15 +449,13 @@ loadStatus();
 export async function handleAdminRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  rawPathname: string,
-  basePath: string,
+  pathname: string,
   ctx: AdminContext,
 ): Promise<boolean> {
-  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
-  const subPath = basePath ? rawPathname.slice(basePath.length) || '/' : rawPathname || '/';
+  const subPath = pathname || '/';
 
   if (subPath === '/' || subPath === '/index.html') {
-    const html = buildHtml(basePath, Boolean(ctx.deps.config.adminToken));
+    const html = buildHtml();
     const buf = Buffer.from(html, 'utf8');
     res.statusCode = 200;
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -426,9 +468,21 @@ export async function handleAdminRequest(
     return false;
   }
 
-  if (!checkAdminAuth(req, url, ctx.deps.config.adminToken)) {
+  if (!checkAdminAuth(req, ctx.adminToken)) {
     sendJson(res, 401, { error: 'Unauthorized' });
     return true;
+  }
+
+  // Block cross-site requests, including "simple" POSTs that browsers send without a preflight.
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    if (!isSameOrigin(req)) {
+      sendJson(res, 403, { error: 'Cross-origin request refused' });
+      return true;
+    }
+    if (!isJsonContentType(req)) {
+      sendJson(res, 415, { error: 'Content-Type must be application/json' });
+      return true;
+    }
   }
 
   try {
@@ -469,6 +523,12 @@ export async function handleAdminRequest(
       const token = String(body.claimToken ?? '').trim();
       await ctx.deps.registrar.claimWithCode(token);
       sendJson(res, 200, { ok: true, message: 'Claimed successfully' });
+      return true;
+    }
+
+    if (subPath === '/api/unclaim' && req.method === 'POST') {
+      ctx.deps.registrar.unclaim();
+      sendJson(res, 200, { ok: true, message: 'Server unclaimed; it can now be claimed with another Plex account' });
       return true;
     }
 
@@ -516,7 +576,8 @@ export async function handleAdminRequest(
     sendJson(res, 404, { error: 'Not found' });
     return true;
   } catch (err) {
-    sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    const status = err instanceof ClaimRefusedError ? 409 : 500;
+    sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
     return true;
   }
 }

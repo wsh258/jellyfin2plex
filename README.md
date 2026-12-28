@@ -95,10 +95,11 @@ docker compose up -d --build
 > - **Linux / software router / NAS (recommended)**: `docker-compose.yml` uses `network_mode: host` by default. This allows the host's LAN IP to be detected automatically, supports UDP `32414` GDM LAN discovery, and avoids the overhead of port forwarding.
 > - **Windows / macOS Docker Desktop or bridge mode**: edit `docker-compose.yml`, comment out `network_mode: host` and uncomment `ports` (`32400/tcp`, `32401/tcp`, `32414/udp`). Also set `ADVERTISE_IP=your host's LAN IP` explicitly in `.env` (e.g. `192.168.1.100`).
 
-> **Persistent data volume (`/data`)**: `docker-compose.yml` mounts `./data:/data` by default. It holds the claim state (`state.json`), rating key mappings (`idmap.json`) and the `.strm` probe cache (`strm-probe.json`), so your configuration survives upgrading and rebuilding the container.
+> **Persistent data volume (`/data`)**: `docker-compose.yml` mounts `./data:/data` by default. It holds the claim state (`state.json`), rating key mappings (`idmap.json`), the `.strm` probe cache (`strm-probe.json`) and the generated admin token (`admin-token`), so your configuration survives upgrading and rebuilding the container.
 
 4. Open the admin panel and **claim the server with your Plex account** (required for PS5):
-   - In a browser, go to `http://<host IP>:32401` (or `http://<host IP>:32400/jellyfin2plex`);
+   - In a browser, go to `http://<host IP>:32401`;
+   - Enter the admin token when asked. It is `ADMIN_TOKEN` if you set it; otherwise a random token is generated on first start, printed once in the log and saved to `data/admin-token` (in Docker: `docker compose exec jellyfin2plex cat /data/admin-token`);
    - Click **Claim with Plex login (OAuth PIN)**, then sign in and authorise on the `app.plex.tv` page that opens;
    - Alternatively, get a `claim-xxxx` code from `https://plex.tv/claim` (valid for 4 minutes), then either enter it in the admin panel or set it as `PLEX_CLAIM` in `.env` and restart.
 
@@ -123,9 +124,15 @@ docker compose up -d --build
 
 ## Web admin panel
 
-The panel listens on `http://<host IP>:32401` by default (and is also mounted at `http://<host IP>:32400/jellyfin2plex`; if `ADMIN_TOKEN` is set, actions require the admin password). It covers all day-to-day administration:
+The panel listens on `http://<host IP>:32401` by default. It is served only on `ADMIN_PORT`, never on the Plex port.
 
-- **Plex claim and connection status**: one-click OAuth PIN claim, manual `claim-` claim, republishing the LAN connection, manually requesting or refreshing the `*.plex.direct` certificate, and viewing the PubSub heartbeat and GDM status.
+**The admin API always requires a token.** Set `ADMIN_TOKEN`, or leave it empty to have a random one generated in `DATA_DIR/admin-token` (readable by its owner only) and reused on later starts. To replace a generated token, delete that file and restart. Scripts send it as `Authorization: Bearer <token>` or `X-Admin-Token: <token>`; `POST` requests must also send `Content-Type: application/json`, and cross-origin requests are refused. If you use a reverse proxy, it must pass the original `Host` header through. The panel itself is plain HTTP, so do not expose it to the internet.
+
+A claimed server cannot be claimed again. To move it to another Plex account, use **Unclaim server** in the panel, then claim it as before. Until it has been claimed again, devices on the LAN can use the server without a Plex token, just as before the first claim.
+
+It covers all day-to-day administration:
+
+- **Plex claim and connection status**: one-click OAuth PIN claim, manual `claim-` claim, unclaiming, republishing the LAN connection, manually requesting or refreshing the `*.plex.direct` certificate, and viewing the PubSub heartbeat and GDM status.
 - **Source server and library management**: view the Jellyfin server version and currently bound user, and refresh all Jellyfin library sections with one click.
 - **Playback and subtitle settings**: switch the global ASS subtitle mode on the fly (`sidecar` soft subtitles without burn-in / `burn` server-side burn-in), view and clear the `.strm` `ffprobe` probe cache, and check that `ffmpeg` is available.
 - **Active session status**: view connected clients and details of the library `sectionId` and type mappings.
@@ -142,7 +149,7 @@ The panel listens on `http://<host IP>:32401` by default (and is also mounted at
 | `JELLYFIN_USERNAME` | First administrator | Username of the Jellyfin user to map (used when `JELLYFIN_USER_ID` is not set) |
 | `PLEX_SERVER_NAME` | `Jellyfin2Plex` | Server name shown in Plex clients |
 | `PLEX_PORT` | `32400` | Plex protocol port (serves both HTTP and HTTPS) |
-| `ADMIN_PORT` | `32401` | Standalone admin panel HTTP port; set to `0` to disable it (access only via `:32400/jellyfin2plex`) |
+| `ADMIN_PORT` | `32401` | Standalone admin panel HTTP port; set to `0` to disable the panel |
 | `ADVERTISE_IP` | Auto-detected | LAN IP reported to `plex.tv` (recommended for multiple network interfaces, Docker bridge mode or cross-subnet setups; comma-separated for several) |
 | `ADVERTISE_PORT` | Same as `PLEX_PORT` | Port reported to `plex.tv` |
 | `PLEX_CLAIM` | Empty | `claim-xxxx` code for automatic claiming on first start (valid for 4 minutes; you can instead claim via OAuth login in the admin panel after startup) |
@@ -153,7 +160,7 @@ The panel listens on `http://<host IP>:32401` by default (and is also mounted at
 | `ENABLE_PLEX_TV` | `true` | Enable `plex.tv` registration, PubSub online presence and `plex.direct` certificate requests |
 | `ENABLE_GDM` | `true` | Enable GDM LAN broadcast auto-discovery on UDP `32414` |
 | `ALLOW_UNAUTHENTICATED_LAN` | `false` | Allow access from the LAN without a Plex token (recommended for local debugging only; keep `false` for PS5 use) |
-| `ADMIN_TOKEN` | Empty | Optional admin panel password (if empty, no password is checked on the LAN) |
+| `ADMIN_TOKEN` | Empty | Admin panel token (if empty, a random one is generated and saved to `DATA_DIR/admin-token`) |
 | `LOG_LEVEL` | `info` | Log level: `debug` / `info` / `warn` / `error` |
 
 ---

@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { resolveAdminToken } from './admin/token.js';
 import { handleAdminRequest } from './admin/ui.js';
 import { loadConfig } from './config.js';
 import { JellyfinClient } from './jellyfin/client.js';
@@ -68,16 +69,7 @@ async function main(): Promise<void> {
       })
     : undefined;
 
-  const adminCtx = {
-    deps,
-    gdm,
-    hasRealCert: () => dualServer?.hasRealCert() ?? false,
-  };
-
-  const handler = createPlexHandler({
-    deps,
-    handleAdmin: (req, res, pathname) => handleAdminRequest(req, res, pathname, '/jellyfin2plex', adminCtx),
-  });
+  const handler = createPlexHandler({ deps });
 
   const storedCert = registrar.certManager.loadStoredCert();
   dualServer = new DualServer({
@@ -92,10 +84,16 @@ async function main(): Promise<void> {
 
   let adminServer: http.Server | null = null;
   if (config.adminPort > 0) {
+    const adminCtx = {
+      deps,
+      gdm,
+      hasRealCert: () => dualServer?.hasRealCert() ?? false,
+      adminToken: resolveAdminToken(config.dataDir, config.adminToken),
+    };
     adminServer = http.createServer((req, res) => {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
       const pathname = url.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
-      void handleAdminRequest(req, res, pathname, '', adminCtx).then((handled) => {
+      void handleAdminRequest(req, res, pathname, adminCtx).then((handled) => {
         if (!handled && !res.headersSent) {
           res.statusCode = 404;
           res.end('Not Found');

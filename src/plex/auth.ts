@@ -15,6 +15,14 @@ const negativeTokenCache = new Map<string, number>();
 const inFlightTokenChecks = new Map<string, Promise<boolean>>();
 let lastDynamicSyncAt = 0;
 
+/** Forgets every cached token verdict, so that tokens from a previous claim stop working at once. */
+export function resetAuthCaches(): void {
+  verifiedTokenCache.clear();
+  negativeTokenCache.clear();
+  inFlightTokenChecks.clear();
+  lastDynamicSyncAt = 0;
+}
+
 export interface PlexRequestContext {
   url: URL;
   token: string;

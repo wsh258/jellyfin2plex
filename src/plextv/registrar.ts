@@ -1,5 +1,6 @@
 import { detectLanIPs, type AppConfig } from '../config.js';
 import { createLogger } from '../logger.js';
+import { resetAuthCaches } from '../plex/auth.js';
 import type { Store } from '../store.js';
 import { CertManager } from './cert.js';
 import { buildAppIdentity, buildServerIdentity, PlexTvClient, type PlexPin } from './client.js';
@@ -46,6 +47,13 @@ export interface RegistrarOptions {
   onCertUpdated: (certPem: string, keyPem: string, hash: string) => void;
 }
 
+export class ClaimRefusedError extends Error {
+  constructor(message = 'The server is already claimed; unclaim it in the admin panel first') {
+    super(message);
+    this.name = 'ClaimRefusedError';
+  }
+}
+
 export class PlexRegistrar {
   private readonly config: AppConfig;
   private readonly store: Store;
@@ -61,6 +69,8 @@ export class PlexRegistrar {
   private pendingPin?: PendingPinSession;
   private pinPollTimer: NodeJS.Timeout | null = null;
   private started = false;
+  /** Bumped by unclaim(), so that work begun under an earlier claim cannot take effect. */
+  private claimGeneration = 0;
 
   constructor(options: RegistrarOptions) {
     this.config = options.config;
@@ -182,13 +192,58 @@ export class PlexRegistrar {
     this.presence.stop();
   }
 
+  private isClaimed(): boolean {
+    const st = this.store.getState();
+    return Boolean(st.claimed && st.plexToken);
+  }
+
+  private assertClaimable(generation: number): void {
+    if (this.isClaimed()) throw new ClaimRefusedError();
+    if (generation !== this.claimGeneration) {
+      throw new ClaimRefusedError('The claim was cancelled because the server was unclaimed');
+    }
+  }
+
   async claimWithCode(claimToken: string): Promise<void> {
+    await this.claim(claimToken, this.claimGeneration);
+  }
+
+  /** Releases the server from its Plex account. The machine identifier is kept. */
+  unclaim(): void {
+    this.claimGeneration++;
+    if (this.pinPollTimer) {
+      clearInterval(this.pinPollTimer);
+      this.pinPollTimer = null;
+    }
+    this.pendingPin = undefined;
+    this.presence.stop();
+    this.store.updateState({
+      claimed: false,
+      plexToken: undefined,
+      ownerId: undefined,
+      ownerUsername: undefined,
+      ownerEmail: undefined,
+      ownerTitle: undefined,
+      ownerThumb: undefined,
+      sharedTokens: [],
+    });
+    resetAuthCaches();
+    this.publishedUris = [];
+    this.lastPublishAt = undefined;
+    this.lastPublishError = undefined;
+    log.info('Server unclaimed');
+  }
+
+  private async claim(claimToken: string, generation: number): Promise<void> {
+    this.assertClaimable(generation);
     const clean = claimToken.trim();
     if (!clean.startsWith('claim-')) {
       throw new Error('Claim token must start with "claim-"');
     }
     const serverToken = await this.serverClient.exchangeClaim(clean);
     const owner = await this.serverClient.getUser(serverToken);
+    // Checked again: another claim or an unclaim may have happened while waiting on plex.tv.
+    this.assertClaimable(generation);
 
     this.store.updateState({
       claimed: true,
@@ -201,87 +256,85 @@ export class PlexRegistrar {
     });
     log.info('Server successfully claimed on plex.tv', { owner: owner.username, ownerId: owner.id });
 
-    await this.activateAfterClaim();
+    // A new claim may be for a different account, whose certificate subject differs.
+    await this.activateAfterClaim(true);
   }
 
   async startPinClaim(): Promise<PendingPinSession> {
+    const generation = this.claimGeneration;
+    this.assertClaimable(generation);
+    const pin: PlexPin = await this.appClient.createPin();
+    this.assertClaimable(generation);
     if (this.pinPollTimer) {
       clearInterval(this.pinPollTimer);
       this.pinPollTimer = null;
     }
-    const pin: PlexPin = await this.appClient.createPin();
-    const authUrl = this.appClient.authUrl(pin);
-    this.pendingPin = {
+    const session: PendingPinSession = {
       id: pin.id,
       code: pin.code,
-      authUrl,
+      authUrl: this.appClient.authUrl(pin),
       createdAt: new Date().toISOString(),
       status: 'waiting',
     };
+    this.pendingPin = session;
 
     const startedAt = Date.now();
-    this.pinPollTimer = setInterval(async () => {
-      if (!this.pendingPin || this.pendingPin.id !== pin.id) {
-        if (this.pinPollTimer) {
-          clearInterval(this.pinPollTimer);
-          this.pinPollTimer = null;
-        }
+    // Stops this session's own timer only, never one belonging to a newer session.
+    const stopPolling = () => {
+      clearInterval(timer);
+      if (this.pinPollTimer === timer) this.pinPollTimer = null;
+    };
+    const timer: NodeJS.Timeout = setInterval(async () => {
+      if (this.pendingPin !== session) {
+        stopPolling();
         return;
       }
       if (Date.now() - startedAt > 5 * 60 * 1000) {
-        this.pendingPin.status = 'expired';
-        this.pendingPin.error = 'Authorisation timed out; please start again';
-        if (this.pinPollTimer) {
-          clearInterval(this.pinPollTimer);
-          this.pinPollTimer = null;
-        }
+        session.status = 'expired';
+        session.error = 'Authorisation timed out; please start again';
+        stopPolling();
         return;
       }
       try {
         const checked = await this.appClient.checkPin(pin.id, pin.code);
+        // Unclaimed or superseded while waiting on plex.tv.
+        if (this.pendingPin !== session) return;
         if (checked.authToken) {
-          if (this.pinPollTimer) {
-            clearInterval(this.pinPollTimer);
-            this.pinPollTimer = null;
-          }
-          this.pendingPin.status = 'claiming';
+          stopPolling();
+          session.status = 'claiming';
           const claimToken = await this.appClient.getClaimToken(checked.authToken);
-          await this.claimWithCode(claimToken);
-          this.pendingPin.status = 'claimed';
+          await this.claim(claimToken, generation);
+          session.status = 'claimed';
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('HTTP 404')) {
-          this.pendingPin.status = 'expired';
-          this.pendingPin.error = 'PIN has expired';
-          if (this.pinPollTimer) {
-            clearInterval(this.pinPollTimer);
-            this.pinPollTimer = null;
-          }
+          session.status = 'expired';
+          session.error = 'PIN has expired';
         } else {
-          this.pendingPin.status = 'error';
-          this.pendingPin.error = msg;
-          if (this.pinPollTimer) {
-            clearInterval(this.pinPollTimer);
-            this.pinPollTimer = null;
-          }
+          session.status = 'error';
+          session.error = msg;
         }
+        stopPolling();
       }
     }, 2000);
-    this.pinPollTimer.unref?.();
+    this.pinPollTimer = timer;
+    timer.unref?.();
 
-    return { ...this.pendingPin };
+    return { ...session };
   }
 
-  private async activateAfterClaim(): Promise<void> {
+  private async activateAfterClaim(forceCertificate = false): Promise<void> {
     if (!this.config.enablePlexTv) return;
+    const generation = this.claimGeneration;
     await this.publishNow();
     await this.syncSharedTokens();
+    if (generation !== this.claimGeneration) return;
     this.presence.start();
     const tok = this.store.getState().plexToken;
     if (tok) {
       // Request plex.direct cert in background so claim returns fast
-      void this.certManager.ensureCertificate(tok, false);
+      void this.certManager.ensureCertificate(tok, forceCertificate);
     }
   }
 
@@ -301,6 +354,8 @@ export class PlexRegistrar {
         dnsRebindingProtection: false,
         natLoopbackSupported: false,
       });
+      // Unclaimed while publishing: do not carry on with the old account's token.
+      if (this.store.getState().plexToken !== st.plexToken) return;
       this.publishedUris = uris;
       this.lastPublishAt = new Date().toISOString();
       this.lastPublishError = undefined;
@@ -341,6 +396,8 @@ export class PlexRegistrar {
     const st = this.store.getState();
     if (!this.config.enablePlexTv || !st.claimed || !st.plexToken) return;
     const tokens = await this.serverClient.getAccessTokens(st.plexToken);
+    // Unclaimed while fetching: the old account's tokens must not come back.
+    if (this.store.getState().plexToken !== st.plexToken) return;
     if (tokens.length > 0) {
       this.store.updateState({ sharedTokens: tokens });
       log.debug('Synced shared access tokens', { count: tokens.length });

@@ -41,6 +41,8 @@ export class PubsubPresence {
   private hostIndex = 0;
   private hosts: string[] = [];
   private backoffMs = MIN_BACKOFF_MS;
+  /** Bumped by stop(), so that a connection attempt from before a restart is abandoned. */
+  private epoch = 0;
 
   constructor(options: PubsubOptions) {
     this.options = options;
@@ -59,12 +61,16 @@ export class PubsubPresence {
 
   stop(): void {
     this.stopped = true;
+    this.epoch++;
     this.clearTimers();
     if (this.currentReq) {
       this.currentReq.destroy();
       this.currentReq = null;
     }
-    this.status.connected = false;
+    // The next start may be for another account: keep nothing from this one.
+    this.hosts = [];
+    this.hostIndex = 0;
+    this.status = { connected: false };
   }
 
   private clearTimers(): void {
@@ -99,6 +105,7 @@ export class PubsubPresence {
 
   private async connectOnce(): Promise<void> {
     if (this.stopped) return;
+    const epoch = this.epoch;
     const creds = this.options.getCredentials();
     if (!creds.ok || !creds.ownerId || !creds.token) {
       this.status.connected = false;
@@ -108,10 +115,13 @@ export class PubsubPresence {
 
     try {
       if (this.hosts.length === 0) {
-        this.hosts = await this.options.client.getPubsubServers(creds.token);
+        const hosts = await this.options.client.getPubsubServers(creds.token);
+        if (epoch !== this.epoch) return;
+        this.hosts = hosts;
         this.hostIndex = 0;
       }
     } catch (err) {
+      if (epoch !== this.epoch) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.status = { connected: false, lastError: msg };
       log.warn('Failed to list pubsub servers', { err: msg });
@@ -139,6 +149,11 @@ export class PubsubPresence {
         },
       },
       (res) => {
+        // Events from a request dropped by stop() must not disturb its replacement.
+        if (epoch !== this.epoch) {
+          res.destroy();
+          return;
+        }
         if (res.statusCode !== 200) {
           const msg = `PubSub HTTP ${res.statusCode ?? 'unknown'} from ${host}`;
           log.warn(msg);
@@ -183,6 +198,7 @@ export class PubsubPresence {
         });
 
         res.on('end', () => {
+          if (epoch !== this.epoch) return;
           this.clearTimers();
           this.currentReq = null;
           this.status.connected = false;
@@ -193,6 +209,7 @@ export class PubsubPresence {
         });
 
         res.on('error', (err) => {
+          if (epoch !== this.epoch) return;
           this.clearTimers();
           this.currentReq = null;
           this.status.connected = false;
@@ -206,6 +223,7 @@ export class PubsubPresence {
     );
 
     req.on('error', (err) => {
+      if (epoch !== this.epoch) return;
       this.clearTimers();
       this.currentReq = null;
       this.status.connected = false;

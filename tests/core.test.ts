@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { ADMIN_TOKEN_FILE, resolveAdminToken } from '../src/admin/token.js';
+import { handleAdminRequest, type AdminContext } from '../src/admin/ui.js';
+import { loadConfig } from '../src/config.js';
 import { DualServer } from '../src/net/dualServer.js';
+import { authenticateRequest, buildPlexContext } from '../src/plex/auth.js';
 import { estimateMediaSize, mapJellyfinItemToPlex, normalizeContainer, ticksToMs } from '../src/plex/mapper.js';
 import { buildSplitDashMpd } from '../src/plex/playback/dashManager.js';
 import { decidePlayback } from '../src/plex/playback/decision.js';
@@ -25,9 +30,13 @@ import {
   rewriteHlsPlaylist,
   subtitleContentType,
 } from '../src/plex/routes/playback.js';
+import { createPlexHandler } from '../src/plex/router.js';
 import { marshalPlex, sendPlex, setPlexCorsHeaders } from '../src/plex/serializer.js';
 import { parseAccessTokensXml } from '../src/plextv/client.js';
 import { generatePlexDirectCsr, generateSelfSignedCert } from '../src/plextv/csr.js';
+import { PubsubPresence } from '../src/plextv/pubsub.js';
+import { PlexRegistrar } from '../src/plextv/registrar.js';
+import type { PlexDeps } from '../src/plex/types.js';
 import { Store } from '../src/store.js';
 
 test('marshalPlex serializes XML and JSON per PMS conventions', () => {
@@ -968,4 +977,318 @@ test('subtitle profile parsing, format negotiation, MIME types, and VTT cleanup'
     cleanSubtitleText(dirtyVtt, 'vtt'),
     'WEBVTT\n\n00:00:12.179 --> 00:00:13.555\nOuch, ouch, ouch\n\n00:00:16.433 --> 00:00:17.768\nHow could this happen…\n',
   );
+});
+
+const ADMIN_TEST_TOKEN = 'test-admin-token-0123456789abcdef';
+
+/** A registrar whose plex.tv calls are all stubbed; any other fetch fails the test. */
+function makeClaimFixture(t: TestContext, enablePlexTv = false) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-claim-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('Tests must not contact outside hosts');
+  });
+  const config = loadConfig({
+    JELLYFIN_URL: 'http://127.0.0.1:1',
+    JELLYFIN_API_KEY: 'k',
+    DATA_DIR: tmpDir,
+    ENABLE_PLEX_TV: String(enablePlexTv),
+    ADVERTISE_IP: '192.168.1.2',
+  });
+  const store = new Store(tmpDir);
+  const registrar = new PlexRegistrar({ config, store, onCertUpdated: () => {} });
+  const exchange = t.mock.method(registrar.serverClient, 'exchangeClaim', async (c: string) => `token-for-${c}`);
+  t.mock.method(registrar.serverClient, 'getUser', async () => ({ id: 7, username: 'owner', email: 'o@example.test' }));
+  t.mock.method(registrar.serverClient, 'publishConnections', async () => {});
+  t.mock.method(registrar.serverClient, 'registerServer', async () => {});
+  t.mock.method(registrar.serverClient, 'getAccessTokens', async () => ['shared-token']);
+  const createPin = t.mock.method(registrar.appClient, 'createPin', async () => ({ id: 1, code: 'c', clientIdentifier: 'x' }));
+  t.mock.method(registrar.appClient, 'checkPin', async () => ({ id: 1, code: 'c', clientIdentifier: 'x', authToken: 'user' }));
+  t.mock.method(registrar.appClient, 'getClaimToken', async () => 'claim-from-pin');
+  const presenceStart = t.mock.method(registrar.presence, 'start', () => {});
+  const presenceStop = t.mock.method(registrar.presence, 'stop', () => {});
+  const certificate = t.mock.method(registrar.certManager, 'ensureCertificate', async () => true);
+  const jellyfin = {
+    getCachedSystemInfo: () => undefined,
+    getResolvedUser: () => ({ id: 'u', name: 'n' }),
+  } as unknown as PlexDeps['jellyfin'];
+  const deps: PlexDeps = { config, store, jellyfin, registrar, activeSessions: new Map() };
+  return { tmpDir, config, store, registrar, deps, exchange, createPin, presenceStart, presenceStop, certificate };
+}
+
+async function listenOnLoopback(t: TestContext, handler: http.RequestListener): Promise<number> {
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return (server.address() as { port: number }).port;
+}
+
+function localRequest(
+  port: number,
+  requestPath: string,
+  options: { method?: string; headers?: Record<string, string>; body?: string } = {},
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, path: requestPath, method: options.method ?? 'GET', headers: options.headers },
+      (res) => {
+        let body = '';
+        res.on('data', (c) => (body += c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+      },
+    );
+    req.on('error', reject);
+    req.end(options.body);
+  });
+}
+
+async function startAdmin(t: TestContext) {
+  const fixture = makeClaimFixture(t);
+  const ctx: AdminContext = { deps: fixture.deps, hasRealCert: () => false, adminToken: ADMIN_TEST_TOKEN };
+  const port = await listenOnLoopback(t, (req, res) => {
+    void handleAdminRequest(req, res, new URL(req.url ?? '/', 'http://x').pathname, ctx);
+  });
+  return { ...fixture, port };
+}
+
+test('admin API requires the token in a header and compares it exactly', async (t) => {
+  const { port } = await startAdmin(t);
+  const status = async (headers: Record<string, string>, query = '') =>
+    (await localRequest(port, `/api/status${query}`, { headers })).status;
+
+  assert.equal(await status({}), 401);
+  assert.equal(await status({ 'X-Admin-Token': 'wrong' }), 401);
+  assert.equal(await status({ Authorization: `Bearer ${ADMIN_TEST_TOKEN}x` }), 401);
+  assert.equal(await status({}, `?token=${ADMIN_TEST_TOKEN}`), 401);
+  assert.equal(await status({ 'X-Admin-Token': ADMIN_TEST_TOKEN }), 200);
+  assert.equal(await status({ Authorization: `Bearer ${ADMIN_TEST_TOKEN}` }), 200);
+  assert.equal((await localRequest(port, '/api/unclaim', { method: 'POST' })).status, 401);
+
+  const page = await localRequest(port, '/');
+  assert.equal(page.status, 200);
+  assert.doesNotMatch(page.body, new RegExp(ADMIN_TEST_TOKEN));
+});
+
+test('admin POSTs require a JSON content type and a same-host Origin', async (t) => {
+  const { port, store } = await startAdmin(t);
+  const post = async (extra: Record<string, string>) =>
+    (
+      await localRequest(port, '/api/settings/playback', {
+        method: 'POST',
+        headers: { 'X-Admin-Token': ADMIN_TEST_TOKEN, ...extra },
+        body: JSON.stringify({ assSubtitleMode: 'burn' }),
+      })
+    ).status;
+  const json = { 'Content-Type': 'application/json' };
+
+  assert.equal(await post({}), 415);
+  assert.equal(await post({ 'Content-Type': 'text/plain' }), 415);
+  assert.equal(await post({ ...json, Origin: 'https://evil.example' }), 403);
+  assert.equal(await post({ ...json, Origin: `http://127.0.0.1:${port + 1}` }), 403);
+  assert.equal(await post({ ...json, Origin: 'null' }), 403);
+  assert.equal(store.getState().assSubtitleMode, undefined);
+
+  assert.equal(await post(json), 200);
+  assert.equal(await post({ 'Content-Type': 'application/json; charset=utf-8', Origin: `http://127.0.0.1:${port}` }), 200);
+  assert.equal(store.getState().assSubtitleMode, 'burn');
+});
+
+test('generated admin token is persisted with mode 0600, reused, and logged only once', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-token-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const lines: string[] = [];
+  for (const level of ['log', 'warn'] as const) {
+    t.mock.method(console, level, (line: string) => lines.push(line));
+  }
+  const file = path.join(tmpDir, ADMIN_TOKEN_FILE);
+
+  const first = resolveAdminToken(tmpDir);
+  assert.ok(Buffer.from(first, 'base64url').length >= 24);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.ok(lines.join('\n').includes(first));
+
+  lines.length = 0;
+  fs.chmodSync(file, 0o644);
+  assert.equal(resolveAdminToken(tmpDir), first);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.ok(lines.join('\n').includes(file));
+  assert.ok(!lines.join('\n').includes(first));
+
+  lines.length = 0;
+  assert.equal(resolveAdminToken(tmpDir, 'my-own-secret'), 'my-own-secret');
+  assert.ok(!lines.join('\n').includes('my-own-secret'));
+
+  fs.writeFileSync(file, '');
+  assert.notEqual(resolveAdminToken(tmpDir), '');
+});
+
+test('the Plex port serves no admin panel', async (t) => {
+  const { deps } = makeClaimFixture(t);
+  const port = await listenOnLoopback(t, createPlexHandler({ deps }));
+  for (const requestPath of ['/jellyfin2plex', '/jellyfin2plex/', '/jellyfin2plex/api/status']) {
+    const res = await localRequest(port, requestPath);
+    assert.equal(res.status, 404, requestPath);
+    assert.doesNotMatch(res.body, /Jellyfin2Plex Admin|ownerEmail/);
+  }
+});
+
+test('a claimed server refuses to be claimed again by any route', async (t) => {
+  const { port, registrar, store, exchange, createPin, deps } = await startAdmin(t);
+  await registrar.claimWithCode('claim-first');
+  assert.equal(store.getState().plexToken, 'token-for-claim-first');
+
+  await assert.rejects(registrar.claimWithCode('claim-second'), /already claimed/);
+  await assert.rejects(registrar.startPinClaim(), /already claimed/);
+
+  const headers = { 'X-Admin-Token': ADMIN_TEST_TOKEN, 'Content-Type': 'application/json' };
+  const claim = await localRequest(port, '/api/claim', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ claimToken: 'claim-third' }),
+  });
+  assert.equal(claim.status, 409);
+  assert.equal((await localRequest(port, '/api/pin/start', { method: 'POST', headers })).status, 409);
+
+  const plexPort = await listenOnLoopback(t, createPlexHandler({ deps }));
+  const viaPlex = await localRequest(plexPort, '/myplex/claim?token=claim-fourth', {
+    method: 'POST',
+    headers: { 'X-Plex-Token': 'token-for-claim-first' },
+  });
+  assert.equal(viaPlex.status, 400);
+
+  assert.equal(store.getState().plexToken, 'token-for-claim-first');
+  assert.equal(exchange.mock.callCount(), 1);
+  assert.equal(createPin.mock.callCount(), 0);
+});
+
+test('a PIN flow that completes late cannot replace or restore a claim', async (t) => {
+  const { registrar, store, exchange } = makeClaimFixture(t);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  await registrar.startPinClaim();
+  await registrar.claimWithCode('claim-manual');
+  t.mock.timers.tick(2000);
+  await settle();
+  assert.equal(store.getState().plexToken, 'token-for-claim-manual');
+  assert.equal(registrar.getStatus().pendingPin?.status, 'error');
+  assert.equal(exchange.mock.callCount(), 1);
+
+  // Unclaim while the PIN check is waiting on plex.tv.
+  registrar.unclaim();
+  await registrar.startPinClaim();
+  let release = () => {};
+  t.mock.method(registrar.appClient, 'checkPin', () => new Promise((resolve) => {
+    release = () => resolve({ id: 1, code: 'c', clientIdentifier: 'x', authToken: 'user' });
+  }));
+  t.mock.timers.tick(2000);
+  registrar.unclaim();
+  release();
+  await settle();
+  assert.equal(store.getState().claimed, false);
+  assert.equal(store.getState().plexToken, undefined);
+  assert.equal(exchange.mock.callCount(), 1);
+});
+
+test('a claim in progress is dropped if the server is unclaimed meanwhile', async (t) => {
+  const { registrar, store } = makeClaimFixture(t);
+  const pending = registrar.claimWithCode('claim-slow');
+  registrar.unclaim();
+  await assert.rejects(pending, /cancelled/);
+  assert.equal(store.getState().claimed, false);
+});
+
+test('unclaim clears the claim, revokes tokens at once, and allows a new claim', async (t) => {
+  const fixture = await startAdmin(t);
+  const { port, registrar, store, deps, presenceStart, presenceStop } = fixture;
+  const machineId = store.getState().machineIdentifier;
+  // Claim with plex.tv integration on, so that presence is started.
+  fixture.config.enablePlexTv = true;
+  await registrar.claimWithCode('claim-first');
+  assert.equal(presenceStart.mock.callCount(), 1);
+  assert.deepEqual(store.getState().sharedTokens, ['shared-token']);
+
+  const check = async (token: string) => {
+    const req = {
+      url: '/library/sections',
+      headers: { 'x-plex-token': token },
+      socket: { remoteAddress: '203.0.113.5' },
+    } as unknown as http.IncomingMessage;
+    return authenticateRequest(buildPlexContext(req, deps.config, store), deps);
+  };
+  // Verified through plex.tv, so this token is now cached as well as stored.
+  assert.equal(await check('owner-device-token'), true);
+
+  const res = await localRequest(port, '/api/unclaim', {
+    method: 'POST',
+    headers: { 'X-Admin-Token': ADMIN_TEST_TOKEN, 'Content-Type': 'application/json' },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(presenceStop.mock.callCount(), 1);
+  const after = new Store(fixture.tmpDir).getState();
+  assert.equal(after.claimed, false);
+  assert.equal(after.plexToken, undefined);
+  assert.equal(after.ownerId, undefined);
+  assert.equal(after.ownerEmail, undefined);
+  assert.deepEqual(after.sharedTokens, []);
+  assert.equal(after.machineIdentifier, machineId);
+  for (const token of ['token-for-claim-first', 'shared-token', 'owner-device-token']) {
+    assert.equal(await check(token), false, token);
+  }
+
+  await registrar.claimWithCode('claim-second');
+  assert.equal(presenceStart.mock.callCount(), 2);
+  assert.equal(await check('owner-device-token'), true);
+  assert.deepEqual(fixture.certificate.mock.calls.at(-1)?.arguments, ['token-for-claim-second', true]);
+});
+
+test('access tokens fetched before an unclaim are discarded', async (t) => {
+  const { registrar, store, config } = makeClaimFixture(t);
+  await registrar.claimWithCode('claim-first');
+  config.enablePlexTv = true;
+  const sync = registrar.syncSharedTokens();
+  registrar.unclaim();
+  await sync;
+  assert.deepEqual(store.getState().sharedTokens, []);
+});
+
+test('restarting PubSub presence ignores the dropped connection', async (t) => {
+  const requests: Array<EventEmitter & { destroyed: boolean }> = [];
+  t.mock.method(https, 'request', () => {
+    const req = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      end() {},
+      destroy() {
+        req.destroyed = true;
+      },
+    });
+    requests.push(req);
+    return req;
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let token = 'old';
+  const presence = new PubsubPresence({
+    client: { getPubsubServers: async () => [`${token}.example.test`] } as never,
+    getCredentials: () => ({ ownerId: 1, machineId: 'm', token, ok: true }),
+  });
+  const connect = async () => {
+    t.mock.timers.tick(100);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  presence.start();
+  await connect();
+  presence.stop();
+  token = 'new';
+  presence.start();
+  await connect();
+  assert.equal(requests.length, 2);
+
+  requests[0].emit('error', new Error('socket hang up'));
+  assert.equal(presence.getStatus().lastError, undefined);
+  presence.stop();
+  assert.equal(requests[1].destroyed, true);
 });
