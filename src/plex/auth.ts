@@ -131,6 +131,36 @@ export function isGrantStillValid(grant: AccessGrant | undefined, deps: PlexDeps
   );
 }
 
+const OWNER_NAMESPACE = 'own';
+const LAN_NAMESPACE = 'lan';
+const SESSION_KEY_MAX = 64; // What the playback managers keep of a session id.
+
+/**
+ * Whose playback sessions a request acts on. The session ids come from clients and are listed by
+ * /status/sessions, so on their own they would let anyone stop or replace anyone else's playback.
+ */
+export function sessionNamespace(ctx: PlexRequestContext, deps: PlexDeps): string {
+  const st = deps.store.getState();
+  if (!ctx.token || !isClaimed(st) || !isStoredToken(ctx.token, st, deps.config)) return LAN_NAMESPACE;
+  return isKnownOwnerToken(ctx.token, st) ? OWNER_NAMESPACE : `t${hashToken(ctx.token).slice(0, 12)}`;
+}
+
+/** The key under which a client's session id is held here. It is never sent to clients. */
+export function internalSessionKey(namespace: string, clientSessionId: string): string {
+  const clean = clientSessionId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const key = `${namespace}-${clean}`;
+  if (clean === clientSessionId && key.length <= SESSION_KEY_MAX) return key;
+  // Stripping characters or cutting to length must not make two ids into one.
+  const digest = hashToken(clientSessionId).slice(0, 16);
+  return `${key.slice(0, SESSION_KEY_MAX - digest.length - 1)}-${digest}`;
+}
+
+/** The owner, and clients let in by the LAN bypass, see every session; anyone else only their own. */
+export function canSeeSession(sessionOwner: string, ctx: PlexRequestContext, deps: PlexDeps): boolean {
+  const namespace = sessionNamespace(ctx, deps);
+  return ctx.access === LAN_BYPASS || namespace === OWNER_NAMESPACE || namespace === sessionOwner;
+}
+
 export type OwnerVerdict = 'owner' | 'other' | 'unverified';
 
 /** Asks plex.tv whose token this is. Only "owner" and "other" are definite answers. */

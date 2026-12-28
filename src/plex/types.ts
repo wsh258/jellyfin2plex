@@ -4,7 +4,10 @@ import type { PlexRegistrar } from '../plextv/registrar.js';
 import type { Store } from '../store.js';
 
 export interface ActiveSessionInfo {
+  /** As the client supplied it. The map is keyed by internalSessionKey(). */
   sessionId: string;
+  /** The session namespace it belongs to. */
+  owner: string;
   ratingKey: string;
   jellyfinId: string;
   title: string;

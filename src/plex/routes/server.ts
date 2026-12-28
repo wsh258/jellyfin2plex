@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { VirtualSection } from '../../store.js';
 import { hasUnforgeableHost, isSameOrigin } from '../../net/origin.js';
-import { isGrantStillValid, isOwnerToken, type PlexRequestContext } from '../auth.js';
+import { canSeeSession, isGrantStillValid, isOwnerToken, type PlexRequestContext } from '../auth.js';
 import { redactText } from '../../logger.js';
 import { sendHttpError, sendPlex, type MediaContainer, type PlexNode } from '../serializer.js';
 import {
@@ -40,7 +40,12 @@ const ROOT_DIRECTORIES = [
   'user',
 ];
 
-function buildServerAttrs(deps: PlexDeps, isProviders: boolean): Record<string, unknown> {
+/** The playback sessions this request may be told about. */
+function visibleSessions(ctx: PlexRequestContext, deps: PlexDeps) {
+  return Array.from(deps.activeSessions.values()).filter((s) => canSeeSession(s.owner, ctx, deps));
+}
+
+function buildServerAttrs(ctx: PlexRequestContext, deps: PlexDeps, isProviders: boolean): Record<string, unknown> {
   const st = deps.store.getState();
   const claimed = Boolean(st.claimed && st.plexToken);
   const nowSec = Math.floor(Date.now() / 1000);
@@ -76,7 +81,7 @@ function buildServerAttrs(deps: PlexDeps, isProviders: boolean): Record<string, 
     streamingBrainABRVersion: 3,
     streamingBrainVersion: 2,
     sync: false,
-    transcoderActiveVideoSessions: Array.from(deps.activeSessions.values()).filter((s) => s.mode !== 'directplay').length,
+    transcoderActiveVideoSessions: visibleSessions(ctx, deps).filter((s) => s.mode !== 'directplay').length,
     transcoderAudio: true,
     transcoderLyrics: false,
     transcoderSubtitles: true,
@@ -142,10 +147,15 @@ export function handleIdentity(req: IncomingMessage, res: ServerResponse, deps: 
   sendPlex(req, res, mc);
 }
 
-export function handleRoot(req: IncomingMessage, res: ServerResponse, deps: PlexDeps): void {
+export function handleRoot(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+): void {
   const mc: MediaContainer = {
     size: ROOT_DIRECTORIES.length,
-    ...buildServerAttrs(deps, false),
+    ...buildServerAttrs(ctx, deps, false),
     Directory: ROOT_DIRECTORIES.map((key) => ({ count: 1, key, title: key })),
   };
   sendPlex(req, res, mc);
@@ -154,7 +164,7 @@ export function handleRoot(req: IncomingMessage, res: ServerResponse, deps: Plex
 export async function handleMediaProviders(
   req: IncomingMessage,
   res: ServerResponse,
-  _ctx: PlexRequestContext,
+  ctx: PlexRequestContext,
   deps: PlexDeps,
 ): Promise<void> {
   const sections = await deps.jellyfin.refreshSections(false);
@@ -183,7 +193,7 @@ export async function handleMediaProviders(
 
   const mc: MediaContainer = {
     size: 1,
-    ...buildServerAttrs(deps, true),
+    ...buildServerAttrs(ctx, deps, true),
     MediaProvider: [
       {
         identifier: PLEX_LIBRARY_IDENTIFIER,
@@ -517,8 +527,13 @@ export function handleDevices(req: IncomingMessage, res: ServerResponse, deps: P
   });
 }
 
-export function handleStatusSessions(req: IncomingMessage, res: ServerResponse, deps: PlexDeps): void {
-  const list = Array.from(deps.activeSessions.values());
+export function handleStatusSessions(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+): void {
+  const list = visibleSessions(ctx, deps);
   const metadata: PlexNode[] = list.map((s) => ({
     _tag: 'Video',
     ratingKey: s.ratingKey,

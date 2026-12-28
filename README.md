@@ -137,7 +137,7 @@ docker compose up -d --build
 
 ## Sharing and the Jellyfin user
 
-Everyone who uses this server acts as **one Jellyfin user**: they see that user's libraries and share its watch history.
+Everyone who uses this server acts as **one Jellyfin user**: they see that user's libraries and share its watch history. Playback sessions are kept apart: someone you share with can list, stop or replace only their own, while the owner (and a LAN client which needs no token) sees them all.
 
 - **Recommended**: create a dedicated non-admin user in Jellyfin, give it access to only the libraries you want to serve, and set `JELLYFIN_USERNAME` (or `JELLYFIN_USER_ID`) to it. A warning is logged at start-up if the chosen user is an administrator.
 - **If neither is set**, the first Jellyfin administrator is used, and **only the Plex account that claimed the server is let in**. People you share the server with through Plex are refused. Each of your devices is checked with `plex.tv` the first time and then remembered, so it keeps working when `plex.tv` is unreachable. A remembered device is checked again about once a day, and forgotten only if `plex.tv` answers that its token is invalid or belongs to someone else; an outage, a server error or rate limiting changes nothing.

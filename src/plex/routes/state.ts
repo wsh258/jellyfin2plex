@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { PlexRequestContext } from '../auth.js';
+import { internalSessionKey, sessionNamespace, type PlexRequestContext } from '../auth.js';
 import { msToTicks, parseStreamId } from '../mapper.js';
 import { sendEmptyOk, sendHttpError } from '../serializer.js';
 import type { PlexDeps } from '../types.js';
@@ -14,7 +14,9 @@ export async function handleTimeline(
   const state = (ctx.url.searchParams.get('state') ?? 'playing').toLowerCase();
   const timeMs = Number.parseInt(ctx.url.searchParams.get('time') ?? '0', 10) || 0;
   const durationMs = Number.parseInt(ctx.url.searchParams.get('duration') ?? '0', 10) || 0;
-  const sessionKey = ctx.sessionId || `${ctx.clientId}:${ratingKey}`;
+  const clientSessionId = ctx.sessionId || `${ctx.clientId}:${ratingKey}`;
+  const namespace = sessionNamespace(ctx, deps);
+  const sessionKey = internalSessionKey(namespace, clientSessionId);
 
   if (ratingKey) {
     const jfId = deps.store.getJellyfinId(ratingKey);
@@ -26,7 +28,8 @@ export async function handleTimeline(
       } else {
         const existing = deps.activeSessions.get(sessionKey);
         deps.activeSessions.set(sessionKey, {
-          sessionId: sessionKey,
+          sessionId: clientSessionId,
+          owner: namespace,
           ratingKey,
           jellyfinId: jfId,
           title: existing?.title ?? `Item ${ratingKey}`,

@@ -341,6 +341,11 @@ async function makePlayback(t: TestContext, env: Record<string, string> = {}) {
       return { Id: 'film', Name: 'film', Type: 'Movie', RunTimeTicks: 600_000_000, MediaSources: [source] };
     },
     stopActiveEncoding: async () => {},
+    canAccess: async () => true,
+    findSectionForItem: async () => undefined,
+    reportPlaybackStart: async () => {},
+    reportPlaybackProgress: async () => {},
+    reportPlaybackStopped: async () => {},
   } as unknown as PlexDeps['jellyfin'];
   const port = await listenOnLoopback(t, createPlexHandler({ deps: fixture.deps, eventKeepaliveMs: 20_000 }));
   const ratingKey = fixture.store.getOrAssignRatingKey('film');
@@ -391,4 +396,63 @@ test('a tokenless notification stream ends once the server is claimed', async (t
     assert.equal(await Promise.race([ended, kept]), allow === 'true' ? 'kept' : 'ended', allow);
     res.destroy();
   }
+});
+
+test('shared users cannot see, stop or replace other playback sessions', async (t) => {
+  const { store, claim, start, port, ratingKey } = await makePlayback(t, { JELLYFIN_USERNAME: 'family' });
+  claim();
+  store.updateState({
+    ownerTokens: [{ token: 'device', verifiedAt: Date.now() }],
+    sharedTokens: ['friend', 'other'],
+  });
+  const call = (route: string, token: string) =>
+    localRequest(port, `${route}${route.includes('?') ? '&' : '?'}X-Plex-Token=${token}`);
+  const seen = async (token: string) =>
+    [...(await call('/status/sessions', token)).body.matchAll(/sessionKey="([^"]*)"/g)].map((m) => m[1]).sort();
+  const transcodes = async (token: string) =>
+    (await call('/', token)).body.match(/transcoderActiveVideoSessions="(\d+)"/)![1];
+
+  const owners = assetUrl((await start('start.m3u8', 'session=victim&X-Plex-Token=server-token')).body);
+  assert.deepEqual(await seen('friend'), []);
+  assert.equal(await transcodes('friend'), '0');
+
+  for (const token of ['friend', 'other']) {
+    await call('/video/:/transcode/universal/stop?session=victim', token);
+    await call(`/:/timeline?ratingKey=${ratingKey}&state=stopped&X-Plex-Session-Identifier=victim`, token);
+  }
+  const friends = assetUrl((await start('start.m3u8', 'session=victim&X-Plex-Token=friend')).body);
+  assert.notEqual(friends, owners);
+  assert.equal((await localRequest(port, owners)).status, 200, 'neither stopped nor replaced');
+
+  assert.deepEqual(await seen('friend'), ['victim']);
+  assert.deepEqual(await seen('other'), []);
+  assert.deepEqual(await seen('device'), ['victim', 'victim']);
+  assert.equal(await transcodes('friend'), '1');
+  assert.equal(await transcodes('server-token'), '2');
+
+  // All of the owner's tokens act on the same sessions.
+  await call('/video/:/transcode/universal/stop?session=victim', 'device');
+  assert.equal((await localRequest(port, owners)).status, 404);
+  assert.equal((await localRequest(port, friends)).status, 200);
+});
+
+test('long session ids stay distinct, and clients are given back their own', async (t) => {
+  const { claim, start, port } = await makePlayback(t);
+  claim();
+  const long = 'x'.repeat(64);
+  const urls: string[] = [];
+  for (const id of [`${long}a`, `${long}b`]) {
+    urls.push(assetUrl((await start('start.m3u8', `session=${id}&X-Plex-Token=server-token`)).body));
+  }
+  for (const url of urls) assert.equal((await localRequest(port, url)).status, 200);
+  const { body } = await localRequest(port, '/status/sessions?X-Plex-Token=server-token');
+  assert.match(body, new RegExp(`sessionKey="${long}"`));
+  assert.doesNotMatch(body, /"own-/);
+});
+
+test('the LAN bypass sees every session', async (t) => {
+  const { claim, start, port } = await makePlayback(t, { ALLOW_UNAUTHENTICATED_LAN: 'true' });
+  claim();
+  await start('start.m3u8', 'session=owners&X-Plex-Token=server-token');
+  assert.match((await localRequest(port, '/status/sessions')).body, /sessionKey="owners"/);
 });

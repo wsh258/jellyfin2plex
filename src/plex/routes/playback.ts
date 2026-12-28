@@ -7,7 +7,13 @@ import { createLogger } from '../../logger.js';
 import { pipeToResponse } from '../../net/pipeToResponse.js';
 import { safeDecodeURIComponent } from '../../net/requestTarget.js';
 import type { JellyfinItem, JellyfinMediaSource } from '../../jellyfin/types.js';
-import { isGrantStillValid, type AccessGrant, type PlexRequestContext } from '../auth.js';
+import {
+  internalSessionKey,
+  isGrantStillValid,
+  sessionNamespace,
+  type AccessGrant,
+  type PlexRequestContext,
+} from '../auth.js';
 import {
   estimateMediaSize,
   isImageSubtitleCodec,
@@ -213,6 +219,11 @@ function getDecision(key: string): StoredPlayDecision | undefined {
   const stored = sessionDecisions.get(key);
   if (stored) stored.lastAccess = Date.now();
   return stored;
+}
+
+/** For finding a decision by client and item; the space keeps it apart from session keys. */
+function clientItemKey(namespace: string, clientId: string, ratingKey: string): string {
+  return `${namespace} ${clientId}:${ratingKey}`;
 }
 
 /** The query as it is signed and forwarded: no secrets, Plex client parameters or signature. */
@@ -483,6 +494,7 @@ export async function handleDecision(
   ctx: PlexRequestContext,
   deps: PlexDeps,
 ): Promise<void> {
+  const namespace = sessionNamespace(ctx, deps);
   const resolved = await resolvePlayItem(ctx, deps);
   if (!resolved) {
     sendHttpError(res, 404, 'Media item not found');
@@ -549,8 +561,8 @@ export async function handleDecision(
     createdAt: Date.now(),
     lastAccess: Date.now(),
   };
-  storeDecision(sessionId, stored);
-  storeDecision(`${ctx.clientId}:${ratingKey}`, stored);
+  storeDecision(internalSessionKey(namespace, ctx.sessionId || `${ctx.clientId}-${ratingKey}`), stored);
+  storeDecision(clientItemKey(namespace, ctx.clientId, ratingKey), stored);
 
   const mediaList = metaNode.Media as PlexNode[] | undefined;
   const mediaNode = mediaList?.[0];
@@ -688,6 +700,7 @@ export async function handleDirectPart(
   deps: PlexDeps,
   partId: string,
 ): Promise<void> {
+  const namespace = sessionNamespace(ctx, deps);
   const jfId = deps.store.getJellyfinId(partId);
   if (!jfId) {
     sendHttpError(res, 404, 'Part not found');
@@ -826,8 +839,9 @@ export async function handleDirectPart(
     const cr = upstream.headers.get('content-range');
     if (cr) res.setHeader('Content-Range', cr);
 
-    deps.activeSessions.set(`${ctx.clientId}:${partId}`, {
+    deps.activeSessions.set(internalSessionKey(namespace, `${ctx.clientId}:${partId}`), {
       sessionId: `${ctx.clientId}:${partId}`,
+      owner: namespace,
       ratingKey: partId,
       jellyfinId: jfId,
       title: item.Name,
@@ -858,13 +872,15 @@ export async function handleStartHLS(
   ctx: PlexRequestContext,
   deps: PlexDeps,
 ): Promise<void> {
+  const namespace = sessionNamespace(ctx, deps);
   const resolved = await resolvePlayItem(ctx, deps);
   if (!resolved) {
     sendHttpError(res, 404, 'Media item not found');
     return;
   }
   const { ratingKey, item, source } = resolved;
-  const sessionId = sanitizeSessionId(ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
+  const sessionId = internalSessionKey(namespace, ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
+  const clientSessionId = sanitizeSessionId(ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
   const deviceId = `j2p-${sanitizeSessionId(ctx.clientId)}`;
   const playSessionId = `j2p-${sessionId}`;
   const mediaSourceId = source.Id ?? item.Id;
@@ -887,7 +903,7 @@ export async function handleStartHLS(
     Number.parseInt(ctx.url.searchParams.get('videoBitrate') ?? ctx.url.searchParams.get('maxVideoBitrate') ?? '0', 10) ||
     undefined;
 
-  const stored = getDecision(sessionId) ?? getDecision(`${ctx.clientId}:${ratingKey}`);
+  const stored = getDecision(sessionId) ?? getDecision(clientItemKey(namespace, ctx.clientId, ratingKey));
   const effectiveDecision =
     stored && stored.ratingKey === ratingKey && stored.decision.targetProtocol === 'hls'
       ? stored.decision
@@ -966,7 +982,8 @@ export async function handleStartHLS(
       master = await launch(refreshedUrl);
     }
     deps.activeSessions.set(sessionId, {
-      sessionId,
+      sessionId: clientSessionId,
+      owner: namespace,
       ratingKey,
       jellyfinId: item.Id,
       title: item.Name,
@@ -1072,7 +1089,8 @@ export async function handleStartHLS(
     });
 
     deps.activeSessions.set(sessionId, {
-      sessionId,
+      sessionId: clientSessionId,
+      owner: namespace,
       ratingKey,
       jellyfinId: item.Id,
       title: item.Name,
@@ -1105,13 +1123,15 @@ export async function handleStartDASH(
   ctx: PlexRequestContext,
   deps: PlexDeps,
 ): Promise<void> {
+  const namespace = sessionNamespace(ctx, deps);
   const resolved = await resolvePlayItem(ctx, deps);
   if (!resolved) {
     sendHttpError(res, 404, 'Media item not found');
     return;
   }
   const { ratingKey, item, source } = resolved;
-  const sessionId = sanitizeSessionId(ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
+  const sessionId = internalSessionKey(namespace, ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
+  const clientSessionId = sanitizeSessionId(ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
   const { streams, audio, audioRelativeIndex, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
   const video = streams.find((s) => s.Type === 'Video');
 
@@ -1127,7 +1147,7 @@ export async function handleStartDASH(
     Number.parseInt(ctx.url.searchParams.get('videoBitrate') ?? ctx.url.searchParams.get('maxVideoBitrate') ?? '0', 10) ||
     undefined;
 
-  const stored = getDecision(sessionId) ?? getDecision(`${ctx.clientId}:${ratingKey}`);
+  const stored = getDecision(sessionId) ?? getDecision(clientItemKey(namespace, ctx.clientId, ratingKey));
   const effectiveDecision =
     stored && stored.ratingKey === ratingKey
       ? stored.decision
@@ -1204,7 +1224,8 @@ export async function handleStartDASH(
       hasAudio: Boolean(audio),
     });
     deps.activeSessions.set(sessionId, {
-      sessionId,
+      sessionId: clientSessionId,
+      owner: namespace,
       ratingKey,
       jellyfinId: item.Id,
       title: item.Name,
@@ -1375,7 +1396,8 @@ export async function handleStartDASH(
   }
 
   deps.activeSessions.set(sessionId, {
-    sessionId,
+    sessionId: clientSessionId,
+    owner: namespace,
     ratingKey,
     jellyfinId: item.Id,
     title: item.Name,
@@ -1606,11 +1628,12 @@ function serveLocalFile(res: ServerResponse, filePath: string, contentType: stri
   pipeToResponse(fs.createReadStream(filePath), res);
 }
 
-function collectTranscodeSessionIds(ctx: PlexRequestContext): string[] {
+function collectTranscodeSessionKeys(ctx: PlexRequestContext, deps: PlexDeps): string[] {
+  const namespace = sessionNamespace(ctx, deps);
   const ids = new Set<string>();
   for (const raw of [ctx.url.searchParams.get('session') ?? '', ctx.sessionId || '']) {
     const trimmed = raw.trim();
-    if (trimmed) ids.add(sanitizeSessionId(trimmed));
+    if (trimmed) ids.add(internalSessionKey(namespace, trimmed));
   }
   return Array.from(ids);
 }
@@ -1619,9 +1642,9 @@ export function handleTranscodePing(
   req: IncomingMessage,
   res: ServerResponse,
   ctx: PlexRequestContext,
-  _deps: PlexDeps,
+  deps: PlexDeps,
 ): void {
-  for (const sessionId of collectTranscodeSessionIds(ctx)) {
+  for (const sessionId of collectTranscodeSessionKeys(ctx, deps)) {
     getJellyfinDashManager().touch(sessionId);
     getLocalDashManager().touch(sessionId);
     getLocalHlsManager().touch(sessionId);
@@ -1640,7 +1663,7 @@ export async function handleTranscodeStop(
   ctx: PlexRequestContext,
   deps: PlexDeps,
 ): Promise<void> {
-  for (const sessionId of collectTranscodeSessionIds(ctx)) {
+  for (const sessionId of collectTranscodeSessionKeys(ctx, deps)) {
     getJellyfinDashManager().stopSession(sessionId);
     getLocalDashManager().stopSession(sessionId);
     getLocalHlsManager().stopSession(sessionId);
@@ -1708,8 +1731,9 @@ export async function handleTranscodeSubtitles(
   ctx: PlexRequestContext,
   deps: PlexDeps,
 ): Promise<void> {
+  const namespace = sessionNamespace(ctx, deps);
   let stored: StoredPlayDecision | undefined;
-  for (const sid of collectTranscodeSessionIds(ctx)) {
+  for (const sid of collectTranscodeSessionKeys(ctx, deps)) {
     const hit = getDecision(sid);
     if (hit) {
       stored = hit;
@@ -1719,7 +1743,7 @@ export async function handleTranscodeSubtitles(
   const pathParam = ctx.url.searchParams.get('path') ?? ctx.url.searchParams.get('key') ?? '';
   const rawRatingKey = parseRatingKeyFromPlayPath(pathParam) ?? stored?.ratingKey ?? null;
   if (!stored && rawRatingKey) {
-    stored = getDecision(`${ctx.clientId}:${rawRatingKey}`);
+    stored = getDecision(clientItemKey(namespace, ctx.clientId, rawRatingKey));
   }
   const clientKind = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName);
   const queryFormatRaw = ctx.url.searchParams.get('format');
@@ -1751,7 +1775,7 @@ export async function handleTranscodeSubtitles(
   }
 
   if (!stored) {
-    stored = getDecision(`${ctx.clientId}:${ratingKey}`);
+    stored = getDecision(clientItemKey(namespace, ctx.clientId, ratingKey));
   }
   const finalExt = resolveTranscodeSubtitleFormat({
     queryFormat: queryFormatRaw,

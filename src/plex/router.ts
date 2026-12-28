@@ -145,7 +145,7 @@ async function dispatch(
 
   // Root & Server info
   if (pathname === '/') {
-    handleRoot(req, res, deps);
+    handleRoot(req, res, ctx, deps);
     return;
   }
   if (pathname === '/media/providers') {
@@ -193,7 +193,7 @@ async function dispatch(
     return;
   }
   if (pathname === '/status/sessions') {
-    handleStatusSessions(req, res, deps);
+    handleStatusSessions(req, res, ctx, deps);
     return;
   }
   if (pathname === '/status/sessions/history/all') {

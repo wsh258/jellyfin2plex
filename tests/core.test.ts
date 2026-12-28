@@ -1512,7 +1512,7 @@ test('idle HLS sessions expire, ping keeps them alive, and stop ends them', asyn
   assert.equal((await get(main)).status, 200);
   assert.deepEqual(stopped, []);
   minutes(32);
-  assert.deepEqual(stopped, ['j2p-client-session']);
+  assert.deepEqual(stopped, ['j2p-own-client-session']);
   assert.equal((await get(main)).status, 404);
 
   const [, again] = playlistUrls(await start('local', 'start.m3u8'));
