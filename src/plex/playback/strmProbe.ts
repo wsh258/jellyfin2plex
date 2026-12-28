@@ -16,6 +16,11 @@ const DIRECT_URL_CACHE_MAX = 500;
 const DIRECT_URL_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const PROBE_TIMEOUT_MS = 18_000;
 const PROBE_CONCURRENCY = 4;
+const MAX_REDIRECTS = 5;
+// What may be shown to a host which the .strm URL did not name; anything else could be a credential.
+const CROSS_ORIGIN_HEADERS = new Set(['user-agent', 'referer', 'accept', 'accept-language']);
+/** ffmpeg and ffprobe may only use what remote HTTP(S) input needs, so never local files. */
+export const INPUT_PROTOCOLS = 'http,https,tls,tcp,crypto,data';
 
 export interface StrmProbeEntry {
   container: string;
@@ -34,7 +39,7 @@ interface ProbeCacheState {
 
 let probeCache: ProbeCacheState | null = null;
 const inFlightProbes = new Map<string, Promise<StrmProbeEntry | null>>();
-const directUrlCache = new Map<string, { url: string; expiresAt: number }>();
+const directUrlCache = new Map<string, { url: string; crossOrigin: boolean; expiresAt: number }>();
 
 function ensureProbeCache(dataDir: string): ProbeCacheState {
   if (probeCache && probeCache.dataDir === dataDir) return probeCache;
@@ -124,55 +129,83 @@ export function invalidateDirectStrmUrl(rawUrl: string): void {
   directUrlCache.delete(rawUrl);
 }
 
+export interface DirectStrmTarget {
+  url: string;
+  /** The headers which may be sent to that URL. */
+  headers: Record<string, string>;
+}
+
+/** Parses a URL, refusing any which is not HTTP(S): a redirect could otherwise name a local file. */
+function parseHttpUrl(raw: string, base?: URL): URL {
+  let url: URL | undefined;
+  try {
+    url = new URL(raw, base);
+  } catch {
+    // The parser's message would quote the URL, which may be signed.
+  }
+  if (url?.protocol !== 'http:' && url?.protocol !== 'https:') throw new Error('Refused a .strm URL which is not HTTP(S)');
+  return url;
+}
+
+function headersFor(headers: Record<string, string> | undefined, crossOrigin: boolean): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(headers ?? {}).filter(([name]) => !crossOrigin || CROSS_ORIGIN_HEADERS.has(name.toLowerCase())),
+  );
+}
+
+/**
+ * Follows the redirects of a .strm URL. Throws, so that nothing gets used, if one leads somewhere other
+ * than HTTP(S) or there are too many.
+ */
 export async function resolveDirectStrmUrl(
   rawUrl: string,
   headers?: Record<string, string>,
   forceRefresh = false,
-): Promise<string> {
+): Promise<DirectStrmTarget> {
   if (!forceRefresh) {
     const hit = directUrlCache.get(rawUrl);
-    if (hit && Date.now() < hit.expiresAt) return hit.url;
+    if (hit && Date.now() < hit.expiresAt) return { url: hit.url, headers: headersFor(headers, hit.crossOrigin) };
   }
 
-  let cur = rawUrl;
-  try {
-    for (let i = 0; i < 5; i++) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      let res: Response;
-      try {
-        res = await fetch(cur, {
-          method: 'GET',
-          headers: { ...(headers ?? {}), Range: 'bytes=0-0' },
-          redirect: 'manual',
-          signal: controller.signal,
-        });
-      } finally {
-        clearTimeout(timer);
-      }
-      if (res.status >= 300 && res.status < 400) {
-        const loc = res.headers.get('location');
-        void res.body?.cancel().catch(() => {});
-        if (!loc) break;
-        cur = new URL(loc, cur).toString();
-        continue;
-      }
-      void res.body?.cancel().catch(() => {});
-      break;
+  const start = parseHttpUrl(rawUrl);
+  let cur = start;
+  let curRaw = rawUrl;
+  // Stays set even if a later redirect leads back: another host chose that URL.
+  let crossOrigin = false;
+  for (let redirects = 0; ; ) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    let res: Response;
+    try {
+      res = await fetch(curRaw, {
+        method: 'GET',
+        headers: { ...headersFor(headers, crossOrigin), Range: 'bytes=0-0' },
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } catch (err) {
+      log.debug('Failed to resolve direct STRM redirect, using the last URL reached', {
+        err: sanitizeMediaOutput(err instanceof Error ? err.message : String(err), [rawUrl, curRaw], headers),
+      });
+      return { url: curRaw, headers: headersFor(headers, crossOrigin) };
+    } finally {
+      clearTimeout(timer);
     }
-  } catch (err) {
-    log.debug('Failed to resolve direct STRM redirect, falling back to raw URL', {
-      err: sanitizeMediaOutput(err instanceof Error ? err.message : String(err), [rawUrl, cur], headers),
-    });
-    return rawUrl;
+    void res.body?.cancel().catch(() => {});
+    const loc = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
+    if (!loc) break;
+    if (++redirects > MAX_REDIRECTS) throw new Error('Too many redirects from a .strm URL');
+    cur = parseHttpUrl(loc, cur);
+    curRaw = cur.toString();
+    crossOrigin ||= cur.origin !== start.origin;
   }
 
   if (directUrlCache.size >= DIRECT_URL_CACHE_MAX) {
     const oldest = directUrlCache.keys().next().value;
     if (oldest !== undefined) directUrlCache.delete(oldest);
   }
-  directUrlCache.set(rawUrl, { url: cur, expiresAt: Date.now() + DIRECT_URL_TTL_MS });
-  return cur;
+  directUrlCache.set(rawUrl, { url: curRaw, crossOrigin, expiresAt: Date.now() + DIRECT_URL_TTL_MS });
+  return { url: curRaw, headers: headersFor(headers, crossOrigin) };
 }
 
 function buildHeaderArgs(headers?: Record<string, string>): string[] {
@@ -288,6 +321,8 @@ export async function probeStrmUrl(url: string, headers?: Record<string, string>
     '-show_streams',
     '-rw_timeout',
     '12000000',
+    '-protocol_whitelist',
+    INPUT_PROTOCOLS,
     ...buildHeaderArgs(headers),
     url,
   ];
@@ -410,8 +445,11 @@ export async function enrichStrmItemIfNeeded(
       entry = (await existing) ?? undefined;
     } else {
       const task = (async (): Promise<StrmProbeEntry | null> => {
-        const directUrl = await resolveDirectStrmUrl(src.Path!, src.RequiredHttpHeaders);
-        const res = await probeStrmUrl(directUrl, src.RequiredHttpHeaders);
+        const direct = await resolveDirectStrmUrl(src.Path!, src.RequiredHttpHeaders).catch((err: Error) => {
+          log.warn('Could not probe STRM media', { itemId: item.Id, err: err.message });
+          return null;
+        });
+        const res = direct && (await probeStrmUrl(direct.url, direct.headers));
         if (res) {
           cache.entries.set(cacheKey, res);
           while (cache.entries.size > PROBE_CACHE_MAX) {

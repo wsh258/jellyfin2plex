@@ -42,6 +42,7 @@ import {
   isRemoteStrmSource,
   resolveDirectContentType,
   resolveDirectStrmUrl,
+  type DirectStrmTarget,
 } from '../playback/strmProbe.js';
 import { TranscodeLimitError, TranscodeSlots } from '../playback/transcodeSlots.js';
 import { sendEmptyOk, sendHttpError, sendPlex, type PlexNode } from '../serializer.js';
@@ -776,39 +777,34 @@ export async function handleDirectPart(
   }
 
   const useProxyDirect = isRemoteStrm && deps.config.strmMode === 'proxy' && Boolean(source?.Path);
-  let targetUrl = useProxyDirect
-    ? await resolveDirectStrmUrl(source!.Path!, source!.RequiredHttpHeaders)
-    : deps.jellyfin.buildUrl(`/Videos/${jfId}/stream`, {
-        static: true,
-        MediaSourceId: mediaSourceId,
-      });
-
-  const reqHeaders: Record<string, string> = useProxyDirect
-    ? { ...(source?.RequiredHttpHeaders ?? {}) }
-    : deps.jellyfin.authHeaders();
-  if (req.headers.range) {
-    reqHeaders.Range = String(req.headers.range);
-  }
-
   const controller = new AbortController();
   req.on('close', () => {
     if (!res.writableEnded) controller.abort();
   });
 
+  const withRange = (headers: Record<string, string>): Record<string, string> =>
+    req.headers.range ? { ...headers, Range: String(req.headers.range) } : headers;
+
   try {
-    let upstream = await fetch(targetUrl, {
+    const target: DirectStrmTarget = useProxyDirect
+      ? await resolveDirectStrmUrl(source!.Path!, source!.RequiredHttpHeaders)
+      : {
+          url: deps.jellyfin.buildUrl(`/Videos/${jfId}/stream`, { static: true, MediaSourceId: mediaSourceId }),
+          headers: deps.jellyfin.authHeaders(),
+        };
+    let upstream = await fetch(target.url, {
       method: 'GET',
-      headers: reqHeaders,
+      headers: withRange(target.headers),
       redirect: 'follow',
       signal: controller.signal,
     });
     if (useProxyDirect && (upstream.status === 403 || upstream.status === 410) && source?.Path) {
       void upstream.body?.cancel().catch(() => {});
       invalidateDirectStrmUrl(source.Path);
-      targetUrl = await resolveDirectStrmUrl(source.Path, source.RequiredHttpHeaders, true);
-      upstream = await fetch(targetUrl, {
+      const refreshed = await resolveDirectStrmUrl(source.Path, source.RequiredHttpHeaders, true);
+      upstream = await fetch(refreshed.url, {
         method: 'GET',
-        headers: reqHeaders,
+        headers: withRange(refreshed.headers),
         redirect: 'follow',
         signal: controller.signal,
       });
@@ -818,12 +814,10 @@ export async function handleDirectPart(
         partId,
         status: upstream.status,
       });
-      const fallbackUrl = await resolveDirectStrmUrl(source.Path, source.RequiredHttpHeaders, true);
-      const fallbackHeaders: Record<string, string> = { ...(source.RequiredHttpHeaders ?? {}) };
-      if (req.headers.range) fallbackHeaders.Range = String(req.headers.range);
-      upstream = await fetch(fallbackUrl, {
+      const fallback = await resolveDirectStrmUrl(source.Path, source.RequiredHttpHeaders, true);
+      upstream = await fetch(fallback.url, {
         method: 'GET',
-        headers: fallbackHeaders,
+        headers: withRange(fallback.headers),
         redirect: 'follow',
         signal: controller.signal,
       });
@@ -953,14 +947,14 @@ export async function handleStartHLS(
       : source.Bitrate ?? 6_000_000;
     const mgr = getLocalHlsManager(deps.config.transcodeDir);
     transcodeSlots.max = deps.config.maxTranscodes;
-    const launch = (inputUrl: string) =>
+    const launch = ({ url: inputUrl, headers: inputHeaders }: DirectStrmTarget) =>
       mgr.startOrReuse({
         sessionId,
         owner: namespace,
         urlId: assetToken,
         signature,
         inputUrl,
-        inputHeaders: source.RequiredHttpHeaders,
+        inputHeaders,
         hasAudio: Boolean(audio),
         copyVideo: !transcodeVideo,
         copyAudio: !transcodeAudio,
@@ -977,9 +971,9 @@ export async function handleStartHLS(
         bandwidthBps,
       });
     let master: string;
-    const directUrl = await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders);
+    const direct = await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders);
     try {
-      master = await launch(directUrl);
+      master = await launch(direct);
     } catch (firstErr) {
       if (firstErr instanceof TranscodeLimitError) throw firstErr;
       log.warn('Local STRM HLS first attempt failed, refreshing direct URL and retrying', {
@@ -987,8 +981,7 @@ export async function handleStartHLS(
         err: firstErr instanceof Error ? firstErr.message : String(firstErr),
       });
       invalidateDirectStrmUrl(source.Path!);
-      const refreshedUrl = await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders, true);
-      master = await launch(refreshedUrl);
+      master = await launch(await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders, true));
     }
     deps.activeSessions.set(sessionId, {
       sessionId: clientSessionId,
@@ -1198,7 +1191,7 @@ export async function handleStartDASH(
   }
 
   const startLocalStrmDash = async (): Promise<void> => {
-    const directUrl = await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders);
+    const direct = await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders);
     const startSec = Number.parseInt(ctx.url.searchParams.get('offset') ?? '0', 10) || 0;
     const localSig = `localdash:${item.Id}:${transcodeVideo}:${transcodeAudio}:${audioIdx ?? -1}:${startSec}:${videoBitrateBps}`;
     const segmentDurationSec = 6;
@@ -1208,8 +1201,8 @@ export async function handleStartDASH(
       sessionId,
       owner: namespace,
       signature: localSig,
-      buildInputUrl: () => directUrl,
-      inputHeaders: source.RequiredHttpHeaders,
+      buildInputUrl: () => direct.url,
+      inputHeaders: direct.headers,
       hasAudio: Boolean(audio),
       serverSideSeek: false,
       copyVideo: !transcodeVideo,

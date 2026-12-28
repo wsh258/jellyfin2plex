@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createLogger } from '../../logger.js';
 import { readLines, sanitizeMediaOutput } from './mediaOutput.js';
+import { INPUT_PROTOCOLS } from './strmProbe.js';
 import { TranscodeSlots, type RunningTranscode, type TranscodeHolder } from './transcodeSlots.js';
 
 const log = createLogger('dash-manager');
@@ -259,7 +260,7 @@ export class DashManager implements TranscodeHolder {
     if (!options.serverSideSeek && startSec > 0) {
       args.push('-ss', String(startSec));
     }
-    args.push('-i', inputUrl);
+    args.push('-protocol_whitelist', INPUT_PROTOCOLS, '-i', inputUrl);
 
     const hasAudio = options.hasAudio !== false;
     const audioMap =

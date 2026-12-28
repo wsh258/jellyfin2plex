@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import type { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { resetFfmpegAvailability } from '../src/plex/playback/dashManager.js';
-import { probeStrmUrl } from '../src/plex/playback/strmProbe.js';
+import { isFfmpegAvailable, resetFfmpegAvailability } from '../src/plex/playback/dashManager.js';
+import { LocalHlsManager } from '../src/plex/playback/localHlsManager.js';
+import { probeStrmUrl, resolveDirectStrmUrl } from '../src/plex/playback/strmProbe.js';
 import { isPrivateIp, loadConfig } from '../src/config.js';
 import {
   authenticateRequest,
@@ -359,7 +361,7 @@ async function makePlayback(t: TestContext, env: Record<string, string> = {}) {
   const ratingKey = fixture.store.getOrAssignRatingKey('film');
   const start = (manifest: 'start.m3u8' | 'start.mpd', query: string) =>
     localRequest(port, `/video/:/transcode/universal/${manifest}?path=/library/metadata/${ratingKey}&${query}`);
-  return { ...fixture, port, ratingKey, hooks, start };
+  return { ...fixture, port, ratingKey, hooks, source, start };
 }
 
 /** The first playlist URL, which is served without a token. */
@@ -535,4 +537,117 @@ test('only a few ffprobe runs happen at once', async (t) => {
     peak = Math.max(peak, running);
   }
   assert.equal(peak, 4);
+});
+
+const SECRET_HEADERS = { 'User-Agent': 'ua', Referer: 'r', Authorization: 'Bearer s3cret', Cookie: 'c=1', 'X-Api-Key': 'k' };
+
+/** Two origins: "/hop" on the first leads to the second, and everything received is recorded. */
+async function makeRedirects(t: TestContext) {
+  const seen: { path: string; headers: http.IncomingHttpHeaders }[] = [];
+  const otherPort = await listenOnLoopback(t, (req, res) => {
+    seen.push({ path: `other${req.url}`, headers: req.headers });
+    res.end('media');
+  });
+  const port = await listenOnLoopback(t, (req, res) => {
+    seen.push({ path: req.url!, headers: req.headers });
+    const to: Record<string, string> = {
+      '/same': '/media',
+      '/hop': `http://127.0.0.1:${otherPort}/media`,
+      '/data': 'data:video/mp4;base64,AAAA',
+      '/loop': '/loop',
+      '/n4': '/n3',
+      '/n3': '/n2',
+      '/n2': '/n1',
+      '/n1': '/n0',
+      '/n0': 'file:///etc/passwd',
+    };
+    if (to[req.url!]) res.writeHead(302, { location: to[req.url!] }).end();
+    else res.end('media');
+  });
+  return { seen, base: `http://127.0.0.1:${port}`, other: `http://127.0.0.1:${otherPort}` };
+}
+
+test('a .strm redirect can only lead to HTTP(S)', async (t) => {
+  const { base } = await makeRedirects(t);
+  for (const from of ['/data', '/n4', '/n0', '/loop']) {
+    await assert.rejects(resolveDirectStrmUrl(`${base}${from}`, {}, true), /\.strm URL/, from);
+  }
+  await assert.rejects(resolveDirectStrmUrl('file:///etc/passwd'), /not HTTP/);
+});
+
+test('.strm headers are not passed to another origin', async (t) => {
+  const { seen, base, other } = await makeRedirects(t);
+  const safe = { 'User-Agent': 'ua', Referer: 'r' };
+  const same = await resolveDirectStrmUrl(`${base}/same`, SECRET_HEADERS);
+  assert.deepEqual(same, { url: `${base}/media`, headers: SECRET_HEADERS });
+  for (const attempt of ['fetched', 'cached']) {
+    const moved = await resolveDirectStrmUrl(`${base}/hop`, SECRET_HEADERS);
+    assert.deepEqual(moved, { url: `${other}/media`, headers: safe }, attempt);
+  }
+  const received = seen.find((r) => r.path === 'other/media')!.headers;
+  assert.equal(received.referer, 'r');
+  for (const name of ['authorization', 'cookie', 'x-api-key']) assert.equal(received[name], undefined, name);
+});
+
+test('proxied direct play and ffmpeg get only safe headers after a redirect', async (t) => {
+  const argsFile = path.join(os.tmpdir(), `j2p-sec-args-${process.pid}`);
+  t.after(() => fs.rmSync(argsFile, { force: true }));
+  fakeExecutable(t, 'ffmpeg', `[ "$1" = "-version" ] && exit 0\necho "$@" > ${argsFile}\n${FAKE_FFMPEG}`);
+  const { seen, base } = await makeRedirects(t);
+  const { claim, start, port, ratingKey, source } = await makePlayback(t, { STRM: '1', STRM_MODE: 'proxy' });
+  claim();
+  Object.assign(source, { Path: `${base}/hop`, RequiredHttpHeaders: SECRET_HEADERS });
+
+  const part = `/library/parts/${ratingKey}?X-Plex-Token=server-token`;
+  assert.equal((await localRequest(port, part, { headers: { range: 'bytes=0-' } })).body, 'media');
+  const media = seen.filter((r) => r.path === 'other/media');
+  assert.equal(media.at(-1)!.headers.range, 'bytes=0-');
+  for (const request of media) assert.equal(request.headers.authorization, undefined);
+
+  assert.equal((await start('start.m3u8', 'session=a&X-Plex-Token=server-token')).status, 200);
+  const args = fs.readFileSync(argsFile, 'utf8');
+  assert.match(args, /-protocol_whitelist http,https,tls,tcp,crypto,data -i /);
+  assert.match(args, /-user_agent ua/);
+  assert.doesNotMatch(args, /s3cret|c=1|X-Api-Key/);
+
+  Object.assign(source, { Path: `${base}/data` });
+  assert.equal((await localRequest(port, part)).status, 502);
+});
+
+test('real ffmpeg still probes and plays an http input', { skip: !isFfmpegAvailable() }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-sec-media-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'clip.ts');
+  const made = spawnSync('ffmpeg', [
+    ...['-f', 'lavfi', '-i', 'testsrc=size=64x64:rate=24', '-f', 'lavfi', '-i', 'sine'],
+    ...['-t', '1', '-c:v', 'libx264', '-c:a', 'aac', file],
+  ]);
+  assert.equal(made.status, 0);
+  const port = await listenOnLoopback(t, (_req, res) => {
+    res.writeHead(200, { 'content-length': fs.statSync(file).size });
+    fs.createReadStream(file).pipe(res);
+  });
+  const url = `http://127.0.0.1:${port}/clip.ts`;
+  const probed = await probeStrmUrl(url);
+  assert.ok(probed?.streams.some((s) => s.Type === 'Video'));
+
+  const manager = new LocalHlsManager(path.join(dir, 'hls'));
+  t.after(() => manager.dispose());
+  await manager.startOrReuse({
+    sessionId: 's',
+    urlId: 's',
+    signature: 's',
+    inputUrl: url,
+    hasAudio: true,
+    copyVideo: true,
+    copyAudio: true,
+    audioChannels: 2,
+    startSec: 0,
+    durationMs: 1000,
+    width: 64,
+    height: 64,
+    videoCodec: 'h264',
+    audioCodec: 'aac',
+    bandwidthBps: 1_000_000,
+  });
 });

@@ -6,6 +6,7 @@ import { createLogger } from '../../logger.js';
 import { pipeToResponse } from '../../net/pipeToResponse.js';
 import { readLines, sanitizeMediaOutput } from './mediaOutput.js';
 import { sanitizeSessionId } from './dashManager.js';
+import { INPUT_PROTOCOLS } from './strmProbe.js';
 import { TranscodeSlots, type RunningTranscode, type TranscodeHolder } from './transcodeSlots.js';
 
 const log = createLogger('local-hls');
@@ -247,7 +248,7 @@ export class LocalHlsManager implements TranscodeHolder {
     if (seekSec > 0) {
       args.push('-ss', String(seekSec));
     }
-    args.push('-i', options.inputUrl);
+    args.push('-protocol_whitelist', INPUT_PROTOCOLS, '-i', options.inputUrl);
 
     args.push('-map', '0:v:0');
     if (options.hasAudio) {
