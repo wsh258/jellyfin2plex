@@ -120,7 +120,7 @@ const isClaimed = (st: PersistentState) => st.claimed && Boolean(st.plexToken);
 
 export function isGrantStillValid(grant: AccessGrant | undefined, deps: PlexDeps): boolean {
   const st = deps.store.getState();
-  if (grant === LAN_BYPASS) return deps.config.allowUnauthenticatedLan || !isClaimed(st);
+  if (grant === LAN_BYPASS) return !isClaimed(st);
   const candidates = [st.plexToken, ...st.ownerTokens.map((owner) => owner.token), ...st.sharedTokens];
   return candidates.some(
     (token) => token !== undefined && hashToken(token) === grant && isStoredToken(token, st, deps.config),
@@ -274,11 +274,9 @@ export function buildPlexContext(req: IncomingMessage, config: AppConfig, store:
   let access: AccessGrant | undefined;
 
   if (!isClaimed(st)) {
-    // Before claiming, allow LAN access so initial setup/testing works smoothly. LAN only:
-    // ALLOW_UNAUTHENTICATED_LAN must not open an unclaimed server to the internet.
+    // Before claiming, allow LAN access so initial setup/testing works smoothly. LAN only: an
+    // unclaimed server must not be open to the internet.
     if (trustedLan) access = LAN_BYPASS;
-  } else if (config.allowUnauthenticatedLan && trustedLan) {
-    access = LAN_BYPASS;
   } else if (token && isStoredToken(token, st, config)) {
     access = hashToken(token);
   }

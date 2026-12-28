@@ -20,7 +20,6 @@ export interface AppConfig {
   assSubtitleMode: AssSubtitleMode;
   enablePlexTv: boolean;
   enableGdm: boolean;
-  allowUnauthenticatedLan: boolean;
   adminToken?: string;
   logLevel: LogLevel;
   serverVersion: string;
@@ -102,7 +101,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     assSubtitleMode: parseAssSubtitleMode(env.ASS_SUBTITLE_MODE),
     enablePlexTv: parseBool(env.ENABLE_PLEX_TV, true),
     enableGdm: parseBool(env.ENABLE_GDM, true),
-    allowUnauthenticatedLan: parseBool(env.ALLOW_UNAUTHENTICATED_LAN, false),
     adminToken: env.ADMIN_TOKEN?.trim() || undefined,
     logLevel: parseLogLevel(env.LOG_LEVEL),
     serverVersion: PMS_DEFAULT_VERSION,

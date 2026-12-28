@@ -148,7 +148,7 @@ Everyone who uses this server acts as **one Jellyfin user**: they see that user'
 
 > **Upgrading, if you already share the server**: without `JELLYFIN_USERNAME` or `JELLYFIN_USER_ID`, the people you share with stop having access. Set one of them, preferably to a dedicated non-admin user, and restart. Your own devices need `plex.tv` to be reachable the first time they connect after the upgrade.
 
-`ALLOW_UNAUTHENTICATED_LAN=true`, and the period before the server is claimed, let anyone on the LAN in as the mapped user regardless of the above. Neither lets in an internet address. LAN means loopback or a private IPv4 address. The `100.64.0.0/10` range is not included, as some ISPs put other customers in it, so Tailscale clients need a Plex token.
+Until the server is claimed, anyone on the LAN is let in as the mapped user regardless of the above, but no internet address is. Once it is claimed, every request needs a token. LAN means loopback or a private IPv4 address. The `100.64.0.0/10` range is not included, as some ISPs put other customers in it, so Tailscale clients need a Plex token.
 
 So that websites cannot use this through a browser on your LAN, a request is let in without a stored token only if both of these hold:
 
@@ -167,7 +167,7 @@ The panel listens on `http://<host IP>:32401` by default. It is served only on `
 
 **The admin API always requires a token.** Set `ADMIN_TOKEN`, or leave it empty to have a random one generated in `DATA_DIR/admin-token` (readable by its owner only) and reused on later starts. To replace a generated token, delete that file and restart. Scripts send it as `Authorization: Bearer <token>` or `X-Admin-Token: <token>`; `POST` requests must also send `Content-Type: application/json`, and cross-origin requests are refused. Wrong tokens are limited to 10 at once and then one every 6 seconds for each client address; beyond that the address gets `429` whatever it sends. Clients behind one reverse proxy or Docker NAT share that allowance. If you use a reverse proxy, it must pass the original `Host` header through. The panel itself is plain HTTP, so do not expose it to the internet.
 
-**Transcode segment URLs work without a Plex token**, because some native players omit it on segment requests. Instead, each URL carries a random per-session token, and Jellyfin HLS URLs are also signed, so only the exact URLs handed out in a playlist can be fetched (`GET` and `HEAD` only). They stop working after 30 minutes of inactivity, after which playback has to be started again, and as soon as the Plex token they were issued to is revoked (a transcode already running is then left to expire when idle). URLs handed to a LAN client which needed no token stop working once the server is claimed, unless `ALLOW_UNAUTHENTICATED_LAN=true`. A response which is already being sent, such as a direct play download, is not cut off. Treat them as secrets.
+**Transcode segment URLs work without a Plex token**, because some native players omit it on segment requests. Instead, each URL carries a random per-session token, and Jellyfin HLS URLs are also signed, so only the exact URLs handed out in a playlist can be fetched (`GET` and `HEAD` only). They stop working after 30 minutes of inactivity, after which playback has to be started again, and as soon as the Plex token they were issued to is revoked (a transcode already running is then left to expire when idle). URLs handed to a LAN client which needed no token stop working once the server is claimed. A response which is already being sent, such as a direct play download, is not cut off. Treat them as secrets.
 
 **Server paths stay on the server.** The file name reported to Plex clients is a made-up one (`/media/<rating key>.<extension>`), so your directory layout and remote media URLs are not part of the metadata.
 
@@ -245,7 +245,6 @@ This applies when `ENABLE_PLEX_TV` is `true` (the default). Nothing is sent on a
 | `ASS_SUBTITLE_MODE` | `sidecar` | ASS/SSA subtitle handling: `sidecar` (convert to external SRT without burn-in, recommended) / `burn` (server-side burn-in) |
 | `ENABLE_PLEX_TV` | `true` | Allow this service to contact `plex.tv` and Plex PubSub. See [Turning plex.tv off](#turning-plextv-off) |
 | `ENABLE_GDM` | `true` | Enable GDM LAN broadcast auto-discovery on UDP `32414` |
-| `ALLOW_UNAUTHENTICATED_LAN` | `false` | Allow access from the LAN without a Plex token (recommended for local debugging only; keep `false` for PS5 use) |
 | `ADMIN_TOKEN` | Empty | Admin panel token (if empty, a random one is generated and saved to `DATA_DIR/admin-token`) |
 | `LOG_LEVEL` | `info` | Log level: `debug` / `info` / `warn` / `error` |
 

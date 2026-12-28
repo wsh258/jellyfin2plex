@@ -123,28 +123,23 @@ const ORDINARY: Record<string, string>[] = [
 ];
 
 test('websites cannot use the LAN bypass, ordinary LAN apps still can', (t) => {
-  const envs: Record<string, string>[] = [{}, { ALLOW_UNAUTHENTICATED_LAN: 'true' }];
-  for (const env of envs) {
-    const fixture = makeFixture(t, env);
-    for (const claimed of [false, true]) {
-      if (claimed) fixture.claim();
-      // A claimed server only has a bypass when it was asked for.
-      const bypass = !claimed || fixture.config.allowUnauthenticatedLan;
-      for (const headers of ORDINARY) {
-        assert.equal(fixture.context(headers).authenticated, bypass, JSON.stringify({ env, claimed, headers }));
-      }
-      for (const headers of FOREIGN) {
-        assert.equal(fixture.context(headers).authenticated, false, JSON.stringify({ env, claimed, headers }));
-      }
+  const fixture = makeFixture(t);
+  for (const claimed of [false, true]) {
+    if (claimed) fixture.claim();
+    for (const headers of ORDINARY) {
+      assert.equal(fixture.context(headers).authenticated, !claimed, JSON.stringify({ claimed, headers }));
     }
     for (const headers of FOREIGN) {
-      const ctx = fixture.context({ ...headers, 'x-plex-token': 'server-token' });
-      assert.equal(ctx.authenticated, true, 'a stored token works from anywhere');
-      assert.notEqual(ctx.access, LAN_BYPASS, 'and what it starts stays revocable');
+      assert.equal(fixture.context(headers).authenticated, false, JSON.stringify({ claimed, headers }));
     }
-    const lan = fixture.context({ host: '192.168.1.2', 'x-plex-token': 'server-token' });
-    assert.equal(lan.access === LAN_BYPASS, fixture.config.allowUnauthenticatedLan);
   }
+  for (const headers of FOREIGN) {
+    const ctx = fixture.context({ ...headers, 'x-plex-token': 'server-token' });
+    assert.equal(ctx.authenticated, true, 'a stored token works from anywhere');
+    assert.notEqual(ctx.access, LAN_BYPASS, 'and what it starts stays revocable');
+  }
+  const lan = fixture.context({ host: '192.168.1.2', 'x-plex-token': 'server-token' });
+  assert.notEqual(lan.access, LAN_BYPASS);
 });
 
 test('a website can neither read nor claim an unclaimed server', async (t) => {
@@ -167,7 +162,8 @@ test('a website can neither read nor claim an unclaimed server', async (t) => {
   assert.equal(res.headers['access-control-allow-origin'], 'https://other.example');
 });
 
-test('ALLOW_UNAUTHENTICATED_LAN never admits an internet address, claimed or not', (t) => {
+test('tokenless access is for the LAN only, and ends once the server is claimed', (t) => {
+  // The removed setting, still present in somebody's environment, must change nothing.
   const fixture = makeFixture(t, { ALLOW_UNAUTHENTICATED_LAN: 'true' });
   for (const claimed of [false, true]) {
     if (claimed) fixture.claim();
@@ -175,7 +171,7 @@ test('ALLOW_UNAUTHENTICATED_LAN never admits an internet address, claimed or not
       assert.equal(fixture.context({}, address).authenticated, false, `${address} claimed=${claimed}`);
     }
     for (const address of ['192.168.1.50', '::ffff:192.168.1.50', '::1']) {
-      assert.equal(fixture.context({}, address).authenticated, true, `${address} claimed=${claimed}`);
+      assert.equal(fixture.context({}, address).authenticated, !claimed, `${address} claimed=${claimed}`);
     }
   }
 });
@@ -381,31 +377,27 @@ test('no session URL is issued if access is withdrawn while playback starts', as
 });
 
 test('tokenless session URLs stop working once the server is claimed', async (t) => {
-  for (const allow of ['false', 'true']) {
-    const { claim, start, port } = await makePlayback(t, { ALLOW_UNAUTHENTICATED_LAN: allow });
-    const url = assetUrl((await start('start.m3u8', 'session=a')).body);
-    assert.equal((await localRequest(port, url)).status, 200);
-    claim();
-    assert.equal((await localRequest(port, url)).status, allow === 'true' ? 200 : 404, allow);
-  }
+  const { claim, start, port } = await makePlayback(t);
+  const url = assetUrl((await start('start.m3u8', 'session=a')).body);
+  assert.equal((await localRequest(port, url)).status, 200);
+  claim();
+  assert.equal((await localRequest(port, url)).status, 404);
 });
 
 test('a tokenless notification stream ends once the server is claimed', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval'] });
-  for (const allow of ['false', 'true']) {
-    const { claim, port } = await makePlayback(t, { ALLOW_UNAUTHENTICATED_LAN: allow });
-    let received = '';
-    const res = await new Promise<http.IncomingMessage>((resolve) =>
-      http.get({ host: '127.0.0.1', port, path: '/:/eventsource/notifications' }, resolve),
-    );
-    res.on('data', (c) => (received += c));
-    const ended = new Promise((resolve) => res.on('end', () => resolve('ended')));
-    claim();
-    t.mock.timers.tick(20_000);
-    const kept = new Promise((resolve) => res.on('data', () => received.includes('keepalive') && resolve('kept')));
-    assert.equal(await Promise.race([ended, kept]), allow === 'true' ? 'kept' : 'ended', allow);
-    res.destroy();
-  }
+  const { claim, port } = await makePlayback(t);
+  let received = '';
+  const res = await new Promise<http.IncomingMessage>((resolve) =>
+    http.get({ host: '127.0.0.1', port, path: '/:/eventsource/notifications' }, resolve),
+  );
+  res.on('data', (c) => (received += c));
+  const ended = new Promise((resolve) => res.on('end', () => resolve('ended')));
+  claim();
+  t.mock.timers.tick(20_000);
+  const kept = new Promise((resolve) => res.on('data', () => received.includes('keepalive') && resolve('kept')));
+  assert.equal(await Promise.race([ended, kept]), 'ended');
+  res.destroy();
 });
 
 test('shared users cannot see, stop or replace other playback sessions', async (t) => {
@@ -515,9 +507,11 @@ test('long session ids stay distinct, and clients are given back their own', asy
 });
 
 test('the LAN bypass sees every session', async (t) => {
-  const { claim, start, port } = await makePlayback(t, { ALLOW_UNAUTHENTICATED_LAN: 'true' });
+  const { store, claim, start, port } = await makePlayback(t);
   claim();
   await start('start.m3u8', 'session=owners&X-Plex-Token=server-token');
+  // Only an unclaimed server has a bypass; the session outlives the claim being dropped.
+  store.updateState({ claimed: false, plexToken: undefined });
   assert.match((await localRequest(port, '/status/sessions')).body, /sessionKey="owners"/);
 });
 
