@@ -142,3 +142,16 @@ test('a website can neither read nor claim an unclaimed server', async (t) => {
   assert.equal(res.status, 200);
   assert.equal(res.headers['access-control-allow-origin'], 'https://other.example');
 });
+
+test('ALLOW_UNAUTHENTICATED_LAN never admits an internet address, claimed or not', (t) => {
+  const fixture = makeFixture(t, { ALLOW_UNAUTHENTICATED_LAN: 'true' });
+  for (const claimed of [false, true]) {
+    if (claimed) fixture.claim();
+    for (const address of ['8.8.8.8', '::ffff:8.8.8.8', '2001:4860:4860::8888']) {
+      assert.equal(fixture.context({}, address).authenticated, false, `${address} claimed=${claimed}`);
+    }
+    for (const address of ['192.168.1.50', '::ffff:192.168.1.50', '::1']) {
+      assert.equal(fixture.context({}, address).authenticated, true, `${address} claimed=${claimed}`);
+    }
+  }
+});

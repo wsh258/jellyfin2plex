@@ -181,8 +181,9 @@ export function buildPlexContext(req: IncomingMessage, config: AppConfig, store:
   let authenticated = false;
 
   if (!st.claimed || !st.plexToken) {
-    // Before claiming, allow LAN access so initial setup/testing works smoothly.
-    authenticated = trustedLan || (!isLan && config.allowUnauthenticatedLan);
+    // Before claiming, allow LAN access so initial setup/testing works smoothly. LAN only:
+    // ALLOW_UNAUTHENTICATED_LAN must not open an unclaimed server to the internet.
+    authenticated = trustedLan;
   } else if (token) {
     if (isStoredToken(token, st, config)) {
       authenticated = true;
