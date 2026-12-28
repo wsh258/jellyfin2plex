@@ -16,7 +16,7 @@ ENV NODE_ENV=production \
     DATA_DIR=/data \
     PLEX_PORT=32400 \
     ADMIN_PORT=32401 \
-    TZ=Asia/Shanghai
+    TZ=UTC
 
 COPY package.json ./
 COPY --from=builder /app/dist/src ./dist/src

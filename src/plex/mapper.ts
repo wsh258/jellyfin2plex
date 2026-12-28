@@ -562,7 +562,7 @@ export function mapSectionToPlexDirectory(section: VirtualSection, nowSec = Math
     title: section.title,
     agent: isShow ? 'tv.plex.agents.series' : 'tv.plex.agents.movie',
     scanner: isShow ? 'Plex TV Series' : 'Plex Movie',
-    language: 'zh-CN',
+    language: 'en-US',
     uuid: section.uuid,
     updatedAt: nowSec,
     createdAt: nowSec,

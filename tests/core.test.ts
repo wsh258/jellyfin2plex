@@ -145,8 +145,8 @@ test('Store persists idMap, sections (including split mixed library), and track 
     const k2 = store1.getOrAssignRatingKey('11223344556677889900aabbccddeeff');
     assert.equal(k2, k1 + 1);
     store1.syncSections([
-      { libraryId: 'lib1', type: 'show', title: '本地 (剧集)', sourceName: '本地', isSplit: true },
-      { libraryId: 'lib1', type: 'movie', title: '本地 (电影)', sourceName: '本地', isSplit: true },
+      { libraryId: 'lib1', type: 'show', title: 'Local (TV Shows)', sourceName: 'Local', isSplit: true },
+      { libraryId: 'lib1', type: 'movie', title: 'Local (Movies)', sourceName: 'Local', isSplit: true },
     ]);
     store1.setTrackSelection(k1, { audioStreamIndex: 2, subtitleStreamIndex: 3 });
     store1.flushIdMap();
@@ -155,8 +155,8 @@ test('Store persists idMap, sections (including split mixed library), and track 
     assert.equal(store2.getJellyfinId(k1), 'aabbccddeeff00112233445566778899');
     assert.equal(store2.getRatingKey('aabbccddeeff00112233445566778899'), k1);
     assert.equal(store2.getSections().length, 2);
-    assert.equal(store2.getSectionById(1)?.title, '本地 (剧集)');
-    assert.equal(store2.getSectionById(2)?.title, '本地 (电影)');
+    assert.equal(store2.getSectionById(1)?.title, 'Local (TV Shows)');
+    assert.equal(store2.getSectionById(2)?.title, 'Local (Movies)');
     assert.deepEqual(store2.getTrackSelection(k1), { audioStreamIndex: 2, subtitleStreamIndex: 3 });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -176,7 +176,7 @@ test('mapper estimates STRM size and converts Jellyfin metadata accurately', () 
     const mapped = mapJellyfinItemToPlex(
       {
         Id: 'caef1f9e1aeb1c05edacad4d159f4c16',
-        Name: '82年生的金智英',
+        Name: 'Kim Ji-young, Born 1982',
         Type: 'Movie',
         ProductionYear: 2019,
         RunTimeTicks: 71_322_240_000,
@@ -201,7 +201,7 @@ test('mapper estimates STRM size and converts Jellyfin metadata accurately', () 
         ],
       },
       store,
-      { sectionId: 1, libraryId: 'lib-strm', type: 'movie', title: '电影strm', uuid: 'u1', sourceName: '电影strm', isSplit: false },
+      { sectionId: 1, libraryId: 'lib-strm', type: 'movie', title: 'Movies strm', uuid: 'u1', sourceName: 'Movies strm', isSplit: false },
     );
 
     assert.equal(mapped.type, 'movie');
@@ -410,13 +410,13 @@ test('subtitle handling: ASS burn-in decision, SRT sidecar, tag cleaning, and ma
   assert.equal(infuseAss.burnSubtitles, false);
 
   // cleanSubtitleText strips BOM, normalizes CRLF, strips ASS override blocks & converts \N while keeping raw ASS intact
-  const sample = '{\\fad(1000,0)\\pos(960,20)}你好\\N世界';
-  assert.equal(cleanSubtitleText(sample, 'srt'), '你好\n世界');
-  assert.equal(cleanSubtitleText(sample, 'vtt'), '你好\n世界');
+  const sample = '{\\fad(1000,0)\\pos(960,20)}Café\\Nworld';
+  assert.equal(cleanSubtitleText(sample, 'srt'), 'Café\nworld');
+  assert.equal(cleanSubtitleText(sample, 'vtt'), 'Café\nworld');
   assert.equal(cleanSubtitleText(sample, 'ass'), sample);
   assert.equal(
-    cleanSubtitleText('\uFEFF1\r\n00:00:01,000 --> 00:00:02,000\r\n你好\\N世界', 'srt'),
-    '1\n00:00:01,000 --> 00:00:02,000\n你好\n世界',
+    cleanSubtitleText('\uFEFF1\r\n00:00:01,000 --> 00:00:02,000\r\nCafé\\Nworld', 'srt'),
+    '1\n00:00:01,000 --> 00:00:02,000\nCafé\nworld',
   );
 
   // mapper exposes key ONLY for external text subtitles, omits index on external tracks,
@@ -961,11 +961,11 @@ test('subtitle profile parsing, format negotiation, MIME types, and VTT cleanup'
     '\uFEFFWEBVTT\r\n\r\n' +
     'Region: id:subtitle width:80% lines:3 regionanchor:50%,100% viewportanchor:50%,90%\r\n\r\n' +
     '00:00:12.179 --> 00:00:13.555 region:subtitle line:90%\r\n' +
-    '痛痛痛\r\n\r\n' +
+    'Ouch, ouch, ouch\r\n\r\n' +
     '00:00:16.433 --> 00:00:17.768 region:subtitle line:90%\r\n' +
-    '{\\pos(960,20)}怎么会这样…\r\n';
+    '{\\pos(960,20)}How could this happen…\r\n';
   assert.equal(
     cleanSubtitleText(dirtyVtt, 'vtt'),
-    'WEBVTT\n\n00:00:12.179 --> 00:00:13.555\n痛痛痛\n\n00:00:16.433 --> 00:00:17.768\n怎么会这样…\n',
+    'WEBVTT\n\n00:00:12.179 --> 00:00:13.555\nOuch, ouch, ouch\n\n00:00:16.433 --> 00:00:17.768\nHow could this happen…\n',
   );
 });

@@ -163,7 +163,7 @@ export async function handleMediaProviders(
     const id = String(sec.sectionId);
     dirs.push({
       agent: isShow ? 'tv.plex.agents.series' : 'tv.plex.agents.movie',
-      language: 'zh-CN',
+      language: 'en-US',
       refreshing: false,
       scanner: isShow ? 'Plex TV Series' : 'Plex Movie',
       uuid: sec.uuid,
