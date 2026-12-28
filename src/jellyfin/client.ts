@@ -26,6 +26,12 @@ export const ITEM_FIELDS = [
   'BasicSyncInfo',
 ].join(',');
 
+// How long an item ID seen in a user-scoped response counts as visible without asking again.
+const VISIBLE_TTL_MS = 10 * 60 * 1000;
+const VISIBLE_MAX_ENTRIES = 20_000;
+// Responses from these paths are limited to what the mapped user may see.
+const USER_SCOPED_PATH = /^\/(?:Users\/[^/]+\/(?:Items|Views)|Shows\/)/;
+
 interface CacheEntry<T> {
   expiresAt: number;
   value: T;
@@ -42,6 +48,7 @@ export class JellyfinClient {
   private cache = new Map<string, CacheEntry<unknown>>();
   private sectionsRefreshPromise: Promise<VirtualSection[]> | null = null;
   private sectionsLastRefresh = 0;
+  private visibleIds = new Map<string, number>();
 
   constructor(config: AppConfig, store: Store) {
     this.config = config;
@@ -82,11 +89,51 @@ export class JellyfinClient {
   invalidateCache(prefix?: string): void {
     if (!prefix) {
       this.cache.clear();
+      this.visibleIds.clear();
       return;
     }
     for (const key of this.cache.keys()) {
       if (key.startsWith(prefix)) this.cache.delete(key);
     }
+  }
+
+  private rememberVisible(id: string | undefined): void {
+    if (!id) return;
+    const key = id.toLowerCase();
+    // Re-inserting keeps the Map ordered oldest first, which is what the size cap evicts.
+    this.visibleIds.delete(key);
+    this.visibleIds.set(key, Date.now() + VISIBLE_TTL_MS);
+    if (this.visibleIds.size > VISIBLE_MAX_ENTRIES) {
+      this.visibleIds.delete(this.visibleIds.keys().next().value!);
+    }
+  }
+
+  /** Notes every ID in a user-scoped response for which clients are later handed image URLs. */
+  private rememberItems(data: unknown): void {
+    if (!data || typeof data !== 'object') return;
+    const items = Array.isArray(data) ? data : ((data as JellyfinItemsResponse).Items ?? [data]);
+    for (const item of items as JellyfinItem[]) {
+      this.rememberVisible(item.Id);
+      this.rememberVisible(item.SeriesId);
+      this.rememberVisible(item.SeasonId);
+      for (const person of item.People ?? []) this.rememberVisible(person.Id);
+    }
+  }
+
+  /**
+   * Whether the mapped user may see an item. Call this before using the API key, which is not limited to
+   * that user, on an ID supplied by a client. Anything that cannot be confirmed is refused.
+   */
+  async canAccess(itemId: string): Promise<boolean> {
+    const until = this.visibleIds.get(itemId.toLowerCase());
+    if (until && Date.now() < until) return true;
+    try {
+      if (!(await this.getItem(itemId))) return false;
+    } catch {
+      return false;
+    }
+    this.rememberVisible(itemId);
+    return true;
   }
 
   authHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -149,6 +196,9 @@ export class JellyfinClient {
       const text = await res.text();
       if (!text) return undefined as T;
       const data = JSON.parse(text) as T;
+      if (method === 'GET' && USER_SCOPED_PATH.test(path)) {
+        this.rememberItems(data);
+      }
       if (method === 'GET' && opts?.cacheTtlMs) {
         this.setCached(url, data, opts.cacheTtlMs);
       }
@@ -181,21 +231,35 @@ export class JellyfinClient {
 
   async ensureUserId(): Promise<string> {
     if (this.userId) return this.userId;
-    if (this.config.jellyfinUserId) {
-      this.userId = this.config.jellyfinUserId;
-      this.userName = this.config.jellyfinUsername ?? this.userId;
-      return this.userId;
-    }
     const users = await this.requestJson<JellyfinUser[]>('/Users', { cacheTtlMs: 60_000 });
     if (!users || users.length === 0) {
       throw new Error('No users found on Jellyfin server');
     }
-    let chosen: JellyfinUser | undefined;
-    if (this.config.jellyfinUsername) {
-      chosen = users.find((u) => u.Name.toLowerCase() === this.config.jellyfinUsername!.toLowerCase());
-    }
-    if (!chosen) {
+    // An explicit choice is never replaced by another user: that could expose private libraries.
+    const { jellyfinUserId, jellyfinUsername } = this.config;
+    let chosen: JellyfinUser;
+    if (jellyfinUserId) {
+      const wanted = jellyfinUserId.replace(/-/g, '').toLowerCase();
+      const match = users.find((u) => u.Id.replace(/-/g, '').toLowerCase() === wanted);
+      if (!match) {
+        throw new Error(`JELLYFIN_USER_ID "${jellyfinUserId}" matches no Jellyfin user; correct it or remove it`);
+      }
+      chosen = match;
+    } else if (jellyfinUsername) {
+      const match = users.find((u) => u.Name.toLowerCase() === jellyfinUsername.toLowerCase());
+      if (!match) {
+        throw new Error(`JELLYFIN_USERNAME "${jellyfinUsername}" matches no Jellyfin user; correct it or remove it`);
+      }
+      chosen = match;
+    } else {
       chosen = users.find((u) => u.Policy?.IsAdministrator) ?? users[0];
+    }
+    // Concurrent callers all get here; only the first one reports.
+    if (!this.userId && chosen.Policy?.IsAdministrator) {
+      log.warn(
+        'The mapped Jellyfin user is an administrator. Create a dedicated non-admin user with access to only the libraries to be shared, and set JELLYFIN_USERNAME to it.',
+        { user: chosen.Name },
+      );
     }
     this.userId = chosen.Id;
     this.userName = chosen.Name;

@@ -409,7 +409,7 @@ async function dispatch(
   m = pathname.match(/^\/library\/parts\/(\d+)(?:\/\d+(?:\/[^/]*)?|\/[^/]*)?$/);
   if (m) {
     if (method === 'PUT' || method === 'POST') {
-      handlePartSelect(req, res, ctx, deps, m[1]);
+      await handlePartSelect(req, res, ctx, deps, m[1]);
     } else {
       await handleDirectPart(req, res, ctx, deps, m[1]);
     }

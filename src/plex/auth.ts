@@ -2,19 +2,25 @@ import type { IncomingMessage } from 'node:http';
 import { isPrivateIp, type AppConfig } from '../config.js';
 import { createLogger } from '../logger.js';
 import { parseRequestUrl } from '../net/requestTarget.js';
-import type { Store } from '../store.js';
+import { PlexTvError } from '../plextv/client.js';
+import type { PersistentState, Store } from '../store.js';
 import type { PlexDeps } from './types.js';
 
 const log = createLogger('plex-auth');
 
 const POSITIVE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const NEGATIVE_CACHE_TTL_MS = 60 * 1000;
+// plex.tv could not be asked, so there is no verdict; this only stops a busy client hammering it.
+const UNVERIFIED_CACHE_TTL_MS = 5 * 1000;
 const SYNC_COOLDOWN_MS = 15 * 1000;
+const REFUSAL_WARN_INTERVAL_MS = 10 * 60 * 1000;
+const OWNER_TOKENS_MAX = 100;
 
 const verifiedTokenCache = new Map<string, number>();
 const negativeTokenCache = new Map<string, number>();
 const inFlightTokenChecks = new Map<string, Promise<boolean>>();
 let lastDynamicSyncAt = 0;
+let lastRefusalWarnAt = 0;
 
 /** Forgets every cached token verdict, so that tokens from a previous claim stop working at once. */
 export function resetAuthCaches(): void {
@@ -22,6 +28,63 @@ export function resetAuthCaches(): void {
   negativeTokenCache.clear();
   inFlightTokenChecks.clear();
   lastDynamicSyncAt = 0;
+  lastRefusalWarnAt = 0;
+}
+
+/**
+ * Every accepted token acts as the one mapped Jellyfin user, so people the Plex server is shared with
+ * are only let in when the operator has chosen that user.
+ */
+function isSharingAllowed(config: AppConfig): boolean {
+  return Boolean(config.jellyfinUserId || config.jellyfinUsername);
+}
+
+function isKnownOwnerToken(token: string, st: PersistentState): boolean {
+  return token === st.plexToken || st.ownerTokens.includes(token);
+}
+
+function isStoredToken(token: string, st: PersistentState, config: AppConfig): boolean {
+  return isKnownOwnerToken(token, st) || (isSharingAllowed(config) && st.sharedTokens.includes(token));
+}
+
+type OwnerVerdict = 'owner' | 'other' | 'unverified';
+
+/** Asks plex.tv whose token this is, and remembers it if it is the owner's. */
+async function verifyOwnerToken(token: string, deps: PlexDeps): Promise<OwnerVerdict> {
+  try {
+    const user = await deps.registrar.serverClient.getUser(token);
+    // Read after waiting: the server may have been unclaimed meanwhile.
+    const cur = deps.store.getState();
+    if (!cur.claimed || !cur.ownerId || user.id !== cur.ownerId) return 'other';
+    if (!cur.ownerTokens.includes(token)) {
+      deps.store.updateState({ ownerTokens: [...cur.ownerTokens, token].slice(-OWNER_TOKENS_MAX) });
+      log.info('Accepted verified owner device token', { username: user.username });
+    }
+    return 'owner';
+  } catch (err) {
+    if (err instanceof PlexTvError && (err.status === 401 || err.status === 403)) return 'other';
+    log.debug('Dynamic token verification failed', { err: err instanceof Error ? err.message : String(err) });
+    return 'unverified';
+  }
+}
+
+/** True only for the server's own token or one plex.tv confirms is the owner's. */
+export async function isOwnerToken(token: string, deps: PlexDeps): Promise<boolean> {
+  if (!token) return false;
+  if (isKnownOwnerToken(token, deps.store.getState())) return true;
+  return (await verifyOwnerToken(token, deps)) === 'owner';
+}
+
+function warnOwnerOnly(verdict: OwnerVerdict): void {
+  if (Date.now() - lastRefusalWarnAt < REFUSAL_WARN_INTERVAL_MS) return;
+  lastRefusalWarnAt = Date.now();
+  const reason =
+    verdict === 'other'
+      ? 'Refused a Plex token that does not belong to the server owner'
+      : 'Refused a Plex token because plex.tv could not be asked whether it belongs to the server owner';
+  log.warn(
+    `${reason}. Only the owner may use the server while no Jellyfin user is chosen; to share it, set JELLYFIN_USERNAME to a dedicated non-admin Jellyfin user.`,
+  );
 }
 
 export interface PlexRequestContext {
@@ -77,7 +140,7 @@ export function buildPlexContext(req: IncomingMessage, config: AppConfig, store:
     // Before claiming, allow LAN access so initial setup/testing works smoothly.
     authenticated = isLan || config.allowUnauthenticatedLan;
   } else if (token) {
-    if (token === st.plexToken || st.sharedTokens.includes(token)) {
+    if (isStoredToken(token, st, config)) {
       authenticated = true;
     }
   }
@@ -125,7 +188,7 @@ export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDep
 
   const st = deps.store.getState();
   if (!st.claimed || !st.plexToken) return false;
-  if (ctx.token === st.plexToken || st.sharedTokens.includes(ctx.token)) {
+  if (isStoredToken(ctx.token, st, deps.config)) {
     ctx.authenticated = true;
     return true;
   }
@@ -148,12 +211,16 @@ export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDep
     return ok;
   }
 
+  const sharing = isSharingAllowed(deps.config);
   const checkPromise = (async (): Promise<boolean> => {
     try {
-      // 1. Trigger throttled access_tokens.xml sync (picks up newly signed-in devices like PS5 / Web)
-      if (Date.now() - lastDynamicSyncAt >= SYNC_COOLDOWN_MS) {
+      // 1. Trigger throttled access_tokens.xml sync (picks up newly signed-in devices like PS5 / Web).
+      // The list only grants access when sharing is allowed.
+      if (sharing && Date.now() - lastDynamicSyncAt >= SYNC_COOLDOWN_MS) {
         lastDynamicSyncAt = Date.now();
-        await deps.registrar.syncSharedTokens();
+        await deps.registrar.syncSharedTokens().catch((err) => {
+          log.debug('Access token sync failed', { err: err instanceof Error ? err.message : String(err) });
+        });
         if (deps.store.getState().sharedTokens.includes(ctx.token)) {
           verifiedTokenCache.set(ctx.token, Date.now() + POSITIVE_CACHE_TTL_MS);
           return true;
@@ -161,26 +228,14 @@ export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDep
       }
 
       // 2. Fallback: verify directly with servers.plex.tv/api/v2/user (owner token check)
-      const user = await deps.registrar.serverClient.getUser(ctx.token);
-      const cur = deps.store.getState();
-      if (cur.ownerId && user.id === cur.ownerId) {
+      const verdict = await verifyOwnerToken(ctx.token, deps);
+      if (verdict === 'owner') {
         verifiedTokenCache.set(ctx.token, Date.now() + POSITIVE_CACHE_TTL_MS);
-        if (!cur.sharedTokens.includes(ctx.token)) {
-          deps.store.updateState({ sharedTokens: [...cur.sharedTokens, ctx.token] });
-        }
-        log.info('Accepted verified owner device token', {
-          username: user.username,
-          client: ctx.product || ctx.platform || undefined,
-        });
         return true;
       }
-      negativeTokenCache.set(ctx.token, Date.now() + NEGATIVE_CACHE_TTL_MS);
-      return false;
-    } catch (err) {
-      log.debug('Dynamic token verification failed', {
-        err: err instanceof Error ? err.message : String(err),
-      });
-      negativeTokenCache.set(ctx.token, Date.now() + NEGATIVE_CACHE_TTL_MS);
+      const ttl = verdict === 'other' ? NEGATIVE_CACHE_TTL_MS : UNVERIFIED_CACHE_TTL_MS;
+      negativeTokenCache.set(ctx.token, Date.now() + ttl);
+      if (!sharing) warnOwnerOnly(verdict);
       return false;
     } finally {
       inFlightTokenChecks.delete(ctx.token);

@@ -22,7 +22,10 @@ export interface PersistentState {
   certNotAfter?: string;
   lastCsrAttemptAt?: string;
   lastCsrError?: string;
+  /** The access list synced from plex.tv. It may include people the server is shared with. */
   sharedTokens: string[];
+  /** Tokens which plex.tv has confirmed belong to the owner. */
+  ownerTokens: string[];
   assSubtitleMode?: AssSubtitleMode;
 }
 
@@ -120,6 +123,7 @@ export class Store {
       lastCsrAttemptAt: loadedState?.lastCsrAttemptAt,
       lastCsrError: loadedState?.lastCsrError,
       sharedTokens: Array.isArray(loadedState?.sharedTokens) ? loadedState.sharedTokens : [],
+      ownerTokens: Array.isArray(loadedState?.ownerTokens) ? loadedState.ownerTokens : [],
       assSubtitleMode:
         loadedState?.assSubtitleMode === 'burn' || loadedState?.assSubtitleMode === 'sidecar'
           ? loadedState.assSubtitleMode

@@ -12,8 +12,9 @@ import { test, type TestContext } from 'node:test';
 import { ADMIN_TOKEN_FILE, resolveAdminToken } from '../src/admin/token.js';
 import { createAdminHandler, handleAdminRequest, type AdminContext } from '../src/admin/ui.js';
 import { loadConfig } from '../src/config.js';
+import { JellyfinClient } from '../src/jellyfin/client.js';
 import { DualServer } from '../src/net/dualServer.js';
-import { authenticateRequest, buildPlexContext } from '../src/plex/auth.js';
+import { authenticateRequest, buildPlexContext, resetAuthCaches } from '../src/plex/auth.js';
 import { estimateMediaSize, mapJellyfinItemToPlex, normalizeContainer, ticksToMs } from '../src/plex/mapper.js';
 import { buildSplitDashMpd, resetFfmpegAvailability } from '../src/plex/playback/dashManager.js';
 import { decidePlayback } from '../src/plex/playback/decision.js';
@@ -35,7 +36,7 @@ import {
 } from '../src/plex/routes/playback.js';
 import { createPlexHandler } from '../src/plex/router.js';
 import { marshalPlex, sendPlex, setPlexCorsHeaders } from '../src/plex/serializer.js';
-import { parseAccessTokensXml } from '../src/plextv/client.js';
+import { parseAccessTokensXml, PlexTvError } from '../src/plextv/client.js';
 import { generatePlexDirectCsr, generateSelfSignedCert } from '../src/plextv/csr.js';
 import { GdmResponder } from '../src/plextv/gdm.js';
 import { PubsubPresence } from '../src/plextv/pubsub.js';
@@ -1515,6 +1516,268 @@ test('DASH and local HLS URLs carry the random session component', async (t) => 
   assert.equal((await control('ping')).status, 200);
   assert.equal((await control('stop')).status, 200);
   assert.equal((await get(segment)).status, 404);
+});
+
+/** A claimed server (owner id 7) whose plex.tv stubs know an owner device and a shared user. */
+function makeSharingFixture(t: TestContext, env: Record<string, string> = {}) {
+  const fixture = makeClaimFixture(t);
+  resetAuthCaches();
+  t.after(() => resetAuthCaches());
+  const config = { ...fixture.config, enablePlexTv: true, ...loadConfigSubset(env) };
+  fixture.store.updateState({ claimed: true, plexToken: 'server-token', ownerId: 7 });
+  fixture.registrar.syncSharedTokens = async () => {
+    fixture.store.updateState({ sharedTokens: ['friend-token', 'owner-listed'] });
+  };
+  const offline = { value: false };
+  const getUser = t.mock.method(fixture.registrar.serverClient, 'getUser', async (token: string) => {
+    if (offline.value) throw new Error('getaddrinfo ENOTFOUND plex.tv');
+    if (token === 'revoked-token') throw new PlexTvError(401, 'HTTP 401');
+    return { id: token.startsWith('owner') ? 7 : 8, username: token.startsWith('owner') ? 'owner' : 'friend' };
+  });
+  const deps: PlexDeps = { ...fixture.deps, config };
+  const request = (token: string) =>
+    ({
+      url: '/library/sections',
+      headers: { 'x-plex-token': token },
+      socket: { remoteAddress: '203.0.113.5' },
+    }) as unknown as http.IncomingMessage;
+  const check = (token: string) => authenticateRequest(buildPlexContext(request(token), config, fixture.store), deps);
+  const immediate = (token: string) => buildPlexContext(request(token), config, fixture.store).authenticated;
+  return { ...fixture, config, deps, check, immediate, offline, getUser };
+}
+
+function loadConfigSubset(env: Record<string, string>) {
+  const { jellyfinUserId, jellyfinUsername } = loadConfig(env);
+  return { jellyfinUserId, jellyfinUsername };
+}
+
+test('without a chosen Jellyfin user only the Plex owner gets in', async (t) => {
+  const lines: string[] = [];
+  t.mock.method(console, 'warn', (line: string) => lines.push(line));
+  const { check, immediate, store, offline, getUser, registrar, tmpDir } = makeSharingFixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+
+  await registrar.syncSharedTokens();
+  assert.equal(immediate('friend-token'), false);
+  assert.equal(immediate('server-token'), true);
+  assert.equal(await check('friend-token'), false);
+  assert.equal(await check('revoked-token'), false);
+  assert.equal(immediate('owner-listed'), false);
+  assert.equal(await check('owner-listed'), true);
+  assert.equal(immediate('owner-listed'), true);
+  assert.deepEqual(new Store(tmpDir).getState().ownerTokens, ['owner-listed']);
+
+  // A sync does not re-admit a refused token.
+  await registrar.syncSharedTokens();
+  assert.equal(immediate('friend-token'), false);
+  assert.equal(await check('friend-token'), false);
+
+  const warnings = lines.join('\n');
+  assert.equal(warnings.match(/JELLYFIN_USERNAME/g)?.length, 1);
+  assert.doesNotMatch(warnings, /friend-token|revoked-token/);
+
+  // With plex.tv unreachable, verified owner devices keep working; others are refused only briefly.
+  offline.value = true;
+  resetAuthCaches();
+  assert.equal(await check('owner-listed'), true);
+  assert.equal(await check('owner-new'), false);
+  const calls = getUser.mock.callCount();
+  offline.value = false;
+  assert.equal(await check('owner-new'), false);
+  assert.equal(getUser.mock.callCount(), calls);
+  t.mock.timers.tick(6000);
+  assert.equal(await check('owner-new'), true);
+
+  registrar.unclaim();
+  assert.deepEqual(new Store(tmpDir).getState().ownerTokens, []);
+  assert.equal(store.getState().claimed, false);
+});
+
+// One test each: the fixture mocks fetch, which only unwinds cleanly once per test.
+const CHOSEN_USERS: Array<Record<string, string>> = [{ JELLYFIN_USERNAME: 'family' }, { JELLYFIN_USER_ID: 'abc' }];
+for (const env of CHOSEN_USERS) {
+  test(`setting ${Object.keys(env)[0]} lets people the server is shared with in`, async (t) => {
+    const { check, immediate, registrar } = makeSharingFixture(t, env);
+    assert.equal(await check('friend-token'), true);
+    await registrar.syncSharedTokens();
+    assert.equal(immediate('friend-token'), true);
+    assert.equal(await check('stranger-token'), false);
+  });
+}
+
+const HIDDEN_ID = 'f'.repeat(32);
+const VISIBLE_ID = 'a'.repeat(32);
+const PERSON_ID = 'b'.repeat(32);
+const SERIES_ID = 'c'.repeat(32);
+const LIBRARY_ID = 'd'.repeat(32);
+
+/**
+ * A real JellyfinClient behind the router, against a loopback Jellyfin where the user "family" cannot
+ * see HIDDEN_ID but the API key can fetch anything.
+ */
+async function startJellyfin(t: TestContext, env: Record<string, string> = {}, admin = false) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-jf-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  disposePlaybackManagers();
+  t.after(() => disposePlaybackManagers());
+
+  const upstream: string[] = [];
+  const movie = { Id: VISIBLE_ID, Name: 'Seen', Type: 'Movie', SeriesId: SERIES_ID, People: [{ Id: PERSON_ID }] };
+  const users = [
+    { Id: 'admin-id', Name: 'root', Policy: { IsAdministrator: true } },
+    { Id: 'family-id', Name: 'Family', Policy: { IsAdministrator: admin } },
+  ];
+  const jfPort = await listenOnLoopback(t, (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://jf');
+    upstream.push(`${req.method} ${url.pathname}`);
+    const json = (body: unknown) => res.end(JSON.stringify(body));
+    const userItem = url.pathname.match(/^\/Users\/[^/]+\/Items\/([^/]+)$/);
+    if (url.pathname === '/Users') json(users);
+    else if (url.pathname === '/System/Info') json({ ServerName: 'jf', Version: '10' });
+    else if (url.pathname.endsWith('/Views')) json({ Items: [{ Id: LIBRARY_ID, Name: 'Films', CollectionType: 'movies' }] });
+    else if (userItem && userItem[1] === HIDDEN_ID) {
+      res.statusCode = 404;
+      res.end();
+    } else if (userItem) json({ ...movie, Id: userItem[1] });
+    else if (/^\/Users\/[^/]+\/Items$/.test(url.pathname)) json({ Items: [movie], TotalRecordCount: 1 });
+    else json({ Items: [] });
+  });
+
+  const config = loadConfig({
+    JELLYFIN_URL: `http://127.0.0.1:${jfPort}`,
+    JELLYFIN_API_KEY: 'SECRET',
+    DATA_DIR: tmpDir,
+    ...env,
+  });
+  const store = new Store(tmpDir);
+  store.updateState({ claimed: true, plexToken: 'plex-token' });
+  const jellyfin = new JellyfinClient(config, store);
+  const deps = { config, store, jellyfin, activeSessions: new Map() } as unknown as PlexDeps;
+  const port = await listenOnLoopback(t, createPlexHandler({ deps }));
+  const call = (requestPath: string, method = 'GET') =>
+    localRequest(port, requestPath, { method, headers: { 'X-Plex-Token': 'plex-token' } });
+  return { call, jellyfin, store, upstream, users };
+}
+
+test('a chosen Jellyfin user that does not exist is an error, never the administrator', async (t) => {
+  for (const [env, name] of [
+    [{ JELLYFIN_USERNAME: 'famly' }, /JELLYFIN_USERNAME "famly" matches no Jellyfin user/],
+    [{ JELLYFIN_USER_ID: 'gone' }, /JELLYFIN_USER_ID "gone" matches no Jellyfin user/],
+  ] as const) {
+    const { jellyfin, call, upstream } = await startJellyfin(t, env);
+    await assert.rejects(jellyfin.initialize(), name);
+    assert.equal(jellyfin.getResolvedUser().id, null);
+    assert.equal((await call('/library/sections')).status, 500);
+    assert.equal(upstream.some((r) => r.includes('admin-id')), false);
+  }
+
+  // It is retried, so correcting the user in Jellyfin is enough.
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const { jellyfin, users } = await startJellyfin(t, { JELLYFIN_USERNAME: 'later' });
+  await assert.rejects(jellyfin.ensureUserId(), /matches no Jellyfin user/);
+  users.push({ Id: 'later-id', Name: 'Later', Policy: { IsAdministrator: false } });
+  t.mock.timers.tick(61_000);
+  assert.equal(await jellyfin.ensureUserId(), 'later-id');
+});
+
+test('mapping an administrator is warned about once', async (t) => {
+  const lines: string[] = [];
+  t.mock.method(console, 'warn', (line: string) => lines.push(line));
+  for (const [env, admin, expected] of [
+    [{}, false, 1],
+    [{ JELLYFIN_USERNAME: 'family' }, true, 1],
+    [{ JELLYFIN_USERNAME: 'family' }, false, 0],
+    [{ JELLYFIN_USER_ID: 'family-id' }, false, 0],
+  ] as const) {
+    lines.length = 0;
+    const { jellyfin } = await startJellyfin(t, env, admin);
+    await Promise.all([jellyfin.ensureUserId(), jellyfin.ensureUserId()]);
+    await jellyfin.ensureUserId();
+    assert.equal(lines.filter((l) => /administrator.*non-admin/.test(l)).length, expected);
+  }
+});
+
+test('client-supplied item IDs are checked against the mapped user before the API key is used', async (t) => {
+  const { call, store, upstream } = await startJellyfin(t, { JELLYFIN_USERNAME: 'family' });
+  const hidden = store.getOrAssignRatingKey(HIDDEN_ID);
+  for (const key of [String(hidden), HIDDEN_ID]) {
+    for (const element of ['thumb', 'art/1', 'banner']) {
+      assert.equal((await call(`/library/metadata/${key}/${element}`)).status, 404);
+    }
+    assert.equal((await call(`/photo/:/transcode?url=/library/metadata/${key}/thumb`)).status, 404);
+    assert.doesNotMatch((await call(`/library/metadata/${key}/related`)).body, /Hub/);
+    assert.doesNotMatch((await call(`/hubs/metadata/${key}/related`)).body, /Hub/);
+    await call(`/:/scrobble?key=${key}`);
+    await call(`/:/unscrobble?key=${key}`);
+    await call(`/:/timeline?ratingKey=${key}&state=playing&time=5000`);
+    await call(`/:/timeline?ratingKey=${key}&state=stopped&time=5000`);
+    for (const requestPath of [`/library/metadata/${key}`, `/library/metadata/${key}/children`, `/library/metadata/${key}/allLeaves`]) {
+      assert.notEqual((await call(requestPath)).status, 200, requestPath);
+    }
+  }
+  assert.equal((await call(`/library/streams/${hidden * 1000 + 2}`)).status, 404);
+  assert.equal((await call(`/library/parts/${hidden}`, 'PUT')).status, 404);
+  assert.notEqual((await call(`/library/parts/${hidden}/1/file.mkv`)).status, 200);
+  // The only requests naming the hidden item are the user-scoped lookups.
+  for (const request of upstream.filter((r) => r.includes(HIDDEN_ID))) {
+    assert.equal(request, `GET /Users/family-id/Items/${HIDDEN_ID}`);
+  }
+});
+
+test('images for items in user-scoped listings need no extra lookup', async (t) => {
+  const { call, store, upstream } = await startJellyfin(t, { JELLYFIN_USERNAME: 'family' });
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  assert.equal((await call('/library/sections/1/all')).status, 200);
+  const lookups = () => upstream.filter((r) => /^GET \/Users\/[^/]+\/Items\/[^/]+$/.test(r)).length;
+
+  // The item itself, its cast and its series, by rating key.
+  for (const id of [VISIBLE_ID, PERSON_ID, SERIES_ID]) {
+    assert.equal((await call(`/library/metadata/${store.getOrAssignRatingKey(id)}/thumb/1`)).status, 200);
+  }
+  assert.equal((await call('/library/sections/1/thumb')).status, 200);
+  assert.equal((await call('/photo/:/transcode?url=/library/sections/1/art')).status, 200);
+  assert.equal(lookups(), 0);
+
+  // An ID that has not been listed, or was listed long ago, is looked up once.
+  const other = store.getOrAssignRatingKey('e'.repeat(32));
+  assert.equal((await call(`/library/metadata/${other}/thumb`)).status, 200);
+  assert.equal((await call(`/library/metadata/${other}/thumb`)).status, 200);
+  assert.equal(lookups(), 1);
+  t.mock.timers.tick(11 * 60 * 1000);
+  assert.equal((await call(`/library/metadata/${store.getRatingKey(VISIBLE_ID)}/thumb`)).status, 200);
+  assert.equal(lookups(), 2);
+});
+
+test('claiming over the Plex port refuses foreign origins and anyone but the owner', async (t) => {
+  const { deps, store, exchange, registrar } = makeClaimFixture(t);
+  resetAuthCaches();
+  const port = await listenOnLoopback(t, createPlexHandler({ deps }));
+  const claim = (headers: Record<string, string>) =>
+    localRequest(port, '/myplex/claim?token=claim-web', { method: 'POST', headers });
+
+  // Unclaimed, so any LAN request is authenticated.
+  for (const origin of ['https://evil.example', 'null', `http://127.0.0.1:${port + 1}`, 'http://app.plex.tv']) {
+    assert.equal((await claim({ Origin: origin })).status, 403, origin);
+  }
+  assert.equal(exchange.mock.callCount(), 0);
+  assert.equal(store.getState().claimed, false);
+
+  assert.equal((await claim({ Origin: 'https://app.plex.tv' })).status, 200);
+  assert.equal(store.getState().claimed, true);
+  registrar.unclaim();
+  assert.equal((await claim({ Origin: `http://127.0.0.1:${port}` })).status, 200);
+  registrar.unclaim();
+  assert.equal((await claim({})).status, 200);
+
+  // Claimed: a shared user may use the server but not this.
+  deps.config.jellyfinUsername = 'family';
+  t.mock.method(registrar.serverClient, 'getUser', async () => ({ id: 8, username: 'friend', email: '' }));
+  const account = (token: string) =>
+    localRequest(port, '/myplex/claim', { method: 'POST', headers: { 'X-Plex-Token': token } });
+  assert.equal((await account('unknown-token')).status, 401);
+  store.updateState({ sharedTokens: ['shared-token'] });
+  assert.equal((await account('shared-token')).status, 403);
+  assert.equal((await account('token-for-claim-web')).status, 200);
 });
 
 /** Sends bytes exactly as given and returns everything received until the server closes the connection. */

@@ -18,7 +18,7 @@ export async function handleTimeline(
 
   if (ratingKey) {
     const jfId = deps.store.getJellyfinId(ratingKey);
-    if (jfId) {
+    if (jfId && (await deps.jellyfin.canAccess(jfId))) {
       const positionTicks = msToTicks(timeMs);
       if (state === 'stopped') {
         deps.activeSessions.delete(sessionKey);
@@ -65,19 +65,24 @@ export async function handleScrobble(
     return;
   }
   const jfId = deps.store.getJellyfinId(key);
-  if (jfId) {
+  if (jfId && (await deps.jellyfin.canAccess(jfId))) {
     await deps.jellyfin.markPlayed(jfId, played).catch(() => {});
   }
   sendEmptyOk(req, res);
 }
 
-export function handlePartSelect(
+export async function handlePartSelect(
   req: IncomingMessage,
   res: ServerResponse,
   ctx: PlexRequestContext,
   deps: PlexDeps,
   partId: string,
-): void {
+): Promise<void> {
+  const jfId = deps.store.getJellyfinId(partId);
+  if (!jfId || !(await deps.jellyfin.canAccess(jfId))) {
+    sendHttpError(res, 404, 'Part not found');
+    return;
+  }
   const rawAudio = ctx.url.searchParams.get('audioStreamID');
   const rawSub = ctx.url.searchParams.get('subtitleStreamID');
   const patch: { audioStreamIndex?: number; subtitleStreamIndex?: number } = {};

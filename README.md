@@ -15,6 +15,7 @@ The project is written in **Node.js 22 + TypeScript** with **zero third-party np
 - [Playback, STRM and subtitle strategy](#playback-strm-and-subtitle-strategy)
 - [Quick start (Docker Compose)](#quick-start-docker-compose)
 - [PS5 connection and DNS troubleshooting](#ps5-connection-and-dns-troubleshooting)
+- [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user)
 - [Web admin panel](#web-admin-panel)
 - [Environment variables](#environment-variables)
 - [Project layout and local development](#project-layout-and-local-development)
@@ -122,6 +123,21 @@ docker compose up -d --build
 
 ---
 
+## Sharing and the Jellyfin user
+
+Everyone who uses this server acts as **one Jellyfin user**: they see that user's libraries and share its watch history.
+
+- **Recommended**: create a dedicated non-admin user in Jellyfin, give it access to only the libraries you want to serve, and set `JELLYFIN_USERNAME` (or `JELLYFIN_USER_ID`) to it. A warning is logged at start-up if the chosen user is an administrator.
+- **If neither is set**, the first Jellyfin administrator is used, and **only the Plex account that claimed the server is let in**. People you share the server with through Plex are refused. Each of your devices is checked with `plex.tv` the first time and then remembered, so it keeps working when `plex.tv` is unreachable.
+- **If either is set**, people the Plex server is shared with can use it, as that Jellyfin user.
+- A username or ID which matches no Jellyfin user is an error. Another user is never substituted; the service keeps running and tries again on later requests.
+
+> **Upgrading, if you already share the server**: without `JELLYFIN_USERNAME` or `JELLYFIN_USER_ID`, the people you share with stop having access. Set one of them, preferably to a dedicated non-admin user, and restart. Your own devices need `plex.tv` to be reachable the first time they connect after the upgrade.
+
+`ALLOW_UNAUTHENTICATED_LAN=true`, and the period before the server is claimed, let anyone on the LAN in as the mapped user regardless of the above.
+
+---
+
 ## Web admin panel
 
 The panel listens on `http://<host IP>:32401` by default. It is served only on `ADMIN_PORT`, never on the Plex port.
@@ -129,6 +145,8 @@ The panel listens on `http://<host IP>:32401` by default. It is served only on `
 **The admin API always requires a token.** Set `ADMIN_TOKEN`, or leave it empty to have a random one generated in `DATA_DIR/admin-token` (readable by its owner only) and reused on later starts. To replace a generated token, delete that file and restart. Scripts send it as `Authorization: Bearer <token>` or `X-Admin-Token: <token>`; `POST` requests must also send `Content-Type: application/json`, and cross-origin requests are refused. If you use a reverse proxy, it must pass the original `Host` header through. The panel itself is plain HTTP, so do not expose it to the internet.
 
 **Transcode segment URLs work without a Plex token**, because some native players omit it on segment requests. Instead, each URL carries a random per-session token, and Jellyfin HLS URLs are also signed, so only the exact URLs handed out in a playlist can be fetched (`GET` and `HEAD` only). They stop working after 30 minutes of inactivity, after which playback has to be started again. Treat them as secrets: at `debug` log level they appear in the log.
+
+Claiming through the Plex port (`POST /myplex/claim`) is refused for requests from other websites (any `Origin` other than the server's own or `https://app.plex.tv`), and once claimed only the owner may call it.
 
 A claimed server cannot be claimed again. To move it to another Plex account, use **Unclaim server** in the panel, then claim it as before. Until it has been claimed again, devices on the LAN can use the server without a Plex token, just as before the first claim.
 
@@ -147,8 +165,8 @@ It covers all day-to-day administration:
 | --- | --- | --- |
 | `JELLYFIN_URL` | **Required** | Jellyfin server address, e.g. `http://192.168.1.100:8096` |
 | `JELLYFIN_API_KEY` | **Required** | API key created in the Jellyfin dashboard |
-| `JELLYFIN_USER_ID` | First administrator | UUID of the Jellyfin user to map (playback history syncs to this user) |
-| `JELLYFIN_USERNAME` | First administrator | Username of the Jellyfin user to map (used when `JELLYFIN_USER_ID` is not set) |
+| `JELLYFIN_USER_ID` | First administrator, owner only | UUID of the Jellyfin user to map (playback history syncs to this user). See [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user) |
+| `JELLYFIN_USERNAME` | First administrator, owner only | Username of the Jellyfin user to map (used when `JELLYFIN_USER_ID` is not set). Required, or `JELLYFIN_USER_ID`, to share the server |
 | `PLEX_SERVER_NAME` | `Jellyfin2Plex` | Server name shown in Plex clients |
 | `PLEX_PORT` | `32400` | Plex protocol port (serves both HTTP and HTTPS) |
 | `ADMIN_PORT` | `32401` | Standalone admin panel HTTP port; set to `0` to disable the panel |

@@ -174,7 +174,7 @@ export async function handleMetadataRelated(
 ): Promise<void> {
   const exposeEmbeddedSubtitleKeys = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName) !== 'native';
   const jfId = deps.store.getJellyfinId(key);
-  if (!jfId) {
+  if (!jfId || !(await deps.jellyfin.canAccess(jfId))) {
     sendPlex(req, res, { size: 0, identifier: PLEX_LIBRARY_IDENTIFIER });
     return;
   }
@@ -245,7 +245,7 @@ export async function handleMetadataImage(
   maxHeight?: number,
 ): Promise<void> {
   const jfId = deps.store.getJellyfinId(key);
-  if (!jfId) {
+  if (!jfId || !(await deps.jellyfin.canAccess(jfId))) {
     sendHttpError(res, 404);
     return;
   }
@@ -303,6 +303,8 @@ export async function handlePhotoTranscode(
   }
   const secMatch = parsedPath.match(/\/library\/sections\/(\d+)\/(thumb|art)/i);
   if (secMatch) {
+    // Drops sections persisted while another Jellyfin user was mapped.
+    await deps.jellyfin.refreshSections(false);
     const sec = deps.store.getSectionById(secMatch[1]);
     if (sec) {
       const sample = await deps.jellyfin.getSectionItems(sec, { limit: 1 });

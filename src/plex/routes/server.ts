@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { VirtualSection } from '../../store.js';
-import type { PlexRequestContext } from '../auth.js';
+import { isSameOrigin } from '../../net/origin.js';
+import { isOwnerToken, type PlexRequestContext } from '../auth.js';
 import { sendHttpError, sendPlex, type MediaContainer, type PlexNode } from '../serializer.js';
 import {
   CLIENT_PROFILE_NAMES,
@@ -257,6 +258,17 @@ export async function handleMyPlexClaim(
   ctx: PlexRequestContext,
   deps: PlexDeps,
 ): Promise<void> {
+  // CORS reflects any Origin, and every LAN request is trusted before the first claim, so without this
+  // any website open in a LAN browser could claim the server for its author.
+  if (req.headers.origin !== 'https://app.plex.tv' && !isSameOrigin(req)) {
+    sendHttpError(res, 403, 'Cross-origin request refused');
+    return;
+  }
+  const st = deps.store.getState();
+  if (st.claimed && st.plexToken && !(await isOwnerToken(ctx.token, deps))) {
+    sendHttpError(res, 403, 'Only the server owner may do this');
+    return;
+  }
   const token = (ctx.url.searchParams.get('token') ?? '').trim();
   if (token) {
     try {

@@ -1623,7 +1623,7 @@ export async function handleStreamSubtitle(
     return;
   }
   const jfId = deps.store.getJellyfinId(parsed.ratingKey);
-  if (!jfId) {
+  if (!jfId || !(await deps.jellyfin.canAccess(jfId))) {
     sendHttpError(res, 404, 'Item not found');
     return;
   }

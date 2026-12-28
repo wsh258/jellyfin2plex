@@ -233,6 +233,7 @@ export class PlexRegistrar {
       ownerTitle: undefined,
       ownerThumb: undefined,
       sharedTokens: [],
+      ownerTokens: [],
     });
     resetAuthCaches();
     this.publishedUris = [];

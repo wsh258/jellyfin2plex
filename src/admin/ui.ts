@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
 import { createLogger } from '../logger.js';
+import { isSameOrigin } from '../net/origin.js';
 import { answerFailure, BadRequestError, parseRequestUrl } from '../net/requestTarget.js';
 import { isFfmpegAvailable } from '../plex/playback/dashManager.js';
 import { clearStrmProbeCache, getStrmProbeCacheCount } from '../plex/playback/strmProbe.js';
@@ -66,19 +67,6 @@ function checkAdminAuth(req: IncomingMessage, adminToken: string): boolean {
   if (auth.startsWith('Bearer ') && tokensMatch(auth.slice(7).trim(), adminToken)) return true;
   const header = req.headers['x-admin-token'];
   return typeof header === 'string' && tokensMatch(header, adminToken);
-}
-
-/** True when the request carries no Origin header, or one naming the same host as the Host header. */
-function isSameOrigin(req: IncomingMessage): boolean {
-  const origin = req.headers.origin;
-  if (origin === undefined) return true;
-  try {
-    const from = new URL(origin);
-    // Parsed with the Origin's scheme so that default ports and letter case normalise alike.
-    return from.host === new URL(`${from.protocol}//${req.headers.host ?? ''}`).host;
-  } catch {
-    return false;
-  }
 }
 
 function isJsonContentType(req: IncomingMessage): boolean {
