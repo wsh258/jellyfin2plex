@@ -4,6 +4,7 @@ import { isPrivateIp, type AppConfig } from '../config.js';
 import { createLogger } from '../logger.js';
 import { mayTrustLanAddress } from '../net/origin.js';
 import { parseRequestUrl } from '../net/requestTarget.js';
+import { AddressBuckets, refill, type Bucket } from '../net/tokenBucket.js';
 import { PlexTvError, type PlexTvClient } from '../plextv/client.js';
 import type { PersistentState, Store } from '../store.js';
 import type { PlexDeps } from './types.js';
@@ -28,16 +29,11 @@ const ALL_LOOKUPS = { burst: 60, refillMs: 1000 };
 const LIMITED_ADDRESSES_MAX = 1000;
 const LIMIT_WARN_INTERVAL_MS = 10 * 60 * 1000;
 
-interface Bucket {
-  left: number;
-  at: number;
-}
-
 const negativeTokenCache = new Map<string, number>();
 const inFlightTokenChecks = new Map<string, Promise<boolean>>();
 let lastDynamicSyncAt = 0;
 let lastRefusalWarnAt = 0;
-const addressBuckets = new Map<string, Bucket>();
+const addressBuckets = new AddressBuckets(ADDRESS_LOOKUPS, LIMITED_ADDRESSES_MAX);
 let globalBucket: Bucket | undefined;
 let lastLimitWarnAt = 0;
 
@@ -52,16 +48,10 @@ export function resetAuthCaches(): void {
   lastLimitWarnAt = 0;
 }
 
-function refill(bucket: Bucket | undefined, limit: { burst: number; refillMs: number }, now: number): Bucket {
-  if (!bucket) return { left: limit.burst, at: now };
-  const gained = Math.max(0, now - bucket.at) / limit.refillMs;
-  return { left: Math.min(limit.burst, bucket.left + gained), at: now };
-}
-
 /** Accounts for one plex.tv lookup of an unknown token, or says that it may not be made yet. */
 function takeLookupBudget(address: string): boolean {
   const now = Date.now();
-  const own = refill(addressBuckets.get(address), ADDRESS_LOOKUPS, now);
+  const own = addressBuckets.get(address, now);
   const all = refill(globalBucket, ALL_LOOKUPS, now);
   const allowed = own.left >= 1 && all.left >= 1;
   if (allowed) {
@@ -69,10 +59,7 @@ function takeLookupBudget(address: string): boolean {
     all.left -= 1;
   }
   globalBucket = all;
-  // Re-inserted, so that the first entry is the address which has been quiet for longest.
-  addressBuckets.delete(address);
   addressBuckets.set(address, own);
-  if (addressBuckets.size > LIMITED_ADDRESSES_MAX) addressBuckets.delete(addressBuckets.keys().next().value!);
 
   if (!allowed && now - lastLimitWarnAt >= LIMIT_WARN_INTERVAL_MS) {
     lastLimitWarnAt = now;

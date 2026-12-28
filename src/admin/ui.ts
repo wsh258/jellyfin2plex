@@ -4,6 +4,7 @@ import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http
 import { createLogger, redactText } from '../logger.js';
 import { isSameOrigin } from '../net/origin.js';
 import { answerFailure, BadRequestError, parseRequestUrl } from '../net/requestTarget.js';
+import { AddressBuckets } from '../net/tokenBucket.js';
 import { isFfmpegAvailable } from '../plex/playback/dashManager.js';
 import { clearStrmProbeCache, getStrmProbeCacheCount } from '../plex/playback/strmProbe.js';
 import type { PlexDeps } from '../plex/types.js';
@@ -64,12 +65,37 @@ function tokensMatch(presented: string, expected: string): boolean {
   return crypto.timingSafeEqual(digest(presented), digest(expected));
 }
 
-function checkAdminAuth(req: IncomingMessage, adminToken: string): boolean {
-  if (!adminToken) return false;
+// Slows token guessing: each wrong token costs one, and requests without one or with the right one nothing.
+const ADMIN_FAILURES = { burst: 10, refillMs: 6000 };
+const FAILING_ADDRESSES_MAX = 1000;
+const adminFailures = new WeakMap<AdminContext, AddressBuckets>();
+
+type AdminAuth = { status: 200 } | { status: 401 } | { status: 429; retryAfterSec: number };
+
+function checkAdminAuth(req: IncomingMessage, ctx: AdminContext): AdminAuth {
   const auth = req.headers.authorization ?? '';
-  if (auth.startsWith('Bearer ') && tokensMatch(auth.slice(7).trim(), adminToken)) return true;
   const header = req.headers['x-admin-token'];
-  return typeof header === 'string' && tokensMatch(header, adminToken);
+  const presented = [
+    auth.startsWith('Bearer ') ? auth.slice(7).trim() : '',
+    typeof header === 'string' ? header : '',
+  ].filter(Boolean);
+  if (!ctx.adminToken || presented.length === 0) return { status: 401 };
+
+  let failures = adminFailures.get(ctx);
+  if (!failures) {
+    failures = new AddressBuckets(ADMIN_FAILURES, FAILING_ADDRESSES_MAX);
+    adminFailures.set(ctx, failures);
+  }
+  const address = req.socket.remoteAddress ?? '';
+  const bucket = failures.get(address, Date.now());
+  // Not compared at all once empty, so that a guess made now tells nothing.
+  if (bucket.left < 1) {
+    return { status: 429, retryAfterSec: Math.ceil(((1 - bucket.left) * ADMIN_FAILURES.refillMs) / 1000) };
+  }
+  if (presented.some((token) => tokensMatch(token, ctx.adminToken))) return { status: 200 };
+  bucket.left -= 1;
+  failures.set(address, bucket);
+  return { status: 401 };
 }
 
 function isJsonContentType(req: IncomingMessage): boolean {
@@ -274,6 +300,11 @@ async function loadStatus() {
       return;
     }
     const d = await res.json();
+    if (res.status === 429) {
+      document.getElementById('tokenBox').style.display = 'block';
+      document.getElementById('claimBadge').className = 'badge warn';
+      document.getElementById('claimBadge').textContent = 'Try again later';
+    }
     if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
     document.getElementById('tokenBox').style.display = 'none';
     document.getElementById('btnUnclaim').style.display = d.plex.claimed ? '' : 'none';
@@ -493,7 +524,15 @@ export async function handleAdminRequest(
     return false;
   }
 
-  if (!checkAdminAuth(req, ctx.adminToken)) {
+  const auth = checkAdminAuth(req, ctx);
+  if (auth.status === 429) {
+    res.setHeader('Retry-After', auth.retryAfterSec);
+    sendJson(res, 429, {
+      error: `Too many wrong admin tokens from your address. Try again in ${auth.retryAfterSec} seconds.`,
+    });
+    return true;
+  }
+  if (auth.status === 401) {
     sendJson(res, 401, { error: 'Unauthorized' });
     return true;
   }

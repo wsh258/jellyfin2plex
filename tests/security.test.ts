@@ -76,11 +76,18 @@ async function listenOnLoopback(t: TestContext, handler: http.RequestListener): 
 function localRequest(
   port: number,
   requestPath: string,
-  options: { method?: string; headers?: Record<string, string> } = {},
+  options: { method?: string; headers?: Record<string, string>; localAddress?: string } = {},
 ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { host: '127.0.0.1', port, path: requestPath, method: options.method ?? 'GET', headers: options.headers },
+      {
+        host: '127.0.0.1',
+        port,
+        path: requestPath,
+        method: options.method ?? 'GET',
+        headers: options.headers,
+        localAddress: options.localAddress,
+      },
       (res) => {
         let body = '';
         res.on('data', (c) => (body += c));
@@ -714,4 +721,33 @@ test('the admin page is locked down and its buttons work without inline handlers
     '/api/strm/clear-cache',
     '/api/unclaim',
   ]);
+});
+
+test('wrong admin tokens are rationed for each address', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const { deps } = makeFixture(t);
+  // An unknown action, so that a request which gets past authentication is answered 404.
+  const port = await listenOnLoopback(t, adminHandler(deps));
+  const attempt = (headers: Record<string, string>, localAddress?: string) =>
+    localRequest(port, '/api/nothing', { headers, localAddress });
+  const right = { 'x-admin-token': 'admin-secret' };
+  const wrong = { authorization: 'Bearer guess' };
+
+  for (let i = 0; i < 30; i++) {
+    assert.equal((await attempt({})).status, 401);
+    assert.equal((await attempt(right)).status, 404);
+  }
+  for (let i = 0; i < 10; i++) assert.equal((await attempt(wrong)).status, 401, `guess ${i}`);
+  for (const headers of [wrong, right]) {
+    const res = await attempt(headers);
+    assert.equal(res.status, 429);
+    assert.equal(res.headers['retry-after'], '6');
+  }
+  assert.equal((await attempt({})).status, 401);
+  assert.equal((await attempt(right, '127.0.0.2')).status, 404, 'other addresses are unaffected');
+
+  t.mock.timers.tick(6000);
+  assert.equal((await attempt(right)).status, 404);
+  assert.equal((await attempt(wrong)).status, 401);
+  assert.equal((await attempt(wrong)).status, 429);
 });
