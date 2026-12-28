@@ -99,13 +99,13 @@ docker compose up -d --build
 
 4. Open the admin panel and **claim the server with your Plex account** (required for PS5):
    - In a browser, go to `http://<host IP>:32401` (or `http://<host IP>:32400/jellyfin2plex`);
-   - Click **「通过 Plex 账号一键登录认领 (OAuth PIN)」** (one-click claim with your Plex account), then sign in and authorise on the `app.plex.tv` page that opens;
+   - Click the **one-click Plex account claim (OAuth PIN)** button (the first button in the claim card), then sign in and authorise on the `app.plex.tv` page that opens;
    - Alternatively, get a `claim-xxxx` code from `https://plex.tv/claim` (valid for 4 minutes), then either enter it in the admin panel or set it as `PLEX_CLAIM` in `.env` and restart.
 
 5. Wait about 15–30 seconds, then confirm in the admin panel that all three of these are green / ready:
    - **Claimed** (shows your Plex username)
-   - **PubSub online** (`已连接`, connected)
-   - **plex.direct certificate** (`已就绪 (*.xxxx.plex.direct)`, ready)
+   - **PubSub online** (shows as connected)
+   - **plex.direct certificate** (shows as ready, followed by `*.xxxx.plex.direct`)
 
 ---
 
@@ -123,7 +123,7 @@ docker compose up -d --build
 
 ## Web admin panel (Chinese)
 
-The panel's interface is in Chinese. It listens on `http://<host IP>:32401` by default (and is also mounted at `http://<host IP>:32400/jellyfin2plex`; if `ADMIN_TOKEN` is set, actions require the admin password). It covers all day-to-day administration:
+The panel's interface is in Chinese; this README gives button and status names in English. It listens on `http://<host IP>:32401` by default (and is also mounted at `http://<host IP>:32400/jellyfin2plex`; if `ADMIN_TOKEN` is set, actions require the admin password). It covers all day-to-day administration:
 
 - **Plex claim and connection status**: one-click OAuth PIN claim, manual `claim-` claim, republishing the LAN connection, manually requesting or refreshing the `*.plex.direct` certificate, and viewing the PubSub heartbeat and GDM status.
 - **Source server and library management**: view the Jellyfin server version and currently bound user, and refresh all Jellyfin library sections with one click.
