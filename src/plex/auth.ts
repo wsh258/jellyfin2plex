@@ -51,6 +51,7 @@ type OwnerVerdict = 'owner' | 'other' | 'unverified';
 
 /** Asks plex.tv whose token this is, and remembers it if it is the owner's. */
 async function verifyOwnerToken(token: string, deps: PlexDeps): Promise<OwnerVerdict> {
+  if (!deps.config.enablePlexTv) return 'unverified';
   try {
     const user = await deps.registrar.serverClient.getUser(token);
     // Read after waiting: the server may have been unclaimed meanwhile.
@@ -75,9 +76,15 @@ export async function isOwnerToken(token: string, deps: PlexDeps): Promise<boole
   return (await verifyOwnerToken(token, deps)) === 'owner';
 }
 
-function warnOwnerOnly(verdict: OwnerVerdict): void {
+function warnOwnerOnly(verdict: OwnerVerdict | 'disabled'): void {
   if (Date.now() - lastRefusalWarnAt < REFUSAL_WARN_INTERVAL_MS) return;
   lastRefusalWarnAt = Date.now();
+  if (verdict === 'disabled') {
+    log.warn(
+      'Refused an unknown Plex token: plex.tv is disabled (ENABLE_PLEX_TV=false), so only tokens already stored on this server are accepted. To accept new devices, set ENABLE_PLEX_TV=true.',
+    );
+    return;
+  }
   const reason =
     verdict === 'other'
       ? 'Refused a Plex token that does not belong to the server owner'
@@ -191,6 +198,10 @@ export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDep
   if (isStoredToken(ctx.token, st, deps.config)) {
     ctx.authenticated = true;
     return true;
+  }
+  if (!deps.config.enablePlexTv) {
+    if (!isSharingAllowed(deps.config)) warnOwnerOnly('disabled');
+    return false;
   }
 
   const now = Date.now();

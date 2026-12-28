@@ -17,6 +17,8 @@ The project is written in **Node.js 22 + TypeScript** with **zero third-party np
 - [PS5 connection and DNS troubleshooting](#ps5-connection-and-dns-troubleshooting)
 - [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user)
 - [Web admin panel](#web-admin-panel)
+- [Turning plex.tv off](#turning-plextv-off)
+- [What is sent to plex.tv](#what-is-sent-to-plextv)
 - [Environment variables](#environment-variables)
 - [Project layout and local development](#project-layout-and-local-development)
 - [License](#license)
@@ -163,6 +165,34 @@ It covers all day-to-day administration:
 
 ---
 
+## Turning plex.tv off
+
+With `ENABLE_PLEX_TV=false` this service makes no request to `plex.tv` or Plex PubSub. It does not control what Plex apps send to Plex themselves, and it does not remove what was already registered with your account.
+
+- **Tokens** are checked only against those stored here: the server's own, the owner devices verified earlier and, if `JELLYFIN_USERNAME` or `JELLYFIN_USER_ID` is set, the access list as last synced. New devices are refused. The stored access list no longer changes, so **someone you have since stopped sharing with keeps access** until you unclaim the server or turn `plex.tv` back on.
+- **Claiming** (OAuth login, claim code, `PLEX_CLAIM` and `POST /myplex/claim`), republishing and certificate requests are unavailable. The panel disables these buttons and the API answers HTTP 409. **Unclaim server** still works.
+- **The stored `*.plex.direct` certificate** is still used, but is not renewed, so it eventually expires.
+- **A server which was never claimed** serves the LAN as before.
+
+---
+
+## What is sent to plex.tv
+
+This applies when `ENABLE_PLEX_TV` is `true` (the default). Nothing is sent on a schedule until the server is claimed. As with any connection, Plex also sees your public IP address.
+
+**Every HTTPS API request** carries identifying headers: product (`Plex Media Server`), the emulated server version, the machine identifier, the server name, `Linux` as device and platform, and the CPU architecture. Login requests made by the panel instead send `Jellyfin2Plex` `1.0.0`, a separate random client identifier, the server name followed by `Setup`, `Web`, and the operating system. The PubSub stream sends only the product and machine identifier headers.
+
+| What | Data | When |
+| --- | --- | --- |
+| Claiming | The claim code, then the new server token to look up the owner's account. With OAuth login, a PIN is created and checked, and your account token is used to fetch a claim code | When you claim. The PIN is checked every 2 seconds for up to 5 minutes |
+| Publishing | Server token, machine identifier, LAN addresses and port, server name, version, and each library's number, name, type and UUID | On claiming, at start-up, every 30 minutes, after a new certificate, and on **Republish connection** |
+| Access list | Server token and machine identifier, to fetch the tokens allowed to use the server | On claiming, at start-up, every 30 minutes, when PubSub reports a sharing change and, if sharing is enabled, when an unknown token arrives (at most every 15 seconds) |
+| Token checks | **The token presented by a client**, sent to `servers.plex.tv` to ask whose it is. This includes invalid tokens sent by anyone who can reach the server | When a claimed server receives a token it has not stored. A refusal is remembered for 60 seconds (5 if `plex.tv` could not answer). Verified owner devices are stored and not asked about again. `POST /myplex/claim` checks again on each call |
+| Certificate | Server token, machine identifier and a signing request for `*.<hash>.plex.direct` containing the public key. **The private key never leaves the server** | On claiming, then when the certificate is missing or has under 30 days left (checked at start-up and every 30 minutes, at most one attempt a day), and whenever the panel or Plex asks for one. The result is polled every 3 seconds for up to 90 seconds |
+| PubSub connection | Server token, to fetch the list of PubSub hosts; then a connection to one of them with the owner's account number, the machine identifier and the server token | Kept open while claimed; reconnects after between 5 seconds and 5 minutes |
+
+---
+
 ## Environment variables
 
 | Variable | Default | Description |
@@ -181,7 +211,7 @@ It covers all day-to-day administration:
 | `TRANSCODE_DIR` | `jellyfin2plex-transcode` in the system temp directory | Temporary directory for FFmpeg segments and remux cache (cleaned up automatically when playback ends or on idle timeout) |
 | `STRM_MODE` | `jellyfin` | Connection mode for `.strm` remote files: `jellyfin` / `proxy` / `redirect`. `redirect` reveals the URL, credentials included, to every client that can play the item |
 | `ASS_SUBTITLE_MODE` | `sidecar` | ASS/SSA subtitle handling: `sidecar` (convert to external SRT without burn-in, recommended) / `burn` (server-side burn-in) |
-| `ENABLE_PLEX_TV` | `true` | Enable `plex.tv` registration, PubSub online presence and `plex.direct` certificate requests |
+| `ENABLE_PLEX_TV` | `true` | Allow this service to contact `plex.tv` and Plex PubSub. See [Turning plex.tv off](#turning-plextv-off) |
 | `ENABLE_GDM` | `true` | Enable GDM LAN broadcast auto-discovery on UDP `32414` |
 | `ALLOW_UNAUTHENTICATED_LAN` | `false` | Allow access from the LAN without a Plex token (recommended for local debugging only; keep `false` for PS5 use) |
 | `ADMIN_TOKEN` | Empty | Admin panel token (if empty, a random one is generated and saved to `DATA_DIR/admin-token`) |

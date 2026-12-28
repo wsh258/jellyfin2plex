@@ -6,8 +6,9 @@ import { answerFailure, BadRequestError, parseRequestUrl } from '../net/requestT
 import { isFfmpegAvailable } from '../plex/playback/dashManager.js';
 import { clearStrmProbeCache, getStrmProbeCacheCount } from '../plex/playback/strmProbe.js';
 import type { PlexDeps } from '../plex/types.js';
+import { PlexTvDisabledError } from '../plextv/client.js';
 import type { GdmResponder } from '../plextv/gdm.js';
-import { ClaimRefusedError } from '../plextv/registrar.js';
+import { ClaimRefusedError, NotClaimedError } from '../plextv/registrar.js';
 
 const log = createLogger('admin');
 
@@ -165,8 +166,8 @@ function buildHtml(): string {
     </p>
     <div class="row">
       <button id="btnOauth" onclick="startPin()">Claim with Plex login (OAuth PIN)</button>
-      <button class="secondary" onclick="postAction('publish')">Republish connection</button>
-      <button class="secondary" onclick="postAction('refresh-cert')">Request/renew plex.direct certificate</button>
+      <button id="btnPublish" class="secondary" onclick="postAction('publish')">Republish connection</button>
+      <button id="btnCert" class="secondary" onclick="postAction('refresh-cert')">Request/renew plex.direct certificate</button>
       <button id="btnUnclaim" class="secondary" style="display:none;" onclick="unclaim()">Unclaim server</button>
     </div>
     <div id="pinBox" class="msg" style="display:none;"></div>
@@ -274,15 +275,18 @@ async function loadStatus() {
     if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
     document.getElementById('tokenBox').style.display = 'none';
     document.getElementById('btnUnclaim').style.display = d.plex.claimed ? '' : 'none';
-    document.getElementById('btnOauth').disabled = d.plex.claimed;
-    document.getElementById('btnClaim').disabled = d.plex.claimed;
+    const plexTvOff = !d.plex.enabled;
+    document.getElementById('btnOauth').disabled = plexTvOff || d.plex.claimed;
+    document.getElementById('btnClaim').disabled = plexTvOff || d.plex.claimed;
+    document.getElementById('btnPublish').disabled = plexTvOff;
+    document.getElementById('btnCert').disabled = plexTvOff;
     const badge = document.getElementById('claimBadge');
-    if (d.plex.claimed) {
+    if (plexTvOff) {
+      badge.className = 'badge warn';
+      badge.textContent = (d.plex.claimed ? 'Claimed: ' + (d.plex.ownerUsername || 'OK') + ', ' : '') + 'plex.tv disabled';
+    } else if (d.plex.claimed) {
       badge.className = 'badge ok';
       badge.textContent = 'Claimed: ' + (d.plex.ownerUsername || 'OK');
-    } else if (!d.plex.enabled) {
-      badge.className = 'badge warn';
-      badge.textContent = 'plex.tv disabled';
     } else {
       badge.className = 'badge warn';
       badge.textContent = 'Not claimed';
@@ -293,6 +297,7 @@ async function loadStatus() {
       kv('Machine ID', d.plex.machineIdentifier.slice(0, 16) + '...'),
       kv('Listening port', d.plexPort + ' (HTTP+HTTPS)'),
       kv('LAN IP', (d.plex.lanAddresses || []).join(', ') || '-'),
+      kv('plex.tv', plexTvOff ? 'Disabled (ENABLE_PLEX_TV is off)' : 'Enabled'),
       kv('PubSub online', d.plex.presence.connected ? 'Connected (' + (d.plex.presence.host || '') + ')' : 'Not connected' + (d.plex.presence.lastError ? ' - ' + d.plex.presence.lastError : '')),
       kv('plex.direct certificate', d.plex.certReady ? 'Ready (' + (d.plex.certSubject || '') + ')' : (d.plex.lastCsrError || 'Not requested')),
       kv('GDM LAN discovery', d.gdmActive ? 'Running (UDP 32414)' : 'Disabled'),
@@ -525,7 +530,7 @@ export async function handleAdminRequest(
     }
 
     if (subPath === '/api/publish' && req.method === 'POST') {
-      await ctx.deps.registrar.publishNow();
+      await ctx.deps.registrar.republish();
       sendJson(res, 200, { ok: true, message: 'Connection details republished to plex.tv' });
       return true;
     }
@@ -568,7 +573,9 @@ export async function handleAdminRequest(
     sendJson(res, 404, { error: 'Not found' });
     return true;
   } catch (err) {
-    const status = err instanceof ClaimRefusedError ? 409 : 500;
+    const refused =
+      err instanceof ClaimRefusedError || err instanceof NotClaimedError || err instanceof PlexTvDisabledError;
+    const status = refused ? 409 : 500;
     sendJson(res, status, { error: redactText(err instanceof Error ? err.message : String(err)) });
     return true;
   }

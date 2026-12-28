@@ -3,7 +3,13 @@ import { createLogger, redactText } from '../logger.js';
 import { resetAuthCaches } from '../plex/auth.js';
 import type { Store } from '../store.js';
 import { CertManager } from './cert.js';
-import { buildAppIdentity, buildServerIdentity, PlexTvClient, type PlexPin } from './client.js';
+import {
+  buildAppIdentity,
+  buildServerIdentity,
+  PlexTvClient,
+  PlexTvDisabledError,
+  type PlexPin,
+} from './client.js';
 import { PubsubPresence, type PubsubStatus } from './pubsub.js';
 
 const log = createLogger('registrar');
@@ -54,6 +60,13 @@ export class ClaimRefusedError extends Error {
   }
 }
 
+export class NotClaimedError extends Error {
+  constructor(message = 'The server has not been claimed with a Plex account yet') {
+    super(message);
+    this.name = 'NotClaimedError';
+  }
+}
+
 export class PlexRegistrar {
   private readonly config: AppConfig;
   private readonly store: Store;
@@ -77,11 +90,14 @@ export class PlexRegistrar {
     this.store = options.store;
     const st = this.store.getState();
 
+    const isEnabled = () => this.config.enablePlexTv;
     this.serverClient = new PlexTvClient(
       buildServerIdentity(st.machineIdentifier, this.config.plexServerName, this.config.serverVersion),
+      isEnabled,
     );
     this.appClient = new PlexTvClient(
       buildAppIdentity(st.clientIdentifier, this.config.plexServerName),
+      isEnabled,
     );
 
     this.certManager = new CertManager({
@@ -96,6 +112,7 @@ export class PlexRegistrar {
 
     this.presence = new PubsubPresence({
       client: this.serverClient,
+      isEnabled,
       getCredentials: () => {
         const cur = this.store.getState();
         return {
@@ -199,6 +216,11 @@ export class PlexRegistrar {
     this.presence.stop();
   }
 
+  /** Stops an action which needs plex.tv before it does anything. */
+  private assertEnabled(): void {
+    if (!this.config.enablePlexTv) throw new PlexTvDisabledError();
+  }
+
   private isClaimed(): boolean {
     const st = this.store.getState();
     return Boolean(st.claimed && st.plexToken);
@@ -243,6 +265,7 @@ export class PlexRegistrar {
   }
 
   private async claim(claimToken: string, generation: number): Promise<void> {
+    this.assertEnabled();
     this.assertClaimable(generation);
     const clean = claimToken.trim();
     if (!clean.startsWith('claim-')) {
@@ -269,6 +292,7 @@ export class PlexRegistrar {
   }
 
   async startPinClaim(): Promise<PendingPinSession> {
+    this.assertEnabled();
     const generation = this.claimGeneration;
     this.assertClaimable(generation);
     const pin: PlexPin = await this.appClient.createPin();
@@ -346,6 +370,13 @@ export class PlexRegistrar {
     }
   }
 
+  /** Publishing on request: unlike publishNow(), says so when nothing can be published. */
+  async republish(): Promise<void> {
+    this.assertEnabled();
+    if (!this.isClaimed()) throw new NotClaimedError();
+    await this.publishNow();
+  }
+
   async publishNow(): Promise<void> {
     const st = this.store.getState();
     if (!this.config.enablePlexTv || !st.claimed || !st.plexToken) return;
@@ -413,6 +444,7 @@ export class PlexRegistrar {
   }
 
   async refreshCertificate(force = true): Promise<boolean> {
+    this.assertEnabled();
     const st = this.store.getState();
     if (!st.claimed || !st.plexToken) {
       throw new Error('The server has not been claimed with a Plex account yet');

@@ -1,7 +1,7 @@
 import https from 'node:https';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { createLogger, redactText } from '../logger.js';
-import type { PlexTvClient } from './client.js';
+import { PlexTvDisabledError, type PlexTvClient } from './client.js';
 
 const log = createLogger('plextv-pubsub');
 
@@ -20,6 +20,8 @@ export interface PubsubStatus {
 
 export interface PubsubOptions {
   client: PlexTvClient;
+  /** False while ENABLE_PLEX_TV is off: no connection may then be made. */
+  isEnabled: () => boolean;
   getCredentials: () => { ownerId?: number; machineId: string; token?: string; ok: boolean };
   onCommand?: (command: string, raw: string) => void;
 }
@@ -53,7 +55,7 @@ export class PubsubPresence {
   }
 
   start(): void {
-    if (!this.stopped) return;
+    if (!this.stopped || !this.options.isEnabled()) return;
     this.stopped = false;
     this.backoffMs = MIN_BACKOFF_MS;
     this.scheduleConnect(100);
@@ -103,6 +105,10 @@ export class PubsubPresence {
     this.idleTimer.unref?.();
   }
 
+  private assertEnabled(): void {
+    if (!this.options.isEnabled()) throw new PlexTvDisabledError();
+  }
+
   private async connectOnce(): Promise<void> {
     if (this.stopped) return;
     const epoch = this.epoch;
@@ -114,14 +120,21 @@ export class PubsubPresence {
     }
 
     try {
+      this.assertEnabled();
       if (this.hosts.length === 0) {
         const hosts = await this.options.client.getPubsubServers(creds.token);
         if (epoch !== this.epoch) return;
         this.hosts = hosts;
         this.hostIndex = 0;
       }
+      // Last check before the stream below is opened.
+      this.assertEnabled();
     } catch (err) {
       if (epoch !== this.epoch) return;
+      if (err instanceof PlexTvDisabledError) {
+        this.status = { connected: false };
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.status = { connected: false, lastError: redactText(msg) };
       log.warn('Failed to list pubsub servers', { err: msg });

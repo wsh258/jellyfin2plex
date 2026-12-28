@@ -12,6 +12,7 @@ import {
   TRANSCODER_VIDEO_RESOLUTIONS,
   type PlexDeps,
 } from '../types.js';
+import { PlexTvDisabledError } from '../../plextv/client.js';
 
 const ROOT_DIRECTORIES = [
   'actions',
@@ -276,7 +277,7 @@ export async function handleMyPlexClaim(
       await deps.registrar.claimWithCode(token);
     } catch (err) {
       const msg = redactText(err instanceof Error ? err.message : String(err));
-      sendHttpError(res, 400, msg);
+      sendHttpError(res, err instanceof PlexTvDisabledError ? 409 : 400, msg);
       return;
     }
   }

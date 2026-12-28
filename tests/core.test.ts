@@ -46,7 +46,7 @@ import {
 } from '../src/plex/routes/playback.js';
 import { createPlexHandler } from '../src/plex/router.js';
 import { marshalPlex, sendPlex, setPlexCorsHeaders } from '../src/plex/serializer.js';
-import { parseAccessTokensXml, PlexTvError } from '../src/plextv/client.js';
+import { parseAccessTokensXml, PlexTvDisabledError, PlexTvError } from '../src/plextv/client.js';
 import { generatePlexDirectCsr, generateSelfSignedCert } from '../src/plextv/csr.js';
 import { GdmResponder } from '../src/plextv/gdm.js';
 import { PubsubPresence } from '../src/plextv/pubsub.js';
@@ -997,7 +997,7 @@ test('subtitle profile parsing, format negotiation, MIME types, and VTT cleanup'
 const ADMIN_TEST_TOKEN = 'test-admin-token-0123456789abcdef';
 
 /** A registrar whose plex.tv calls are all stubbed; any other fetch fails the test. */
-function makeClaimFixture(t: TestContext, enablePlexTv = false) {
+function makeClaimFixture(t: TestContext, enablePlexTv = true) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-claim-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   t.mock.method(globalThis, 'fetch', async () => {
@@ -1287,6 +1287,7 @@ test('restarting PubSub presence ignores the dropped connection', async (t) => {
   let token = 'old';
   const presence = new PubsubPresence({
     client: { getPubsubServers: async () => [`${token}.example.test`] } as never,
+    isEnabled: () => true,
     getCredentials: () => ({ ownerId: 1, machineId: 'm', token, ok: true }),
   });
   const connect = async () => {
@@ -2275,4 +2276,191 @@ test('the preferences do not reveal the transcode directory', async (t) => {
   assert.equal(res.status, 200);
   assert.match(res.body, /id="TranscoderTempDirectory"[^>]* value=""/);
   assert.doesNotMatch(res.body, /zqtranscode/);
+});
+
+/**
+ * A claimed server with a stored certificate and a real registrar, on stand-ins for the two ways out
+ * (fetch and https.request) which record every call. Nothing leaves the machine.
+ */
+function makeOutboundFixture(t: TestContext, enablePlexTv: boolean, claimed = true) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-plextv-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  resetAuthCaches();
+  t.after(() => resetAuthCaches());
+  const outbound: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    const url = new URL(input);
+    outbound.push(`${url.host}${url.pathname}`);
+    if (!enablePlexTv) throw new Error('Tests must not contact outside hosts');
+    if (url.pathname === '/api/v2/user') return new Response(JSON.stringify({ id: 7, username: 'owner' }));
+    if (url.pathname === '/services/pubsub/servers') return new Response('<Server host="pubsub.example.test"/>');
+    return new Response('<MediaContainer/>');
+  });
+  t.mock.method(https, 'request', (options: { hostname: string }) => {
+    outbound.push(`${options.hostname} (pubsub)`);
+    return Object.assign(new EventEmitter(), { end() {}, destroy() {} });
+  });
+  const config = loadConfig({
+    JELLYFIN_URL: 'http://127.0.0.1:1',
+    JELLYFIN_API_KEY: 'k',
+    DATA_DIR: tmpDir,
+    ENABLE_PLEX_TV: String(enablePlexTv),
+    ADVERTISE_IP: '192.168.1.2',
+    PLEX_CLAIM: 'claim-from-env',
+  });
+  const store = new Store(tmpDir);
+  const cert = generateSelfSignedCert('stored.example.test');
+  store.saveCert(cert.certPem, cert.keyPem);
+  if (claimed) {
+    store.updateState({
+      claimed: true,
+      plexToken: 'server-token',
+      ownerId: 7,
+      ownerTokens: ['owner-token'],
+      sharedTokens: ['shared-token'],
+    });
+  }
+  const registrar = new PlexRegistrar({ config, store, onCertUpdated: () => {} });
+  t.after(() => registrar.stop());
+  const jellyfin = {
+    getCachedSystemInfo: () => undefined,
+    getResolvedUser: () => ({ id: 'u', name: 'n' }),
+  } as unknown as PlexDeps['jellyfin'];
+  const deps: PlexDeps = { config, store, jellyfin, registrar, activeSessions: new Map() };
+  const check = (token: string, remoteAddress = '203.0.113.5') => {
+    const req = { url: '/library/sections', headers: { 'x-plex-token': token }, socket: { remoteAddress } };
+    return authenticateRequest(buildPlexContext(req as unknown as http.IncomingMessage, config, store), deps);
+  };
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  return { config, store, registrar, deps, outbound, check, settle, cert };
+}
+
+async function listenAdmin(t: TestContext, deps: PlexDeps) {
+  const port = await listenOnLoopback(t, createAdminHandler({ deps, hasRealCert: () => true, adminToken: ADMIN_TEST_TOKEN }));
+  const headers = { 'X-Admin-Token': ADMIN_TEST_TOKEN, 'Content-Type': 'application/json' };
+  return {
+    port,
+    status: () => localRequest(port, '/api/status', { headers }),
+    post: (action: string, body?: string) => localRequest(port, `/api/${action}`, { method: 'POST', headers, body }),
+  };
+}
+
+test('with ENABLE_PLEX_TV=false nothing is sent to plex.tv, at start-up, for tokens or from the admin panel', async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, 'warn', (line: string) => warnings.push(line));
+  const { config, store, registrar, deps, outbound, check, settle, cert } = makeOutboundFixture(t, false);
+  const admin = await listenAdmin(t, deps);
+  const plexPort = await listenOnLoopback(t, createPlexHandler({ deps }));
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const pass = async () => {
+    for (let i = 0; i < 4; i++) {
+      t.mock.timers.tick(31 * 60 * 1000);
+      await settle();
+    }
+  };
+
+  await registrar.start();
+  registrar.presence.start();
+  await registrar.publishNow();
+  await registrar.syncSharedTokens();
+  await pass();
+  assert.equal(registrar.certManager.loadStoredCert()?.certPem, cert.certPem);
+
+  for (const token of ['server-token', 'owner-token']) assert.equal(await check(token), true, token);
+  assert.equal(await check('shared-token'), false);
+  assert.equal(await check('unknown-token'), false);
+  config.jellyfinUsername = 'family';
+  assert.equal(await check('shared-token'), true);
+  assert.equal(await check('unknown-token'), false);
+  const warned = warnings.join('\n');
+  assert.match(warned, /plex\.tv is disabled/);
+  assert.doesNotMatch(warned, /could not be asked|JELLYFIN_USERNAME/);
+
+  for (const [action, body] of [
+    ['pin/start'],
+    ['claim', JSON.stringify({ claimToken: 'claim-x' })],
+    ['publish'],
+    ['refresh-cert'],
+  ]) {
+    const res = await admin.post(action, body);
+    assert.equal(res.status, 409, action);
+    assert.match(res.body, /ENABLE_PLEX_TV is off/, action);
+  }
+  assert.equal(JSON.parse((await admin.status()).body).plex.enabled, false);
+
+  const viaPlex = await localRequest(plexPort, '/myplex/claim?token=claim-x', {
+    method: 'POST',
+    headers: { 'X-Plex-Token': 'server-token' },
+  });
+  assert.equal(viaPlex.status, 409);
+  assert.match(viaPlex.body, /ENABLE_PLEX_TV is off/);
+  const stranger = await localRequest(plexPort, '/myplex/claim?token=claim-x', {
+    method: 'POST',
+    headers: { 'X-Plex-Token': 'unknown-token' },
+  });
+  assert.equal(stranger.status, 401);
+
+  // The clients themselves refuse, whoever calls them.
+  const client = registrar.serverClient;
+  for (const call of [
+    () => registrar.appClient.createPin(),
+    () => client.getUser('t'),
+    () => client.getAccessTokens('t'),
+    () => client.getPubsubServers('t'),
+    () => client.downloadCertificate('t'),
+    () => client.publishConnections('t', []),
+  ]) {
+    await assert.rejects(call, PlexTvDisabledError);
+  }
+
+  assert.equal(store.getState().plexToken, 'server-token');
+  assert.equal((await admin.post('unclaim')).status, 200);
+  assert.equal(store.getState().claimed, false);
+  await pass();
+  assert.deepEqual(outbound, []);
+});
+
+test('with ENABLE_PLEX_TV=false a never-claimed server still serves the LAN and cannot be claimed', async (t) => {
+  const { registrar, store, deps, outbound, check } = makeOutboundFixture(t, false, false);
+  await registrar.start();
+  assert.equal(await check('', '192.168.1.50'), true);
+  assert.equal(await check('unknown-token'), false);
+  assert.ok(registrar.certManager.loadStoredCert());
+
+  const plexPort = await listenOnLoopback(t, createPlexHandler({ deps }));
+  assert.equal((await localRequest(plexPort, '/myplex/claim?token=claim-x', { method: 'POST' })).status, 409);
+  const admin = await listenAdmin(t, deps);
+  assert.equal((await admin.post('publish')).status, 409);
+  assert.equal(store.getState().claimed, false);
+  assert.deepEqual(outbound, []);
+});
+
+test('with ENABLE_PLEX_TV=true a claimed server still publishes, connects and checks tokens', async (t) => {
+  const { registrar, deps, outbound, check, settle } = makeOutboundFixture(t, true);
+  t.mock.method(registrar.certManager, 'ensureCertificate', async () => true);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+
+  await registrar.start();
+  t.mock.timers.tick(100);
+  await settle();
+  assert.equal(await check('owner-new-device'), true);
+  const admin = await listenAdmin(t, deps);
+  assert.equal((await admin.post('publish')).status, 200);
+  for (const expected of [
+    /^plex\.tv\/devices\//,
+    /^servers\.plex\.tv\/servers\.xml$/,
+    /access_tokens\.xml$/,
+    /^plex\.tv\/services\/pubsub\/servers$/,
+    /^pubsub\.example\.test \(pubsub\)$/,
+    /^servers\.plex\.tv\/api\/v2\/user$/,
+  ]) {
+    assert.ok(outbound.some((call) => expected.test(call)), String(expected));
+  }
+
+  registrar.unclaim();
+  const unclaimed = await admin.post('publish');
+  assert.equal(unclaimed.status, 409);
+  assert.match(unclaimed.body, /not been claimed/);
 });

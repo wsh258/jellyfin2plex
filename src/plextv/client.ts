@@ -112,6 +112,14 @@ export class PlexTvError extends Error {
   }
 }
 
+/** Thrown instead of contacting plex.tv or Plex PubSub while ENABLE_PLEX_TV is off. */
+export class PlexTvDisabledError extends Error {
+  constructor() {
+    super('plex.tv is disabled because ENABLE_PLEX_TV is off; set ENABLE_PLEX_TV=true and restart to use this');
+    this.name = 'PlexTvDisabledError';
+  }
+}
+
 export function buildServerIdentity(machineIdentifier: string, friendlyName: string, version = PMS_DEFAULT_VERSION): PlexIdentity {
   return {
     product: 'Plex Media Server',
@@ -204,8 +212,16 @@ export class PlexTvClient {
   readonly baseUrl: string;
   readonly serversUrl: string;
 
-  constructor(identity: PlexIdentity, baseUrl = PLEX_TV_BASE, serversUrl = SERVERS_PLEX_TV_BASE) {
+  private readonly isEnabled: () => boolean;
+
+  constructor(
+    identity: PlexIdentity,
+    isEnabled: () => boolean,
+    baseUrl = PLEX_TV_BASE,
+    serversUrl = SERVERS_PLEX_TV_BASE,
+  ) {
     this.identity = identity;
+    this.isEnabled = isEnabled;
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.serversUrl = serversUrl.replace(/\/+$/, '');
   }
@@ -247,6 +263,8 @@ export class PlexTvClient {
     timeoutMs?: number;
     okStatuses?: number[];
   }): Promise<{ status: number; body: string; buffer: Buffer }> {
+    // Every HTTP request to plex.tv goes through here, so this covers all callers.
+    if (!this.isEnabled()) throw new PlexTvDisabledError();
     const host = opts.host ?? this.baseUrl;
     const qs = new URLSearchParams(opts.query);
     if (opts.token && (opts.tokenQueryOnly || opts.tokenQueryName)) {
@@ -502,6 +520,7 @@ export class PlexTvClient {
       });
       return parseAccessTokensXml(res.body);
     } catch (err) {
+      if (err instanceof PlexTvDisabledError) throw err;
       log.debug('Failed to fetch shared access tokens', { err: err instanceof Error ? err.message : String(err) });
       return [];
     }
