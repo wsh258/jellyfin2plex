@@ -241,6 +241,7 @@ This applies when `ENABLE_PLEX_TV` is `true` (the default). Nothing is sent on a
 | `PLEX_CLAIM` | Empty | `claim-xxxx` code for automatic claiming on first start (valid for 4 minutes; you can instead claim via OAuth login in the admin panel after startup) |
 | `DATA_DIR` | `./data` | Persistent data directory (always mounted at `/data` in Docker deployments) |
 | `TRANSCODE_DIR` | `jellyfin2plex-transcode` in the system temp directory | Temporary directory for FFmpeg segments and remux cache (cleaned up automatically when playback ends or on idle timeout) |
+| `MAX_TRANSCODES` | `8` | How many local FFmpeg sessions (used for `.strm` files) may exist at once. Each user may have at most half, rounded up (the owner's devices count as one user, as do all LAN clients without a token): beyond that their least recently used one is stopped. When others have filled the rest, playback is refused with `503` |
 | `STRM_MODE` | `jellyfin` | Connection mode for `.strm` remote files: `jellyfin` / `proxy` / `redirect`. `redirect` reveals the URL, credentials included, to every client that can play the item |
 | `ASS_SUBTITLE_MODE` | `sidecar` | ASS/SSA subtitle handling: `sidecar` (convert to external SRT without burn-in, recommended) / `burn` (server-side burn-in) |
 | `ENABLE_PLEX_TV` | `true` | Allow this service to contact `plex.tv` and Plex PubSub. See [Turning plex.tv off](#turning-plextv-off) |

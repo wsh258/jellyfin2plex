@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { LogLevel } from './logger.js';
+import { DEFAULT_MAX_TRANSCODES } from './plex/playback/transcodeSlots.js';
 
 export type StrmMode = 'jellyfin' | 'proxy' | 'redirect';
 export type AssSubtitleMode = 'sidecar' | 'burn';
@@ -26,6 +27,7 @@ export interface AppConfig {
   adminToken?: string;
   logLevel: LogLevel;
   transcodeDir: string;
+  maxTranscodes: number;
   serverVersion: string;
   apiVersion: string;
 }
@@ -65,6 +67,11 @@ function parseIntPort(val: string | undefined, fallback: number): number {
   const n = Number.parseInt(val.trim(), 10);
   if (!Number.isFinite(n) || n < 0 || n > 65535) return fallback;
   return n;
+}
+
+function parsePositiveInt(val: string | undefined, fallback: number): number {
+  const n = /^\d+$/.test(val?.trim() ?? '') ? Number(val) : 0;
+  return n > 0 ? n : fallback;
 }
 
 function parseStrmMode(val: string | undefined): StrmMode {
@@ -119,6 +126,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     adminToken: env.ADMIN_TOKEN?.trim() || undefined,
     logLevel: parseLogLevel(env.LOG_LEVEL),
     transcodeDir,
+    maxTranscodes: parsePositiveInt(env.MAX_TRANSCODES, DEFAULT_MAX_TRANSCODES),
     serverVersion: PMS_DEFAULT_VERSION,
     apiVersion: PMS_API_VERSION,
   };

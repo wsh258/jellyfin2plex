@@ -5,6 +5,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { resetFfmpegAvailability } from '../src/plex/playback/dashManager.js';
+import { probeStrmUrl } from '../src/plex/playback/strmProbe.js';
 import { isPrivateIp, loadConfig } from '../src/config.js';
 import {
   authenticateRequest,
@@ -329,7 +331,13 @@ async function makePlayback(t: TestContext, env: Record<string, string> = {}) {
     { Type: 'Video', Index: 0, Codec: 'h264', Width: 1280, Height: 720 },
     { Type: 'Audio', Index: 1, Codec: 'aac', Channels: 2 },
   ];
-  const source = { Id: 'src1', Container: 'mkv', RunTimeTicks: 600_000_000, MediaStreams: streams };
+  const source = {
+    Id: 'src1',
+    Container: 'mkv',
+    RunTimeTicks: 600_000_000,
+    MediaStreams: streams,
+    ...(env.STRM ? { IsRemote: true, Protocol: 'Http', Path: `${jfUrl}/remote.mkv` } : {}),
+  };
   const hooks: { onGetItem?: () => void } = {};
   fixture.deps.jellyfin = {
     baseUrl: jfUrl,
@@ -455,4 +463,76 @@ test('the LAN bypass sees every session', async (t) => {
   claim();
   await start('start.m3u8', 'session=owners&X-Plex-Token=server-token');
   assert.match((await localRequest(port, '/status/sessions')).body, /sessionKey="owners"/);
+});
+
+/** Puts an executable shell script on PATH for the duration of the test. */
+function fakeExecutable(t: TestContext, name: string, script: string): void {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-sec-bin-'));
+  const oldPath = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = oldPath;
+    fs.rmSync(bin, { recursive: true, force: true });
+    resetFfmpegAvailability();
+  });
+  fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${script}`, { mode: 0o755 });
+  process.env.PATH = `${bin}:${oldPath}`;
+  resetFfmpegAvailability();
+}
+
+// Stands in for ffmpeg: writes one segment next to the requested output, then idles.
+const FAKE_FFMPEG =
+  '[ "$1" = "-version" ] && exit 0\nfor last; do :; done\n' +
+  'echo x > "$(dirname "$last")/seg_00000.ts"\nexec sleep 30\n';
+
+test('local transcodes are limited, in total and for each user', async (t) => {
+  fakeExecutable(t, 'ffmpeg', FAKE_FFMPEG);
+  const env = { STRM: '1', MAX_TRANSCODES: '3', JELLYFIN_USERNAME: 'family' };
+  const { store, claim, start, port } = await makePlayback(t, env);
+  claim();
+  store.updateState({ sharedTokens: ['friend', 'other'] });
+  const play = (session: string, token: string, offset = 0, manifest: 'start.m3u8' | 'start.mpd' = 'start.m3u8') =>
+    start(manifest, `session=${session}&offset=${offset}&X-Plex-Token=${token}`);
+  const alive = async (url: string) => (await localRequest(port, url)).status === 200;
+  const urlOf = async (session: string, token: string) => {
+    const res = await play(session, token);
+    assert.equal(res.status, 200);
+    return assetUrl(res.body);
+  };
+
+  const a = await urlOf('a', 'server-token');
+  const b = await urlOf('b', 'server-token');
+  // Half of three, rounded up, is two: a third takes the place of the least recently used, which is b.
+  assert.ok(await alive(a));
+  const c = await urlOf('c', 'server-token');
+  assert.deepEqual([await alive(a), await alive(b), await alive(c)], [true, false, true]);
+
+  const friends = await urlOf('d', 'friend');
+  // Every slot is taken by others: refused for either protocol, and not handed to Jellyfin instead.
+  assert.equal((await play('e', 'other')).status, 503);
+  assert.equal((await play('e', 'other', 0, 'start.mpd')).status, 503);
+  assert.ok(await alive(friends));
+  // Seeking and refetching an existing session are not refused.
+  assert.equal((await play('d', 'friend', 60)).status, 200);
+  assert.equal((await play('d', 'friend', 60)).status, 200);
+});
+
+test('MAX_TRANSCODES must be a positive integer', () => {
+  const max = (value?: string) => loadConfig({ JELLYFIN_URL: 'http://j', MAX_TRANSCODES: value }).maxTranscodes;
+  assert.equal(max('3'), 3);
+  for (const bad of [undefined, '', '0', '-1', '2.5', '4x', 'lots']) assert.equal(max(bad), 8, String(bad));
+});
+
+test('only a few ffprobe runs happen at once', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const log = path.join(os.tmpdir(), `j2p-sec-probes-${process.pid}`);
+  t.after(() => fs.rmSync(log, { force: true }));
+  fakeExecutable(t, 'ffprobe', `echo start >> ${log}\nsleep 0.3\necho end >> ${log}\nexit 1\n`);
+  await Promise.all(Array.from({ length: 10 }, (_, i) => probeStrmUrl(`http://127.0.0.1:1/${i}`)));
+  let running = 0;
+  let peak = 0;
+  for (const line of fs.readFileSync(log, 'utf8').trim().split('\n')) {
+    running += line === 'start' ? 1 : -1;
+    peak = Math.max(peak, running);
+  }
+  assert.equal(peak, 4);
 });

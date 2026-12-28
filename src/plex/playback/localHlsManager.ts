@@ -6,6 +6,7 @@ import { createLogger } from '../../logger.js';
 import { pipeToResponse } from '../../net/pipeToResponse.js';
 import { readLines, sanitizeMediaOutput } from './mediaOutput.js';
 import { sanitizeSessionId } from './dashManager.js';
+import { TranscodeSlots, type RunningTranscode, type TranscodeHolder } from './transcodeSlots.js';
 
 const log = createLogger('local-hls');
 
@@ -27,6 +28,8 @@ export interface LocalHlsMasterOptions {
 
 export interface LocalHlsSessionOptions extends LocalHlsMasterOptions {
   sessionId: string;
+  /** Whose share of the transcode slots it takes. */
+  owner?: string;
   /** The session component of the URLs handed to the client. */
   urlId: string;
   signature: string;
@@ -173,14 +176,18 @@ function segFilename(localNum: number): string {
   return `seg_${String(localNum).padStart(5, '0')}.ts`;
 }
 
-export class LocalHlsManager {
+export class LocalHlsManager implements TranscodeHolder {
   private readonly rootDir: string;
   private readonly sessions = new Map<string, LocalHlsSession>();
   private readonly inFlightStarts = new Map<string, Promise<string>>();
   private dirSeq = 0;
   private cleanupTimer: NodeJS.Timeout | null = null;
 
-  constructor(rootDir: string) {
+  constructor(
+    rootDir: string,
+    private readonly slots = new TranscodeSlots(),
+  ) {
+    slots.add(this);
     this.rootDir = rootDir;
     fs.mkdirSync(this.rootDir, { recursive: true });
     this.cleanupTimer = setInterval(() => this.cleanupIdle(), 30_000);
@@ -410,6 +417,8 @@ export class LocalHlsManager {
   }
 
   private async startNewSession(id: string, options: LocalHlsSessionOptions): Promise<string> {
+    // Replacing a session, after a seek say, takes no further slot.
+    if (!this.sessions.has(id)) this.slots.claim(options.owner ?? '');
     this.stopSession(id);
     const dir = path.join(this.rootDir, `${id}-${++this.dirSeq}`);
     const segmentDurationSec = Math.max(1, options.segmentDurationSec ?? DEFAULT_SEGMENT_DURATION_SEC);
@@ -628,6 +637,14 @@ export class LocalHlsManager {
     }
   }
 
+  runningTranscodes(): RunningTranscode[] {
+    return Array.from(this.sessions.values()).map((s) => ({
+      owner: s.options.owner ?? '',
+      lastAccess: s.lastAccess,
+      stop: () => this.stopSession(s.id),
+    }));
+  }
+
   private cleanupIdle(): void {
     const now = Date.now();
     for (const [id, s] of this.sessions) {
@@ -639,6 +656,7 @@ export class LocalHlsManager {
   }
 
   dispose(): void {
+    this.slots.remove(this);
     if (this.cleanupTimer) {
       clearInterval(this.cleanupTimer);
       this.cleanupTimer = null;

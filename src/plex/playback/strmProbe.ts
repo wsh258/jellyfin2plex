@@ -15,6 +15,7 @@ const PROBE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const DIRECT_URL_CACHE_MAX = 500;
 const DIRECT_URL_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const PROBE_TIMEOUT_MS = 18_000;
+const PROBE_CONCURRENCY = 4;
 
 export interface StrmProbeEntry {
   container: string;
@@ -260,6 +261,23 @@ interface FfprobeOutput {
   streams?: FfprobeStream[];
 }
 
+let probesRunning = 0;
+const probeQueue: (() => void)[] = [];
+
+/** Runs at most PROBE_CONCURRENCY probes at once; the rest wait their turn. */
+async function inProbeSlot<T>(run: () => Promise<T>): Promise<T> {
+  if (probesRunning < PROBE_CONCURRENCY) probesRunning++;
+  else await new Promise<void>((resolve) => probeQueue.push(resolve));
+  try {
+    return await run();
+  } finally {
+    // A waiting probe takes the slot over, so the count stays.
+    const next = probeQueue.shift();
+    if (next) next();
+    else probesRunning--;
+  }
+}
+
 export async function probeStrmUrl(url: string, headers?: Record<string, string>): Promise<StrmProbeEntry | null> {
   const args = [
     '-v',
@@ -275,10 +293,9 @@ export async function probeStrmUrl(url: string, headers?: Record<string, string>
   ];
   let stdout: string;
   try {
-    ({ stdout } = await execFileAsync('ffprobe', args, {
-      timeout: PROBE_TIMEOUT_MS,
-      maxBuffer: 4 * 1024 * 1024,
-    }));
+    ({ stdout } = await inProbeSlot(() =>
+      execFileAsync('ffprobe', args, { timeout: PROBE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }),
+    ));
   } catch (err) {
     // Never log err.message: it is the whole command line, headers and URL included.
     const { code, signal, stderr } = err as { code?: number | string; signal?: string; stderr?: string };

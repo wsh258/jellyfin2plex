@@ -43,6 +43,7 @@ import {
   resolveDirectContentType,
   resolveDirectStrmUrl,
 } from '../playback/strmProbe.js';
+import { TranscodeLimitError, TranscodeSlots } from '../playback/transcodeSlots.js';
 import { sendEmptyOk, sendHttpError, sendPlex, type PlexNode } from '../serializer.js';
 import { PLEX_LIBRARY_IDENTIFIER, type PlexDeps } from '../types.js';
 
@@ -112,6 +113,7 @@ const sessionDecisions = new Map<string, StoredPlayDecision>();
 let sharedJellyfinDash: JellyfinDashManager | null = null;
 let sharedLocalDash: DashManager | null = null;
 let sharedLocalHls: LocalHlsManager | null = null;
+const transcodeSlots = new TranscodeSlots();
 
 export function getJellyfinDashManager(): JellyfinDashManager {
   if (!sharedJellyfinDash) {
@@ -122,14 +124,14 @@ export function getJellyfinDashManager(): JellyfinDashManager {
 
 export function getLocalDashManager(transcodeDir?: string): DashManager {
   if (!sharedLocalDash) {
-    sharedLocalDash = new DashManager(`${transcodeDir ?? '/tmp/jellyfin2plex-transcode'}/strm`);
+    sharedLocalDash = new DashManager(`${transcodeDir ?? '/tmp/jellyfin2plex-transcode'}/strm`, transcodeSlots);
   }
   return sharedLocalDash;
 }
 
 export function getLocalHlsManager(transcodeDir?: string): LocalHlsManager {
   if (!sharedLocalHls) {
-    sharedLocalHls = new LocalHlsManager(`${transcodeDir ?? '/tmp/jellyfin2plex-transcode'}/localhls`);
+    sharedLocalHls = new LocalHlsManager(`${transcodeDir ?? '/tmp/jellyfin2plex-transcode'}/localhls`, transcodeSlots);
   }
   return sharedLocalHls;
 }
@@ -866,6 +868,10 @@ export async function handleDirectPart(
   }
 }
 
+function sendBusy(res: ServerResponse): void {
+  sendHttpError(res, 503, 'Too many transcodes running');
+}
+
 export async function handleStartHLS(
   req: IncomingMessage,
   res: ServerResponse,
@@ -946,9 +952,11 @@ export async function handleStartHLS(
       ? Math.min(Math.max((maxBitrateKbps ?? 6000) * 1000, 1_500_000), 20_000_000)
       : source.Bitrate ?? 6_000_000;
     const mgr = getLocalHlsManager(deps.config.transcodeDir);
+    transcodeSlots.max = deps.config.maxTranscodes;
     const launch = (inputUrl: string) =>
       mgr.startOrReuse({
         sessionId,
+        owner: namespace,
         urlId: assetToken,
         signature,
         inputUrl,
@@ -973,6 +981,7 @@ export async function handleStartHLS(
     try {
       master = await launch(directUrl);
     } catch (firstErr) {
+      if (firstErr instanceof TranscodeLimitError) throw firstErr;
       log.warn('Local STRM HLS first attempt failed, refreshing direct URL and retrying', {
         sessionId,
         err: firstErr instanceof Error ? firstErr.message : String(firstErr),
@@ -1023,6 +1032,8 @@ export async function handleStartHLS(
       await startLocalStrmHls();
       return;
     } catch (err) {
+      // Not to be got around by having Jellyfin transcode instead.
+      if (err instanceof TranscodeLimitError) return sendBusy(res);
       log.warn('Local STRM HLS start failed, falling back to Jellyfin', {
         sessionId,
         err: err instanceof Error ? err.message : String(err),
@@ -1112,6 +1123,7 @@ export async function handleStartHLS(
     res.setHeader('Cache-Control', 'no-cache');
     res.end(buf);
   } catch (err) {
+    if (err instanceof TranscodeLimitError) return sendBusy(res);
     log.warn('HLS start failed', { ratingKey, err: err instanceof Error ? err.message : String(err) });
     sendHttpError(res, 502, 'Failed to start HLS stream');
   }
@@ -1191,8 +1203,10 @@ export async function handleStartDASH(
     const localSig = `localdash:${item.Id}:${transcodeVideo}:${transcodeAudio}:${audioIdx ?? -1}:${startSec}:${videoBitrateBps}`;
     const segmentDurationSec = 6;
     const localDash = getLocalDashManager(deps.config.transcodeDir);
+    transcodeSlots.max = deps.config.maxTranscodes;
     localDash.startSession({
       sessionId,
+      owner: namespace,
       signature: localSig,
       buildInputUrl: () => directUrl,
       inputHeaders: source.RequiredHttpHeaders,
@@ -1261,6 +1275,8 @@ export async function handleStartDASH(
       await startLocalStrmDash();
       return;
     } catch (err) {
+      // Not to be got around by having Jellyfin transcode instead.
+      if (err instanceof TranscodeLimitError) return sendBusy(res);
       log.warn('Local STRM DASH start failed, falling back to Jellyfin', {
         sessionId,
         err: err instanceof Error ? err.message : String(err),
@@ -1387,6 +1403,7 @@ export async function handleStartDASH(
       audioCodecStr,
     });
   } catch (err) {
+    if (err instanceof TranscodeLimitError) return sendBusy(res);
     log.warn('Failed to start Jellyfin fMP4 DASH session', {
       sessionId,
       err: err instanceof Error ? err.message : String(err),

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createLogger } from '../../logger.js';
 import { readLines, sanitizeMediaOutput } from './mediaOutput.js';
+import { TranscodeSlots, type RunningTranscode, type TranscodeHolder } from './transcodeSlots.js';
 
 const log = createLogger('dash-manager');
 
@@ -134,6 +135,8 @@ export function buildMuxedFallbackMpd(params: {
 
 export interface DashSessionOptions {
   sessionId: string;
+  /** Whose share of the transcode slots it takes. */
+  owner?: string;
   signature: string;
   buildInputUrl: (startSec: number) => string;
   inputHeaders?: Record<string, string>;
@@ -171,13 +174,17 @@ interface DashSession {
 
 const SESSION_IDLE_MS = 3 * 60 * 1000;
 
-export class DashManager {
+export class DashManager implements TranscodeHolder {
   private readonly rootDir: string;
   private readonly sessions = new Map<string, DashSession>();
   private dirSeq = 0;
   private cleanupTimer: NodeJS.Timeout | null = null;
 
-  constructor(rootDir: string) {
+  constructor(
+    rootDir: string,
+    private readonly slots = new TranscodeSlots(),
+  ) {
+    slots.add(this);
     this.rootDir = rootDir;
     fs.mkdirSync(this.rootDir, { recursive: true });
     this.cleanupTimer = setInterval(() => this.cleanupIdle(), 30_000);
@@ -424,6 +431,8 @@ export class DashManager {
       return;
     }
 
+    // Replacing a session, after a seek say, takes no further slot.
+    if (!existing || existing.fallbackMainUrl) this.slots.claim(options.owner ?? '');
     this.stopSession(id);
     const dir = path.join(this.rootDir, `${id}-${++this.dirSeq}`);
     const baseSegNum = Math.floor(options.startSec / options.segmentDurationSec) + 1;
@@ -647,6 +656,12 @@ export class DashManager {
     }
   }
 
+  runningTranscodes(): RunningTranscode[] {
+    return Array.from(this.sessions.values())
+      .filter((s) => !s.fallbackMainUrl) // Those run no ffmpeg.
+      .map((s) => ({ owner: s.options.owner ?? '', lastAccess: s.lastAccess, stop: () => this.stopSession(s.id) }));
+  }
+
   private cleanupIdle(): void {
     const now = Date.now();
     for (const [id, s] of this.sessions) {
@@ -658,6 +673,7 @@ export class DashManager {
   }
 
   dispose(): void {
+    this.slots.remove(this);
     if (this.cleanupTimer) {
       clearInterval(this.cleanupTimer);
       this.cleanupTimer = null;
