@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isBiliId, parseBiliId } from '../../bilibili/ids.js';
 import { isLiveId, parseLiveId } from '../../live/ids.js';
 import type { PlexRequestContext } from '../auth.js';
 import { msToTicks, parseStreamId } from '../mapper.js';
@@ -40,36 +39,6 @@ export async function handleTimeline(
           updatedAt: Date.now(),
           mode: existing?.mode ?? 'dash',
         });
-      }
-    } else if (jfId && isBiliId(jfId)) {
-      const parsed = parseBiliId(jfId);
-      if (state === 'stopped') {
-        deps.activeSessions.delete(sessionKey);
-      } else {
-        const existing = deps.activeSessions.get(sessionKey);
-        deps.activeSessions.set(sessionKey, {
-          sessionId: sessionKey,
-          ratingKey,
-          jellyfinId: jfId,
-          title: existing?.title ?? (parsed ? parsed.bvid : `Item ${ratingKey}`),
-          clientId: ctx.clientId,
-          product: ctx.product || 'Plex',
-          platform: ctx.platform || 'Unknown',
-          state: state === 'paused' ? 'paused' : state === 'buffering' ? 'buffering' : 'playing',
-          positionMs: timeMs,
-          durationMs: durationMs || existing?.durationMs || 0,
-          updatedAt: Date.now(),
-          mode: existing?.mode ?? 'dash',
-        });
-      }
-      if (parsed && deps.bilibili.isLoggedIn()) {
-        void deps.bilibili
-          .getVideoDetail(parsed.bvid)
-          .then((detail) => {
-            const cid = parsed.kind === 'page' ? parsed.cid : detail.cid || detail.pages[0]?.cid || 0;
-            return deps.bilibili.reportProgress(detail.aid, cid, Math.floor(timeMs / 1000), state === 'stopped');
-          })
-          .catch(() => {});
       }
     } else if (jfId) {
       const positionTicks = msToTicks(timeMs);

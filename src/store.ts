@@ -24,7 +24,7 @@ export interface PersistentState {
 }
 
 export type SectionType = 'movie' | 'show';
-export type SectionProvider = 'jellyfin' | 'bilibili' | 'live';
+export type SectionProvider = 'jellyfin' | 'live';
 
 export interface VirtualSection {
   sectionId: number;
@@ -134,7 +134,10 @@ export class Store {
           : 10000,
       jfToKey: loadedMap?.jfToKey && typeof loadedMap.jfToKey === 'object' ? loadedMap.jfToKey : {},
       keyToJf: loadedMap?.keyToJf && typeof loadedMap.keyToJf === 'object' ? loadedMap.keyToJf : {},
-      sections: Array.isArray(loadedMap?.sections) ? loadedMap.sections : [],
+      // Drop the Bilibili section persisted by earlier versions, or clients would still list it.
+      sections: Array.isArray(loadedMap?.sections)
+        ? loadedMap.sections.filter((s) => (s.provider as string | undefined) !== 'bilibili')
+        : [],
       nextSectionId:
         typeof loadedMap?.nextSectionId === 'number' && loadedMap.nextSectionId >= 1
           ? loadedMap.nextSectionId

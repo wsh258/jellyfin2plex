@@ -1,6 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isBiliSection } from '../../bilibili/ids.js';
-import { mapBiliSummaryToPlex } from '../../bilibili/mapper.js';
 import { isLiveSection } from '../../live/ids.js';
 import { mapLiveRoomToPlex } from '../../live/mapper.js';
 import type { PlexRequestContext } from '../auth.js';
@@ -80,23 +78,6 @@ export async function handleHubsHome(
       });
       continue;
     }
-    if (isBiliSection(sec)) {
-      const biliItems = await deps.bilibili.getRecommendFeed(16).catch(() => []);
-      if (biliItems.length === 0) continue;
-      const meta = biliItems.map((item) => mapBiliSummaryToPlex(item, deps.store, sec));
-      hubs.push({
-        key: `/library/sections/${sec.sectionId}/all?genre=rcmd`,
-        title: `${sec.title} - 推荐`,
-        type: 'movie',
-        hubIdentifier: `home.bilibili.${sec.sectionId}`,
-        context: 'hub.home.recentlyadded',
-        size: meta.length,
-        more: true,
-        promoted: true,
-        Metadata: meta,
-      });
-      continue;
-    }
     const latest = await deps.jellyfin.getLatestItems(sec, 16);
     if (latest.length === 0) continue;
     const meta = latest.map((item) => mapJellyfinItemToPlex(item, deps.store, sec, { exposeEmbeddedSubtitleKeys }));
@@ -151,36 +132,6 @@ export async function handleContinueWatching(
                   hubKey: `/library/sections/${sec!.sectionId}/onDeck`,
                   key: `/library/sections/${sec!.sectionId}/onDeck`,
                   title: '我的关注',
-                  type: 'movie',
-                  hubIdentifier: 'home.continue',
-                  context: 'hub.home.continue',
-                  size: cw.length,
-                  more: false,
-                  promoted: true,
-                  Metadata: cw,
-                },
-              ]
-            : [],
-      });
-      return;
-    }
-    if (isBiliSection(sec)) {
-      const hist = deps.bilibili.isLoggedIn() ? await deps.bilibili.getHistoryFeed(20).catch(() => []) : [];
-      const cw = hist.map((item) => mapBiliSummaryToPlex(item, deps.store, sec));
-      if (itemsOnly) {
-        sendPlex(req, res, { size: cw.length, identifier: PLEX_LIBRARY_IDENTIFIER, Metadata: cw });
-        return;
-      }
-      sendPlex(req, res, {
-        size: cw.length > 0 ? 1 : 0,
-        identifier: PLEX_LIBRARY_IDENTIFIER,
-        Hub:
-          cw.length > 0
-            ? [
-                {
-                  hubKey: `/library/sections/${sec!.sectionId}/onDeck`,
-                  key: `/library/sections/${sec!.sectionId}/onDeck`,
-                  title: '观看历史',
                   type: 'movie',
                   hubIdentifier: 'home.continue',
                   context: 'hub.home.continue',
@@ -287,59 +238,6 @@ export async function handleSectionHubs(
     return;
   }
 
-  if (isBiliSection(sec)) {
-    const loggedIn = deps.bilibili.isLoggedIn();
-    const [rcmdRes, dynRes, popRes, favRes, toViewRes, histRes] = await Promise.allSettled([
-      deps.bilibili.getRecommendFeed(20, { force: true }),
-      loggedIn ? deps.bilibili.getDynamicFeed(20, { force: true }) : Promise.resolve([]),
-      deps.bilibili.getPopularFeed(1, 20),
-      loggedIn ? deps.bilibili.getFavoriteFeed(1, 20, { force: true }).then((r) => r.items) : Promise.resolve([]),
-      loggedIn ? deps.bilibili.getToViewFeed(20, { force: true }) : Promise.resolve([]),
-      loggedIn ? deps.bilibili.getHistoryFeed(20, { force: true }) : Promise.resolve([]),
-    ]);
-
-    const biliHubs: PlexNode[] = [];
-    const pushHub = (
-      resSettled: PromiseSettledResult<Awaited<ReturnType<typeof deps.bilibili.getRecommendFeed>>>,
-      genre: string,
-      title: string,
-      hubId: string,
-      promoted: boolean,
-    ) => {
-      if (resSettled.status !== 'fulfilled' || resSettled.value.length === 0) return;
-      const meta = resSettled.value.map((item) => mapBiliSummaryToPlex(item, deps.store, sec));
-      biliHubs.push({
-        key: `/library/sections/${sec.sectionId}/all?genre=${genre}`,
-        title,
-        type: 'movie',
-        hubIdentifier: `${hubId}.${sec.sectionId}`,
-        context: promoted ? 'hub.recentlyadded' : 'hub.toprated',
-        size: meta.length,
-        more: true,
-        promoted,
-        Metadata: meta,
-      });
-    };
-
-    pushHub(rcmdRes, 'rcmd_fresh', '首页推荐', 'bili.recommend', true);
-    pushHub(dynRes, 'dynamic_fresh', '关注动态', 'bili.dynamic', true);
-    pushHub(popRes, 'popular', '综合热门', 'bili.popular', true);
-    pushHub(favRes, 'bili_fav', '我的收藏夹', 'bili.favorites', true);
-    pushHub(toViewRes, 'bili_toview', '稍后再看', 'bili.toview', false);
-    pushHub(histRes, 'history', '观看历史', 'bili.history', false);
-
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    sendPlex(req, res, {
-      size: biliHubs.length,
-      identifier: PLEX_LIBRARY_IDENTIFIER,
-      librarySectionID: sec.sectionId,
-      librarySectionTitle: sec.title,
-      librarySectionUUID: sec.uuid,
-      Hub: biliHubs,
-    });
-    return;
-  }
-
   const hubs: PlexNode[] = [];
   const cw = await buildContinueWatchingItems(deps, sec.libraryId, 16, exposeEmbeddedSubtitleKeys);
   if (cw.length > 0) {
@@ -418,13 +316,10 @@ export async function handleHubSearch(
   }
 
   const exposeEmbeddedSubtitleKeys = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName) !== 'native';
-  const biliActive = deps.bilibili.isActive();
   const liveActive = deps.live.isActive();
-  const biliSec = biliActive ? deps.store.getSections().find((s) => isBiliSection(s)) : undefined;
   const liveSec = liveActive ? deps.store.getSections().find((s) => isLiveSection(s)) : undefined;
-  const [items, biliResults, liveResults] = await Promise.all([
+  const [items, liveResults] = await Promise.all([
     deps.jellyfin.searchItems(query, 'Movie,Series,Episode', limit * 2).catch(() => []),
-    biliActive ? deps.bilibili.searchVideos(query, limit).catch(() => []) : Promise.resolve([]),
     liveActive ? deps.live.searchAll(query, limit).catch(() => []) : Promise.resolve([]),
   ]);
   const movies: PlexNode[] = [];
@@ -465,17 +360,6 @@ export async function handleHubSearch(
       Metadata: episodes,
     },
   ];
-  if (biliActive && biliResults.length > 0) {
-    const biliNodes = biliResults.map((v) => mapBiliSummaryToPlex(v, deps.store, biliSec));
-    hubs.push({
-      title: '哔哩哔哩',
-      type: 'movie',
-      hubIdentifier: 'bilibili.video',
-      size: biliNodes.length,
-      more: false,
-      Metadata: biliNodes,
-    });
-  }
   if (liveActive && liveResults.length > 0) {
     const liveNodes = liveResults.map((r) => mapLiveRoomToPlex(r, deps.store, liveSec));
     hubs.push({
@@ -507,13 +391,10 @@ export async function handleSimpleSearch(
     sendPlex(req, res, { size: 0, identifier: PLEX_LIBRARY_IDENTIFIER, Metadata: [] });
     return;
   }
-  const biliActive = deps.bilibili.isActive();
   const liveActive = deps.live.isActive();
-  const biliSec = biliActive ? deps.store.getSections().find((s) => isBiliSection(s)) : undefined;
   const liveSec = liveActive ? deps.store.getSections().find((s) => isLiveSection(s)) : undefined;
-  const [items, biliResults, liveResults] = await Promise.all([
+  const [items, liveResults] = await Promise.all([
     deps.jellyfin.searchItems(query, 'Movie,Series,Episode', limit).catch(() => []),
-    biliActive ? deps.bilibili.searchVideos(query, limit).catch(() => []) : Promise.resolve([]),
     liveActive ? deps.live.searchAll(query, limit).catch(() => []) : Promise.resolve([]),
   ]);
   const exposeEmbeddedSubtitleKeys = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName) !== 'native';
@@ -525,7 +406,6 @@ export async function handleSimpleSearch(
   );
   const metadata = [
     ...jfMetadata,
-    ...biliResults.map((v) => mapBiliSummaryToPlex(v, deps.store, biliSec)),
     ...liveResults.map((r) => mapLiveRoomToPlex(r, deps.store, liveSec)),
   ];
   sendPlex(req, res, {

@@ -6,17 +6,6 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { getWbiMixinKey, signWbiParams } from '../src/bilibili/client.js';
-import { parseBiliId, stripHtmlTags } from '../src/bilibili/ids.js';
-import {
-  buildBiliDashMpd,
-  buildBiliSubtitleStreams,
-  mapBiliSummaryToPlex,
-  selectBiliDashStreams,
-} from '../src/bilibili/mapper.js';
-import { optimizeBiliThumbUrl, resolvePosterDimensions } from '../src/bilibili/poster.js';
-import { encodeQrMatrix, generateQrSvg } from '../src/bilibili/qrcode.js';
-import { biliLanToPlexLang, convertBiliSubtitle } from '../src/bilibili/subtitle.js';
 import { makeLiveRoomId, parseLiveId, parseRoomInput } from '../src/live/ids.js';
 import {
   buildLiveHlsMasterPlaylist,
@@ -46,6 +35,7 @@ import {
   rewriteHlsPlaylist,
   subtitleContentType,
 } from '../src/plex/routes/playback.js';
+import { resolvePosterDimensions } from '../src/plex/poster.js';
 import { marshalPlex, sendPlex, setPlexCorsHeaders } from '../src/plex/serializer.js';
 import { parseAccessTokensXml } from '../src/plextv/client.js';
 import { generatePlexDirectCsr, generateSelfSignedCert } from '../src/plextv/csr.js';
@@ -614,153 +604,6 @@ test('fmp4Split splits muxed init and segment cleanly and builds RLE SegmentTime
   assert.match(mpd, /<S d="2500000" \/>/);
 });
 
-test('Bilibili WBI signing filters unsafe chars and produces deterministic MD5', () => {
-  const imgKey = '7cd084941338484aae1ad9425b84077c';
-  const subKey = '4932caff0ff746eab6f01bf08b70ac45';
-  const mixin = getWbiMixinKey(imgKey + subKey);
-  assert.equal(mixin.length, 32);
-  const signed = signWbiParams({ foo: '114', bar: "514!()*'", baz: 1919810 }, imgKey, subKey, 1702204169);
-  assert.equal(signed.bar, '514');
-  assert.equal(signed.wts, '1702204169');
-  const expectedQuery = 'bar=514&baz=1919810&foo=114&wts=1702204169';
-  const expectedRid = crypto.createHash('md5').update(expectedQuery + mixin).digest('hex');
-  assert.equal(signed.w_rid, expectedRid);
-});
-
-test('Store preserves case for Bilibili BV IDs and isolates provider sections', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-bili-store-'));
-  try {
-    const store = new Store(dir);
-    const k1 = store.getOrAssignRatingKey('bili:v:BV1xx411c7mD');
-    const k2 = store.getOrAssignRatingKey('bili:v:BV1XX411c7mD');
-    assert.notEqual(k1, k2);
-    assert.equal(store.getJellyfinId(k1), 'bili:v:BV1xx411c7mD');
-    assert.equal(store.getJellyfinId(k2), 'bili:v:BV1XX411c7mD');
-
-    // Jellyfin 32-hex remains case-insensitive
-    const jf1 = store.getOrAssignRatingKey('ABCDEF0123456789ABCDEF0123456789');
-    const jf2 = store.getOrAssignRatingKey('abcdef0123456789abcdef0123456789');
-    assert.equal(jf1, jf2);
-
-    store.syncProviderSections('jellyfin', [
-      { libraryId: 'jf1', type: 'movie', title: 'Movies', sourceName: 'Movies', isSplit: false },
-    ]);
-    store.syncProviderSections('bilibili', [
-      { libraryId: 'bili:main', type: 'movie', title: '哔哩哔哩', sourceName: 'Bilibili (Web)', isSplit: false },
-    ]);
-    assert.equal(store.getSections().length, 2);
-    // Re-syncing Jellyfin must preserve Bilibili section
-    store.syncProviderSections('jellyfin', [
-      { libraryId: 'jf1', type: 'movie', title: 'Movies', sourceName: 'Movies', isSplit: false },
-    ]);
-    assert.equal(store.getSections().length, 2);
-    assert.equal(store.getSections()[1].libraryId, 'bili:main');
-
-    assert.deepEqual(parseBiliId('bili:v:BV1xx411c7mD'), { kind: 'video', bvid: 'BV1xx411c7mD' });
-    assert.deepEqual(parseBiliId('bili:p:BV1xx411c7mD:12345:2'), { kind: 'page', bvid: 'BV1xx411c7mD', cid: 12345, page: 2 });
-    assert.equal(stripHtmlTags('<em class="keyword">黑神话</em> &amp; 悟空'), '黑神话 & 悟空');
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('selectBiliDashStreams avoids AV1 and buildBiliDashMpd emits SegmentBase MPD', () => {
-  const { video, audio } = selectBiliDashStreams({
-    quality: 80,
-    format: 'hdflv2',
-    timelength: 125000,
-    dash: {
-      duration: 125,
-      video: [
-        {
-          id: 80,
-          baseUrl: 'https://cdn.example/av1.m4s',
-          bandwidth: 2000000,
-          mimeType: 'video/mp4',
-          codecs: 'av01.0.08M.08',
-          width: 1920,
-          height: 1080,
-          frameRate: '30',
-          codecid: 13,
-          SegmentBase: { Initialization: '0-800', indexRange: '801-1200' },
-        },
-        {
-          id: 80,
-          base_url: 'https://cdn.example/hevc.m4s',
-          bandwidth: 2200000,
-          mime_type: 'video/mp4',
-          codecs: 'hev1.1.6.L120.90',
-          width: 1920,
-          height: 1080,
-          frame_rate: '30',
-          codecid: 12,
-          segmentBase: { initialization: '0-900', indexRange: '901-1300' },
-        },
-        {
-          id: 80,
-          baseUrl: 'https://cdn.example/avc.m4s',
-          backupUrl: ['https://bak.example/avc.m4s'],
-          bandwidth: 2100000,
-          mimeType: 'video/mp4',
-          codecs: 'avc1.640028',
-          width: 1920,
-          height: 1080,
-          frameRate: '30',
-          codecid: 7,
-          SegmentBase: { Initialization: '0-850', indexRange: '851-1250' },
-        },
-      ],
-      audio: [
-        {
-          id: 30280,
-          baseUrl: 'https://cdn.example/audio.m4s',
-          bandwidth: 192000,
-          mimeType: 'audio/mp4',
-          codecs: 'mp4a.40.2',
-          SegmentBase: { Initialization: '0-700', indexRange: '701-950' },
-        },
-      ],
-    },
-  });
-  assert.ok(video && audio);
-  assert.equal(video.codecid, 7);
-  assert.equal(video.urls.length, 2);
-  assert.equal(audio.codecs, 'mp4a.40.2');
-
-  const mpd = buildBiliDashMpd({ sessionId: 'bili1', durationMs: 125000, video, audio });
-  assert.match(mpd, /profiles="urn:mpeg:dash:profile:isoff-on-demand:2011"/);
-  assert.match(mpd, /<BaseURL>session\/bili1\/bili-video\.m4s<\/BaseURL>/);
-  assert.match(mpd, /<BaseURL>session\/bili1\/bili-audio\.m4s<\/BaseURL>/);
-  assert.match(mpd, /indexRange="851-1250"/);
-  assert.match(mpd, /<Initialization range="0-850" \/>/);
-});
-
-test('QR encoder generates valid finder/timing patterns for short strings and Bilibili login URLs', () => {
-  const shortM = encodeQrMatrix('hello');
-  assert.equal(shortM.length, 21); // v1
-  assert.equal(shortM[0][0], true);
-  assert.equal(shortM[6][6], true);
-  assert.equal(shortM[6][7], false);
-  assert.equal(shortM[6][8], true);
-
-  const biliUrl =
-    'https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1&qrcode_key=0123456789abcdef0123456789abcdef&from=main-fe-header&extra=12345';
-  assert.ok(biliUrl.length > 130);
-  const longM = encodeQrMatrix(biliUrl);
-  const n = longM.length;
-  assert.ok(n >= 45); // v7+
-  // Top-left, top-right, bottom-left finder corners
-  assert.equal(longM[0][0], true);
-  assert.equal(longM[0][n - 1], true);
-  assert.equal(longM[n - 1][0], true);
-  assert.equal(longM[3][3], true);
-  assert.equal(longM[1][1], false);
-
-  const svg = generateQrSvg(biliUrl, 220);
-  assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
-  assert.match(svg, /<path d="M/);
-});
-
 test('sendPlex preserves pre-set Cache-Control header', () => {
   const headers = new Map<string, string>();
   const mockReq = { headers: { accept: 'application/json' }, url: '/test', method: 'GET' } as unknown as http.IncomingMessage;
@@ -776,90 +619,41 @@ test('sendPlex preserves pre-set Cache-Control header', () => {
   assert.equal(headers.get('cache-control'), 'no-store, no-cache, must-revalidate');
 });
 
-test('Bilibili subtitle conversion, language mapping, stream IDs, and /thumb/fit2 URL', () => {
-  assert.deepEqual(biliLanToPlexLang('ai-zh'), { language: 'Chinese', languageCode: 'zho', languageTag: 'zh' });
-  assert.deepEqual(biliLanToPlexLang('en-US'), { language: 'English', languageCode: 'eng', languageTag: 'en' });
-  assert.deepEqual(biliLanToPlexLang('ja'), { language: 'Japanese', languageCode: 'jpn', languageTag: 'ja' });
-
-  const cues = [
-    { from: 1.25, to: 3.86, content: '大家好欢迎来到本期视频' },
-    { from: 4.0, to: 4.0, content: '短句兜底' },
-    { from: 5.0, to: 6.0, content: '   ' },
-  ];
-  const srt = convertBiliSubtitle(cues, 'srt');
-  assert.match(srt, /^1\n00:00:01,250 --> 00:00:03,860\n大家好欢迎来到本期视频/);
-  assert.match(srt, /2\n00:00:04,000 --> 00:00:04,500\n短句兜底/);
-  assert.ok(!srt.includes('3\n'));
-
-  const vtt = convertBiliSubtitle(cues, 'vtt');
-  assert.match(vtt, /^WEBVTT\n\n00:00:01\.250 --> 00:00:03\.860\n大家好欢迎来到本期视频/);
-  assert.match(vtt, /00:00:04\.000 --> 00:00:04\.500\n短句兜底/);
-
-  const tracks = [
-    { id: '1', lan: 'ai-zh', lanDoc: '中文（自动生成）', subtitleUrl: 'https://aisubtitle.hdslb.com/1.json', isAi: true },
-    { id: '2', lan: 'en-US', lanDoc: 'English', subtitleUrl: 'https://aisubtitle.hdslb.com/2.json', isAi: false },
-  ];
-  const defStreams = buildBiliSubtitleStreams(11500, tracks);
-  assert.equal(defStreams.length, 2);
-  assert.equal(defStreams[0].id, 11500010);
-  assert.equal(defStreams[0].selected, true);
-  assert.equal(defStreams[1].id, 11500011);
-  assert.equal(defStreams[1].selected, false);
-  assert.equal(defStreams[0].key, '/library/streams/11500010?format=srt');
-
-  const expStreams = buildBiliSubtitleStreams(11500, tracks, 11);
-  assert.equal(expStreams[0].selected, false);
-  assert.equal(expStreams[1].selected, true);
-
-  const offStreams = buildBiliSubtitleStreams(11500, tracks, -1);
-  assert.equal(offStreams[0].selected, false);
-  assert.equal(offStreams[1].selected, false);
-
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-bili-map-'));
-  try {
-    const store = new Store(dir);
-    const node = mapBiliSummaryToPlex(
-      {
-        bvid: 'BV1xx411c7mD',
-        aid: 1,
-        cid: 2,
-        title: 'Test Bili',
-        desc: '',
-        pic: 'https://i0.hdslb.com/bfs/archive/test.jpg',
-        durationSec: 60,
-        pubdate: 1700000000,
-        ownerName: 'UP',
-        ownerMid: 123,
-        viewCount: 1000,
-      },
-      store,
-      undefined,
-      { includeMedia: true, subtitles: tracks },
-    );
-    assert.match(String(node.thumb), /\/library\/metadata\/\d+\/thumb\/fit2$/);
-    assert.match(String(node.art), /\/library\/metadata\/\d+\/art$/);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('Bilibili poster dimensions and CDN optimization', () => {
+test('Poster dimensions are clamped to portrait sizes', () => {
   assert.deepEqual(resolvePosterDimensions(), { width: 400, height: 600 });
   assert.deepEqual(resolvePosterDimensions(640, 360), { width: 400, height: 600 });
   assert.deepEqual(resolvePosterDimensions(300, 450), { width: 300, height: 450 });
   assert.deepEqual(resolvePosterDimensions(100, 150), { width: 200, height: 300 });
   assert.deepEqual(resolvePosterDimensions(800, 1200), { width: 480, height: 720 });
-  assert.equal(
-    optimizeBiliThumbUrl('https://i0.hdslb.com/bfs/archive/abc.jpg', 400),
-    'https://i0.hdslb.com/bfs/archive/abc.jpg@480w.jpg',
-  );
-  assert.equal(
-    optimizeBiliThumbUrl('https://i0.hdslb.com/bfs/archive/abc.jpg@600w.jpg', 400),
-    'https://i0.hdslb.com/bfs/archive/abc.jpg@600w.jpg',
-  );
 });
 
-test('Live ID parsing, room URL extraction, and 3-provider Store isolation', () => {
+test('Store drops a persisted Bilibili section and keeps the others', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-legacy-store-'));
+  try {
+    const section = (sectionId: number, provider: string) => ({
+      sectionId,
+      libraryId: `${provider}:main`,
+      type: 'movie',
+      title: provider,
+      uuid: `uuid-${sectionId}`,
+      sourceName: provider,
+      isSplit: false,
+      provider,
+    });
+    fs.writeFileSync(
+      path.join(dir, 'idmap.json'),
+      JSON.stringify({ sections: [section(1, 'jellyfin'), section(2, 'bilibili'), section(3, 'live')], nextSectionId: 4 }),
+    );
+    assert.deepEqual(
+      new Store(dir).getSections().map((s) => s.sectionId),
+      [1, 3],
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Live ID parsing, room URL extraction, and provider Store isolation', () => {
   assert.deepEqual(parseRoomInput('https://www.douyu.com/100'), { platform: 'douyu', roomId: '100' });
   assert.deepEqual(parseRoomInput('https://www.huya.com/998'), { platform: 'huya', roomId: '998' });
   assert.deepEqual(parseRoomInput('https://live.douyin.com/141601416352'), {
@@ -880,18 +674,15 @@ test('Live ID parsing, room URL extraction, and 3-provider Store isolation', () 
     store.syncProviderSections('jellyfin', [
       { libraryId: 'jf1', type: 'movie', title: 'Movies', sourceName: 'Movies', isSplit: false },
     ]);
-    store.syncProviderSections('bilibili', [
-      { libraryId: 'bili:main', type: 'movie', title: '哔哩哔哩', sourceName: 'Bilibili (Web)', isSplit: false },
-    ]);
     store.syncProviderSections('live', [
       { libraryId: 'live:main', type: 'movie', title: '聚合直播', sourceName: 'SimpleLive', isSplit: false },
     ]);
-    assert.equal(store.getSections().length, 3);
-    store.syncProviderSections('bilibili', [
-      { libraryId: 'bili:main', type: 'movie', title: '哔哩哔哩', sourceName: 'Bilibili (Web)', isSplit: false },
+    assert.equal(store.getSections().length, 2);
+    store.syncProviderSections('jellyfin', [
+      { libraryId: 'jf1', type: 'movie', title: 'Movies', sourceName: 'Movies', isSplit: false },
     ]);
-    assert.equal(store.getSections().length, 3);
-    assert.equal(store.getSections()[2].libraryId, 'live:main');
+    assert.equal(store.getSections().length, 2);
+    assert.equal(store.getSections()[1].libraryId, 'live:main');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -980,7 +771,7 @@ test('Huya Tars encoder, rotl64, antiCode, Douyin A-Bogus, and Live MPD rewriter
   assert.match(staticMpd, /audioSamplingRate="44100"/);
 });
 
-test('STRM Content-Type sanitizer, needsStrmProbe, ASS sidecar preference, and Bilibili quality cap', () => {
+test('STRM Content-Type sanitizer, needsStrmProbe, ASS sidecar preference', () => {
   assert.equal(resolveDirectContentType('application/x-www-form-urlencoded; charset=utf-8', 'video/mp4'), 'video/mp4');
   assert.equal(resolveDirectContentType('text/html', 'video/x-matroska'), 'video/x-matroska');
   assert.equal(resolveDirectContentType('video/mp4', 'application/octet-stream'), 'video/mp4');
@@ -1044,47 +835,6 @@ test('STRM Content-Type sanitizer, needsStrmProbe, ASS sidecar preference, and B
   assert.equal(assSidecar.burnSubtitles, false);
   assert.equal(assSidecar.videoDecision, 'copy');
   assert.equal(assSidecar.subtitleDecision, 'sidecar');
-
-  const picked = selectBiliDashStreams(
-    {
-      quality: 120,
-      format: 'dash',
-      timelength: 10_000,
-      dash: {
-        duration: 10,
-        video: [
-          {
-            id: 120,
-            baseUrl: 'https://example.com/4k.m4s',
-            bandwidth: 8_000_000,
-            codecs: 'avc1.640033',
-            codecid: 7,
-            segmentBase: { initialization: '0-100', indexRange: '101-200' },
-          },
-          {
-            id: 80,
-            baseUrl: 'https://example.com/1080.m4s',
-            bandwidth: 2_000_000,
-            codecs: 'avc1.640028',
-            codecid: 7,
-            segmentBase: { initialization: '0-100', indexRange: '101-200' },
-          },
-          {
-            id: 64,
-            baseUrl: 'https://example.com/720.m4s',
-            bandwidth: 1_000_000,
-            codecs: 'avc1.64001f',
-            codecid: 7,
-            segmentBase: { initialization: '0-100', indexRange: '101-200' },
-          },
-        ],
-        audio: [],
-      },
-    },
-    undefined,
-    80,
-  );
-  assert.equal(picked.video?.id, 80);
 });
 
 test('RMVB container mapping, legacy codec rejection, HLS audio copy rules, and local HLS playlist rewriting', () => {
@@ -1294,7 +1044,7 @@ test('buildSplitDashMpd picks accurate HEVC profile/level and PS5 skips PGS burn
   assert.equal(localPgs.subtitleDecision, 'burn');
 });
 
-test('subtitle profile parsing, format negotiation, MIME types, VTT cleanup, and Bilibili ASS output', () => {
+test('subtitle profile parsing, format negotiation, MIME types, and VTT cleanup', () => {
   const lgSrtExtra =
     'add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.level&value=51)' +
     '+add-transcode-target(type=subtitleProfile&context=all&protocol=http&container=srt&subtitleCodec=srt)';
@@ -1355,17 +1105,4 @@ test('subtitle profile parsing, format negotiation, MIME types, VTT cleanup, and
     cleanSubtitleText(dirtyVtt, 'vtt'),
     'WEBVTT\n\n00:00:12.179 --> 00:00:13.555\n痛痛痛\n\n00:00:16.433 --> 00:00:17.768\n怎么会这样…\n',
   );
-
-  const biliAss = convertBiliSubtitle(
-    [
-      { from: 1.25, to: 3.5, content: '第一行\n第二行' },
-      { from: 5, to: 7.12, content: '测试' },
-    ],
-    'ass',
-  );
-  assert.match(biliAss, /^\[Script Info\]/);
-  assert.match(biliAss, /\[V4\+ Styles\]/);
-  assert.match(biliAss, /\[Events\]/);
-  assert.match(biliAss, /Dialogue: 0,0:00:01\.25,0:00:03\.50,Default,第一行\\N第二行/);
-  assert.match(biliAss, /Dialogue: 0,0:00:05\.00,0:00:07\.12,Default,测试/);
 });

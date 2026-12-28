@@ -1,7 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isBiliId, isBiliSection, parseBiliId } from '../../bilibili/ids.js';
-import { mapBiliPageToPlex, mapBiliSummaryToPlex } from '../../bilibili/mapper.js';
-import { renderWidthFitPoster } from '../../bilibili/poster.js';
+import { renderWidthFitPoster } from '../poster.js';
 import { isLiveId, isLiveSection, parseLiveId } from '../../live/ids.js';
 import { mapLiveRoomToPlex } from '../../live/mapper.js';
 import type { PlexRequestContext } from '../auth.js';
@@ -59,50 +57,6 @@ export async function handleMetadata(
             introduction: detail.introduction,
           }),
         );
-        continue;
-      }
-      if (isBiliId(jfId)) {
-        const parsed = parseBiliId(jfId);
-        if (!parsed) continue;
-        const sec = deps.store.getSections().find((s) => isBiliSection(s));
-        if (sec && sectionId === undefined) {
-          sectionId = sec.sectionId;
-          sectionTitle = sec.title;
-          sectionUUID = sec.uuid;
-        }
-        const detail = await deps.bilibili.getVideoDetail(parsed.bvid);
-        const page =
-          parsed.kind === 'page'
-            ? detail.pages.find((p) => p.cid === parsed.cid || p.page === parsed.page) ??
-              detail.pages[0] ?? {
-                cid: parsed.cid,
-                page: parsed.page,
-                part: `P${parsed.page}`,
-                durationSec: detail.durationSec,
-              }
-            : undefined;
-        const cid = parsed.kind === 'page' ? parsed.cid : detail.cid || detail.pages[0]?.cid || 0;
-        const subtitles = cid > 0 ? await deps.bilibili.getSubtitles(detail.bvid, cid).catch(() => []) : [];
-        const selectedSubtitleIndex = deps.store.getTrackSelection(key).subtitleStreamIndex;
-        if (parsed.kind === 'page' && page) {
-          metadataList.push(
-            mapBiliPageToPlex(detail, page, deps.store, sec, {
-              includeMedia: true,
-              subtitles,
-              selectedSubtitleIndex,
-            }),
-          );
-        } else {
-          metadataList.push(
-            mapBiliSummaryToPlex(detail, deps.store, sec, {
-              includeMedia: true,
-              width: detail.dimension?.width,
-              height: detail.dimension?.height,
-              subtitles,
-              selectedSubtitleIndex,
-            }),
-          );
-        }
         continue;
       }
       const rawItem = await deps.jellyfin.getItem(jfId);
@@ -277,50 +231,6 @@ export async function handleMetadataRelated(
     });
     return;
   }
-  if (isBiliId(jfId)) {
-    const parsed = parseBiliId(jfId);
-    if (!parsed) {
-      sendPlex(req, res, { size: 0, identifier: PLEX_LIBRARY_IDENTIFIER });
-      return;
-    }
-    const sec = deps.store.getSections().find((s) => isBiliSection(s));
-    const hubs: PlexNode[] = [];
-    const [detailRes, relatedRes] = await Promise.allSettled([
-      deps.bilibili.getVideoDetail(parsed.bvid),
-      deps.bilibili.getRelatedVideos(parsed.bvid, 16),
-    ]);
-    if (detailRes.status === 'fulfilled' && detailRes.value.pages.length > 1) {
-      const detail = detailRes.value;
-      const pageNodes = detail.pages.map((p) => mapBiliPageToPlex(detail, p, deps.store, sec));
-      hubs.push({
-        title: `分P选集 (${pageNodes.length})`,
-        type: 'movie',
-        hubIdentifier: 'bilibili.pages',
-        context: 'hub.movie.similar',
-        size: pageNodes.length,
-        more: false,
-        Metadata: pageNodes,
-      });
-    }
-    if (relatedRes.status === 'fulfilled' && relatedRes.value.length > 0) {
-      const relNodes = relatedRes.value.map((v) => mapBiliSummaryToPlex(v, deps.store, sec));
-      hubs.push({
-        title: '相关推荐',
-        type: 'movie',
-        hubIdentifier: 'movie.similar',
-        context: 'hub.movie.similar',
-        size: relNodes.length,
-        more: false,
-        Metadata: relNodes,
-      });
-    }
-    sendPlex(req, res, {
-      size: hubs.length,
-      identifier: PLEX_LIBRARY_IDENTIFIER,
-      Hub: hubs,
-    });
-    return;
-  }
   const similar = await deps.jellyfin.getSimilarItems(jfId, 16);
   const metadata = await Promise.all(
     similar.map(async (item) => {
@@ -433,50 +343,6 @@ export async function handleMetadataImage(
     await proxyImage(req, res, cover);
     return;
   }
-  if (isBiliId(jfId)) {
-    const parsed = parseBiliId(jfId);
-    if (!parsed) {
-      sendHttpError(res, 404);
-      return;
-    }
-    let pic = deps.bilibili.getCachedSummary(parsed.bvid)?.pic;
-    if (!pic) {
-      try {
-        pic = (await deps.bilibili.getVideoDetail(parsed.bvid)).pic;
-      } catch {
-        pic = '';
-      }
-    }
-    if (!pic) {
-      sendHttpError(res, 404);
-      return;
-    }
-    const el = element.toLowerCase();
-    const wantsPortraitPoster =
-      el !== 'art' && el !== 'background' && !(maxWidth && maxHeight && maxWidth > maxHeight);
-    if (wantsPortraitPoster) {
-      try {
-        const rendered = await renderWidthFitPoster(pic, deps.bilibili.getMediaHeaders(), {
-          width: maxWidth,
-          height: maxHeight,
-        });
-        res.statusCode = 200;
-        res.setHeader('Content-Type', rendered.contentType);
-        res.setHeader('Cache-Control', 'public, max-age=86400');
-        res.setHeader('Content-Length', rendered.buffer.length);
-        if (req.method === 'HEAD') {
-          res.end();
-          return;
-        }
-        res.end(rendered.buffer);
-        return;
-      } catch {
-        // fallback to raw image proxy below
-      }
-    }
-    await proxyImage(req, res, pic, deps.bilibili.getMediaHeaders());
-    return;
-  }
   const el = element.toLowerCase();
   const imageType =
     el === 'art' || el === 'background'
@@ -554,33 +420,6 @@ export async function handlePhotoTranscode(
           }
         }
         await proxyImage(req, res, sample[0].cover);
-        return;
-      }
-    } else if (sec && isBiliSection(sec)) {
-      const sample = await deps.bilibili.getRecommendFeed(1).catch(() => []);
-      if (sample[0]?.pic) {
-        const isArt = secMatch[2].toLowerCase() === 'art';
-        if (!isArt) {
-          try {
-            const rendered = await renderWidthFitPoster(sample[0].pic, deps.bilibili.getMediaHeaders(), {
-              width,
-              height,
-            });
-            res.statusCode = 200;
-            res.setHeader('Content-Type', rendered.contentType);
-            res.setHeader('Cache-Control', 'public, max-age=86400');
-            res.setHeader('Content-Length', rendered.buffer.length);
-            if (req.method === 'HEAD') {
-              res.end();
-              return;
-            }
-            res.end(rendered.buffer);
-            return;
-          } catch {
-            // fallback
-          }
-        }
-        await proxyImage(req, res, sample[0].pic, deps.bilibili.getMediaHeaders());
         return;
       }
     } else if (sec) {
