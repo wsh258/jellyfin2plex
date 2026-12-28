@@ -272,7 +272,7 @@ export async function handleMyPlexClaim(
     sendHttpError(res, 403, 'Claim this server from its admin panel or by its IP address');
     return;
   }
-  if (st.claimed && st.plexToken && !(await isOwnerToken(ctx.token, deps))) {
+  if (st.claimed && st.plexToken && !(await isOwnerToken(ctx.token, deps, ctx.remoteAddress))) {
     sendHttpError(res, 403, 'Only the server owner may do this');
     return;
   }

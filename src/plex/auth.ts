@@ -18,11 +18,28 @@ const UNVERIFIED_CACHE_TTL_MS = 5 * 1000;
 const SYNC_COOLDOWN_MS = 15 * 1000;
 const REFUSAL_WARN_INTERVAL_MS = 10 * 60 * 1000;
 const OWNER_TOKENS_MAX = 100;
+// Anyone who can reach the server can make it look an unknown token up, so what that costs is bounded.
+// The limit on length is generous because Plex issues JWTs.
+const UNKNOWN_TOKEN_MAX_LENGTH = 4096;
+const NEGATIVE_CACHE_MAX = 1000;
+// Per address first, so that one address cannot use up what everybody else needs.
+const ADDRESS_LOOKUPS = { burst: 10, refillMs: 3000 };
+const ALL_LOOKUPS = { burst: 60, refillMs: 1000 };
+const LIMITED_ADDRESSES_MAX = 1000;
+const LIMIT_WARN_INTERVAL_MS = 10 * 60 * 1000;
+
+interface Bucket {
+  left: number;
+  at: number;
+}
 
 const negativeTokenCache = new Map<string, number>();
 const inFlightTokenChecks = new Map<string, Promise<boolean>>();
 let lastDynamicSyncAt = 0;
 let lastRefusalWarnAt = 0;
+const addressBuckets = new Map<string, Bucket>();
+let globalBucket: Bucket | undefined;
+let lastLimitWarnAt = 0;
 
 /** Forgets every cached token verdict, so that tokens from a previous claim stop working at once. */
 export function resetAuthCaches(): void {
@@ -30,6 +47,52 @@ export function resetAuthCaches(): void {
   inFlightTokenChecks.clear();
   lastDynamicSyncAt = 0;
   lastRefusalWarnAt = 0;
+  addressBuckets.clear();
+  globalBucket = undefined;
+  lastLimitWarnAt = 0;
+}
+
+function refill(bucket: Bucket | undefined, limit: { burst: number; refillMs: number }, now: number): Bucket {
+  if (!bucket) return { left: limit.burst, at: now };
+  const gained = Math.max(0, now - bucket.at) / limit.refillMs;
+  return { left: Math.min(limit.burst, bucket.left + gained), at: now };
+}
+
+/** Accounts for one plex.tv lookup of an unknown token, or says that it may not be made yet. */
+function takeLookupBudget(address: string): boolean {
+  const now = Date.now();
+  const own = refill(addressBuckets.get(address), ADDRESS_LOOKUPS, now);
+  const all = refill(globalBucket, ALL_LOOKUPS, now);
+  const allowed = own.left >= 1 && all.left >= 1;
+  if (allowed) {
+    own.left -= 1;
+    all.left -= 1;
+  }
+  globalBucket = all;
+  // Re-inserted, so that the first entry is the address which has been quiet for longest.
+  addressBuckets.delete(address);
+  addressBuckets.set(address, own);
+  if (addressBuckets.size > LIMITED_ADDRESSES_MAX) addressBuckets.delete(addressBuckets.keys().next().value!);
+
+  if (!allowed && now - lastLimitWarnAt >= LIMIT_WARN_INTERVAL_MS) {
+    lastLimitWarnAt = now;
+    log.warn('Too many unknown Plex tokens: refusing some without asking plex.tv', { ip: address });
+  }
+  return allowed;
+}
+
+function rememberRefusal(tokenHash: string, ttlMs: number): void {
+  const now = Date.now();
+  negativeTokenCache.delete(tokenHash);
+  if (negativeTokenCache.size >= NEGATIVE_CACHE_MAX) {
+    for (const [hash, until] of negativeTokenCache) {
+      if (until <= now) negativeTokenCache.delete(hash);
+    }
+  }
+  while (negativeTokenCache.size >= NEGATIVE_CACHE_MAX) {
+    negativeTokenCache.delete(negativeTokenCache.keys().next().value!);
+  }
+  negativeTokenCache.set(tokenHash, now + ttlMs);
 }
 
 /**
@@ -104,9 +167,10 @@ async function verifyOwnerToken(token: string, deps: PlexDeps): Promise<OwnerVer
 }
 
 /** True only for the server's own token or one plex.tv confirms is the owner's. */
-export async function isOwnerToken(token: string, deps: PlexDeps): Promise<boolean> {
+export async function isOwnerToken(token: string, deps: PlexDeps, remoteAddress: string): Promise<boolean> {
   if (!token) return false;
   if (isKnownOwnerToken(token, deps.store.getState())) return true;
+  if (token.length > UNKNOWN_TOKEN_MAX_LENGTH || !takeLookupBudget(remoteAddress)) return false;
   return (await verifyOwnerToken(token, deps)) === 'owner';
 }
 
@@ -133,6 +197,7 @@ export interface PlexRequestContext {
   token: string;
   authenticated: boolean;
   isLan: boolean;
+  remoteAddress: string;
   /** A LAN request which may be let in without a token: not one a website could have made. */
   trustedLan: boolean;
   clientId: string;
@@ -208,6 +273,7 @@ export function buildPlexContext(req: IncomingMessage, config: AppConfig, store:
     token,
     authenticated,
     isLan,
+    remoteAddress: remoteIp ?? '',
     trustedLan,
     clientId: getHeaderOrQuery(req, url, 'X-Plex-Client-Identifier') || 'unknown-client',
     product: getHeaderOrQuery(req, url, 'X-Plex-Product'),
@@ -243,18 +309,24 @@ export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDep
     return false;
   }
 
-  const now = Date.now();
-  const cachedFailUntil = negativeTokenCache.get(ctx.token);
-  if (cachedFailUntil && now < cachedFailUntil) {
+  if (ctx.token.length > UNKNOWN_TOKEN_MAX_LENGTH) return false;
+
+  // Keyed by hash, so that tokens are not held on to.
+  const tokenHash = hashToken(ctx.token);
+  const cachedFailUntil = negativeTokenCache.get(tokenHash);
+  if (cachedFailUntil && Date.now() < cachedFailUntil) {
     return false;
   }
 
-  const existingCheck = inFlightTokenChecks.get(ctx.token);
+  const existingCheck = inFlightTokenChecks.get(tokenHash);
   if (existingCheck) {
     const ok = await existingCheck;
     if (ok) ctx.authenticated = true;
     return ok;
   }
+
+  // Not cached when refused here, so that a genuine new device gets in on a later attempt.
+  if (!takeLookupBudget(ctx.remoteAddress)) return false;
 
   const sharing = isSharingAllowed(deps.config);
   const checkPromise = (async (): Promise<boolean> => {
@@ -273,15 +345,15 @@ export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDep
       const verdict = await verifyOwnerToken(ctx.token, deps);
       if (verdict === 'owner') return true;
       const ttl = verdict === 'other' ? NEGATIVE_CACHE_TTL_MS : UNVERIFIED_CACHE_TTL_MS;
-      negativeTokenCache.set(ctx.token, Date.now() + ttl);
+      rememberRefusal(tokenHash, ttl);
       if (!sharing) warnOwnerOnly(verdict);
       return false;
     } finally {
-      inFlightTokenChecks.delete(ctx.token);
+      inFlightTokenChecks.delete(tokenHash);
     }
   })();
 
-  inFlightTokenChecks.set(ctx.token, checkPromise);
+  inFlightTokenChecks.set(tokenHash, checkPromise);
   const ok = await checkPromise;
   if (ok) ctx.authenticated = true;
   return ok;

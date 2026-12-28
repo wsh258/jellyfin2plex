@@ -5,10 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { loadConfig } from '../src/config.js';
-import { buildPlexContext, resetAuthCaches, tokenGrantHash } from '../src/plex/auth.js';
+import {
+  authenticateRequest,
+  buildPlexContext,
+  isOwnerToken,
+  resetAuthCaches,
+  tokenGrantHash,
+} from '../src/plex/auth.js';
 import { cleanSubtitleText } from '../src/plex/routes/playback.js';
 import { createPlexHandler } from '../src/plex/router.js';
 import type { PlexDeps } from '../src/plex/types.js';
+import { PlexTvError } from '../src/plextv/client.js';
 import { PlexRegistrar } from '../src/plextv/registrar.js';
 import { Store } from '../src/store.js';
 
@@ -227,4 +234,49 @@ test('an oversized upstream subtitle is refused, not buffered', async (t) => {
     assert.equal(res.status, 200, requestPath);
     assert.equal(res.body.length, 2 * chunk.length);
   }
+});
+
+/** A claimed server whose plex.tv stub says that tokens starting "owner" are the owner's. */
+function makeLookupFixture(t: TestContext) {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const fixture = makeFixture(t);
+  fixture.claim();
+  const getUser = t.mock.method(fixture.registrar.serverClient, 'getUser', async (token: string) => {
+    if (!token.startsWith('owner')) throw new PlexTvError(401, 'HTTP 401');
+    return { id: 7, username: 'owner', email: 'o@example.test' };
+  });
+  const check = (token: string, address = '203.0.113.5') =>
+    authenticateRequest(fixture.context({ 'x-plex-token': token }, address), fixture.deps);
+  return { ...fixture, getUser, check };
+}
+
+test('over-long tokens are refused without asking plex.tv', async (t) => {
+  const { check, deps, getUser } = makeLookupFixture(t);
+  const long = 'owner'.padEnd(4097, 'x');
+  assert.equal(await check(long), false);
+  assert.equal(await isOwnerToken(long, deps, '203.0.113.5'), false);
+  assert.equal(getUser.mock.callCount(), 0);
+  assert.equal(await check(long.slice(0, 4096)), true);
+});
+
+test('unknown token lookups are rationed for each address', async (t) => {
+  const { check, deps, getUser } = makeLookupFixture(t);
+  for (let i = 0; i < 30; i++) assert.equal(await check(`junk-${i}`), false);
+  assert.equal(getUser.mock.callCount(), 10);
+  assert.equal(await isOwnerToken('junk-claim', deps, '203.0.113.5'), false);
+  assert.equal(await check('owner-new-device'), false);
+  assert.equal(getUser.mock.callCount(), 10, 'the claim route has no budget of its own');
+  assert.equal(await check('server-token'), true, 'stored tokens need no budget');
+  assert.equal(await check('owner-elsewhere', '198.51.100.7'), true, 'other addresses are not starved');
+
+  t.mock.timers.tick(3000);
+  assert.equal(await check('owner-new-device'), true, 'a refusal for lack of budget is not remembered');
+});
+
+test('unknown token lookups are rationed in total', async (t) => {
+  const { check, getUser } = makeLookupFixture(t);
+  for (let i = 0; i < 100; i++) await check(`junk-${i}`, `203.0.113.${i}`);
+  assert.equal(getUser.mock.callCount(), 60);
+  t.mock.timers.tick(1000);
+  assert.equal(await check('owner-new-device', '198.51.100.7'), true);
 });
