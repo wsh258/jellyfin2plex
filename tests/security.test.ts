@@ -455,6 +455,60 @@ test('shared users cannot see, stop or replace other playback sessions', async (
   assert.equal((await localRequest(port, friends)).status, 200);
 });
 
+test('owner devices on the access list act on the owner\'s sessions', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const { store, registrar, claim, start, port } = await makePlayback(t, { JELLYFIN_USERNAME: 'family' });
+  claim();
+  store.updateState({ sharedTokens: ['owner-tv', 'owner-slow', 'friend'] });
+  let online = true;
+  let answerSlow = () => {};
+  const getUser = t.mock.method(registrar.serverClient, 'getUser', async (token: string) => {
+    if (!online) throw new Error('getaddrinfo ENOTFOUND plex.tv');
+    if (token === 'owner-slow') await new Promise<void>((resolve) => (answerSlow = resolve));
+    return { id: token.startsWith('owner') ? 7 : 8, username: 'n' };
+  });
+  const seen = async (token: string) => {
+    const { status, body } = await localRequest(port, `/status/sessions?X-Plex-Token=${token}`);
+    return status === 200 ? [...body.matchAll(/sessionKey="([^"]*)"/g)].map((m) => m[1]) : status;
+  };
+  await start('start.m3u8', 'session=film&X-Plex-Token=server-token');
+
+  // No answer: not taken for the owner, and not asked about again for a while.
+  online = false;
+  assert.deepEqual(await seen('owner-tv'), []);
+  online = true;
+  assert.deepEqual(await seen('owner-tv'), []);
+  assert.equal(getUser.mock.callCount(), 1);
+  t.mock.timers.tick(5 * 60_000);
+  await seen('owner-tv'); // Asks again without waiting.
+  assert.deepEqual(await seen('owner-tv'), ['film']);
+  assert.deepEqual(await seen('friend'), []);
+  assert.deepEqual(await seen('friend'), []);
+  assert.equal(getUser.mock.callCount(), 3);
+
+  // An outage at the daily check changes nothing.
+  online = false;
+  t.mock.timers.tick(25 * 60 * 60_000);
+  assert.deepEqual(await seen('owner-tv'), ['film']);
+  assert.deepEqual(await seen('owner-tv'), ['film']);
+  assert.equal(getUser.mock.callCount(), 4);
+  online = true;
+
+  // A plex.tv which does not answer delays a request only briefly.
+  assert.deepEqual(await seen('owner-slow'), []);
+  answerSlow();
+  assert.deepEqual(await seen('owner-slow'), ['film']);
+
+  // Access still rests on the list alone.
+  assert.deepEqual(store.getState().ownerTokens, []);
+  store.updateState({ sharedTokens: ['friend'] });
+  t.mock.method(registrar, 'syncSharedTokens', async () => {});
+  getUser.mock.mockImplementation(async () => {
+    throw new PlexTvError(401, 'HTTP 401');
+  });
+  assert.equal(await seen('owner-tv'), 401);
+});
+
 test('long session ids stay distinct, and clients are given back their own', async (t) => {
   const { claim, start, port } = await makePlayback(t);
   claim();

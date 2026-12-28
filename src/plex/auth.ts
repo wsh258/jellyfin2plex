@@ -28,9 +28,16 @@ const ADDRESS_LOOKUPS = { burst: 10, refillMs: 3000 };
 const ALL_LOOKUPS = { burst: 60, refillMs: 1000 };
 const LIMITED_ADDRESSES_MAX = 1000;
 const LIMIT_WARN_INTERVAL_MS = 10 * 60 * 1000;
+// How long plex.tv's answer about a token on the access list is relied on, and a request waits for it.
+const LISTED_OWNER_TTL_MS = { owner: 24 * 60 * 60 * 1000, other: 24 * 60 * 60 * 1000, unverified: 5 * 60 * 1000 };
+const LISTED_OWNER_WAIT_MS = 3000;
+const LISTED_OWNERS_MAX = 1000;
 
 const negativeTokenCache = new Map<string, number>();
 const inFlightTokenChecks = new Map<string, Promise<boolean>>();
+/** By token hash: whether a token on the access list is one of the owner's own devices. */
+const listedOwners = new Map<string, { isOwner: boolean; until: number }>();
+const inFlightListedChecks = new Map<string, Promise<void>>();
 let lastDynamicSyncAt = 0;
 let lastRefusalWarnAt = 0;
 const addressBuckets = new AddressBuckets(ADDRESS_LOOKUPS, LIMITED_ADDRESSES_MAX);
@@ -41,6 +48,8 @@ let lastLimitWarnAt = 0;
 export function resetAuthCaches(): void {
   negativeTokenCache.clear();
   inFlightTokenChecks.clear();
+  listedOwners.clear();
+  inFlightListedChecks.clear();
   lastDynamicSyncAt = 0;
   lastRefusalWarnAt = 0;
   addressBuckets.clear();
@@ -129,7 +138,9 @@ const SESSION_KEY_MAX = 64; // What the playback managers keep of a session id.
 export function sessionNamespace(ctx: PlexRequestContext, deps: PlexDeps): string {
   const st = deps.store.getState();
   if (!ctx.token || !isClaimed(st) || !isStoredToken(ctx.token, st, deps.config)) return LAN_NAMESPACE;
-  return isKnownOwnerToken(ctx.token, st) ? OWNER_NAMESPACE : `t${hashToken(ctx.token).slice(0, 12)}`;
+  const tokenHash = hashToken(ctx.token);
+  const isOwner = isKnownOwnerToken(ctx.token, st) || listedOwners.get(tokenHash)?.isOwner;
+  return isOwner ? OWNER_NAMESPACE : `t${tokenHash.slice(0, 12)}`;
 }
 
 /** The key under which a client's session id is held here. It is never sent to clients. */
@@ -312,6 +323,48 @@ export function buildPlexContext(req: IncomingMessage, config: AppConfig, store:
 }
 
 export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDeps): Promise<boolean> {
+  if (!(await admitRequest(ctx, deps))) return false;
+  await identifyListedToken(ctx.token, deps);
+  return true;
+}
+
+/**
+ * The access list also holds the owner's own devices, without saying which they are, so plex.tv is asked
+ * once about each token in use. The answer only decides whose playback sessions the token acts on: access
+ * still rests on the list, so that a device taken off it is refused as promptly as anyone else.
+ */
+async function identifyListedToken(token: string, deps: PlexDeps): Promise<void> {
+  const st = deps.store.getState();
+  if (!token || !deps.config.enablePlexTv || !isClaimed(st)) return;
+  if (isKnownOwnerToken(token, st) || !isStoredToken(token, st, deps.config)) return;
+
+  const tokenHash = hashToken(token);
+  const known = listedOwners.get(tokenHash);
+  if (known && Date.now() < known.until) return;
+
+  let check = inFlightListedChecks.get(tokenHash);
+  if (!check) {
+    const run: Promise<void> = askTokenOwner(token, deps.registrar.serverClient, deps.store).then(({ verdict }) => {
+      // Forgotten meanwhile: the answer is about a previous claim.
+      if (inFlightListedChecks.get(tokenHash) !== run) return;
+      inFlightListedChecks.delete(tokenHash);
+      // Without an answer, what was known before still holds.
+      const isOwner = verdict === 'unverified' ? (known?.isOwner ?? false) : verdict === 'owner';
+      listedOwners.delete(tokenHash);
+      if (listedOwners.size >= LISTED_OWNERS_MAX) listedOwners.delete(listedOwners.keys().next().value!);
+      listedOwners.set(tokenHash, { isOwner, until: Date.now() + LISTED_OWNER_TTL_MS[verdict] });
+    });
+    inFlightListedChecks.set(tokenHash, run);
+    check = run;
+  }
+  // Only a first answer is worth waiting for, and a slow plex.tv must not hold playback up.
+  if (known) return;
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([check, new Promise<void>((resolve) => (timer = setTimeout(resolve, LISTED_OWNER_WAIT_MS)))]);
+  clearTimeout(timer);
+}
+
+async function admitRequest(ctx: PlexRequestContext, deps: PlexDeps): Promise<boolean> {
   if (ctx.authenticated) return true;
   if (!ctx.token) return false;
 
