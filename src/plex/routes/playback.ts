@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { createLogger } from '../../logger.js';
+import { pipeToResponse } from '../../net/pipeToResponse.js';
 import { safeDecodeURIComponent } from '../../net/requestTarget.js';
 import type { JellyfinItem, JellyfinMediaSource } from '../../jellyfin/types.js';
 import { isTokenHashStillAccepted, tokenGrantHash, type PlexRequestContext } from '../auth.js';
@@ -384,14 +385,7 @@ function pipeWebStream(res: ServerResponse, webBody: ReadableStream<Uint8Array> 
     res.end();
     return;
   }
-  const nodeStream = Readable.fromWeb(webBody as WebReadableStream<Uint8Array>);
-  nodeStream.on('error', () => {
-    if (!res.destroyed) res.destroy();
-  });
-  res.on('close', () => {
-    nodeStream.destroy();
-  });
-  nodeStream.pipe(res);
+  pipeToResponse(Readable.fromWeb(webBody as WebReadableStream<Uint8Array>), res);
 }
 
 /**
@@ -1567,11 +1561,7 @@ function serveLocalFile(res: ServerResponse, filePath: string, contentType: stri
   res.setHeader('Content-Type', contentType);
   res.setHeader('Content-Length', stat.size);
   res.setHeader('Cache-Control', 'public, max-age=60');
-  const stream = fs.createReadStream(filePath);
-  stream.on('error', () => {
-    if (!res.destroyed) res.destroy();
-  });
-  stream.pipe(res);
+  pipeToResponse(fs.createReadStream(filePath), res);
 }
 
 function collectTranscodeSessionIds(ctx: PlexRequestContext): string[] {

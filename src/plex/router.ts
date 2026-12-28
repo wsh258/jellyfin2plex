@@ -64,13 +64,15 @@ const log = createLogger('plex-router');
 
 export interface PlexRouterOptions {
   deps: PlexDeps;
+  /** How often the notification stream sends a keepalive and re-checks its token. */
+  eventKeepaliveMs?: number;
 }
 
 export function createPlexHandler(options: PlexRouterOptions): (req: IncomingMessage, res: ServerResponse) => void {
   const { deps } = options;
 
   return (req: IncomingMessage, res: ServerResponse) => {
-    void dispatch(req, res, deps).catch((err) => {
+    void dispatch(req, res, options).catch((err) => {
       if (err instanceof BadRequestError) {
         log.debug('Bad request', { method: req.method, err: err.message });
         answerFailure(res, 400);
@@ -90,7 +92,7 @@ export function createPlexHandler(options: PlexRouterOptions): (req: IncomingMes
 async function dispatch(
   req: IncomingMessage,
   res: ServerResponse,
-  deps: PlexDeps,
+  { deps, eventKeepaliveMs }: PlexRouterOptions,
 ): Promise<void> {
   setPlexCorsHeaders(req, res);
   parseRequestUrl(req); // Malformed requests are refused before anything else, preflights included.
@@ -199,7 +201,7 @@ async function dispatch(
     return;
   }
   if (pathname === '/:/eventsource/notifications') {
-    handleEventSource(req, res);
+    handleEventSource(res, ctx, deps, eventKeepaliveMs);
     return;
   }
   if (pathname === '/:/websockets/notifications') {

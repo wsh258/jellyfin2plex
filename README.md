@@ -148,6 +148,8 @@ Everyone who uses this server acts as **one Jellyfin user**: they see that user'
 
 `ALLOW_UNAUTHENTICATED_LAN=true`, and the period before the server is claimed, let anyone on the LAN in as the mapped user regardless of the above.
 
+The notification stream an app keeps open (`/:/eventsource/notifications`) is ended within about 20 seconds of its token being revoked.
+
 ---
 
 ## Web admin panel
@@ -172,6 +174,18 @@ It covers all day-to-day administration:
 - **Source server and library management**: view the Jellyfin server version and currently bound user, and refresh all Jellyfin library sections with one click.
 - **Playback and subtitle settings**: switch the global ASS subtitle mode on the fly (`sidecar` soft subtitles without burn-in / `burn` server-side burn-in), view and clear the `.strm` `ffprobe` probe cache, and check that `ffmpeg` is available.
 - **Active session status**: view connected clients and details of the library `sectionId` and type mappings.
+
+---
+
+## Connection limits
+
+So that stalled or hostile clients cannot tie up the service, a connection to the Plex port is closed if:
+
+- it sends nothing for 15 seconds after connecting, or has not finished its TLS handshake and request headers within 30 seconds;
+- a request body has not arrived 60 seconds after its headers;
+- it is idle for about a minute between requests, or has not sent the headers of its next request about 95 seconds after the previous response.
+
+A response which is being sent is never timed out, so long direct plays and paused players are unaffected. The Plex port accepts 512 connections at once and the admin port 64; further ones are refused. There is no per-address limit, as clients behind Docker NAT or a reverse proxy can share one address, so someone who keeps reconnecting can still fill the Plex port. Do not rely on these limits as protection for a server exposed to the internet.
 
 ---
 

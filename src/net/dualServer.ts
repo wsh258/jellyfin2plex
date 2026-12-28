@@ -14,9 +14,35 @@ export interface DualServerOptions {
   fallbackCommonName?: string;
   /** How long a new connection may stay silent before it is dropped. */
   firstByteTimeoutMs?: number;
+  /** How long a new connection has to finish its TLS handshake and first request headers. */
+  headersTimeoutMs?: number;
+  /** How long a request body may take to arrive after its headers. */
+  requestTimeoutMs?: number;
+  /** How long an idle keep-alive connection is kept. */
+  keepAliveTimeoutMs?: number;
+  maxConnections?: number;
 }
 
 const FIRST_BYTE_TIMEOUT_MS = 15_000;
+const HEADERS_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_MS = 60_000;
+const KEEP_ALIVE_TIMEOUT_MS = 65_000;
+// Room for dozens of clients holding ten to twenty connections each (artwork is fetched in parallel),
+// while leaving descriptors for upstream requests where the limit is 1024.
+const MAX_CONNECTIONS = 512;
+const DROP_WARN_INTERVAL_MS = 60_000;
+
+interface Connection {
+  socket: net.Socket;
+  /** Requests whose response is not finished. */
+  activeRequests: number;
+  /** Runs only while no response is in progress: the next request's headers must arrive before it. */
+  headersDeadline?: NodeJS.Timeout;
+  bodyDeadlines: Set<NodeJS.Timeout>;
+}
+
+/** The same for an accepted socket and for the TLS socket wrapped around it. */
+const connectionKey = (socket: net.Socket) => `${socket.remoteAddress} ${socket.remotePort} ${socket.localAddress}`;
 
 /**
  * Single-port HTTP + HTTPS server using TLS ClientHello peeking (first byte 0x16),
@@ -30,6 +56,11 @@ export class DualServer {
   private currentKeyPem: string;
   private isSelfSigned = true;
   private boundPort = 0;
+  private readonly connections = new Map<string, Connection>();
+  private readonly headersTimeoutMs: number;
+  private readonly requestTimeoutMs: number;
+  private readonly keepAliveTimeoutMs: number;
+  private lastDropWarnAt = 0;
 
   constructor(options: DualServerOptions) {
     if (options.certPem && options.keyPem) {
@@ -43,9 +74,18 @@ export class DualServer {
       this.isSelfSigned = true;
     }
 
-    this.httpServer = http.createServer(options.handler);
-    this.httpServer.keepAliveTimeout = 65_000;
-    this.httpServer.headersTimeout = 66_000;
+    this.headersTimeoutMs = options.headersTimeoutMs ?? HEADERS_TIMEOUT_MS;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    this.keepAliveTimeoutMs = options.keepAliveTimeoutMs ?? KEEP_ALIVE_TIMEOUT_MS;
+    const handler: http.RequestListener = (req, res) => {
+      this.trackRequest(req, res);
+      options.handler(req, res);
+    };
+
+    // These servers never listen, so Node never enforces their headersTimeout or requestTimeout; the
+    // deadlines are kept here instead. Node's keepAliveTimeout is a socket timeout and does work.
+    this.httpServer = http.createServer(handler);
+    this.httpServer.keepAliveTimeout = this.keepAliveTimeoutMs;
 
     this.tlsServer = https.createServer(
       {
@@ -53,10 +93,9 @@ export class DualServer {
         cert: this.currentCertPem,
         minVersion: 'TLSv1.2',
       },
-      options.handler,
+      handler,
     );
-    this.tlsServer.keepAliveTimeout = 65_000;
-    this.tlsServer.headersTimeout = 66_000;
+    this.tlsServer.keepAliveTimeout = this.keepAliveTimeoutMs;
 
     // No 'clientError' listener: Node's default answers unparsable requests with 400, then closes.
     this.tlsServer.on('tlsClientError', (err, socket) => {
@@ -68,6 +107,21 @@ export class DualServer {
     this.netServer = net.createServer((socket) => {
       socket.on('error', () => {
         if (!socket.destroyed) socket.destroy();
+      });
+
+      if (socket.remoteAddress === undefined) {
+        socket.destroy(); // Already reset by the client.
+        return;
+      }
+      const key = connectionKey(socket);
+      const connection: Connection = { socket, activeRequests: 0, bodyDeadlines: new Set() };
+      this.connections.set(key, connection);
+      // A deadline, not an inactivity timeout: covers the ClientHello, the handshake and the headers.
+      this.expectHeaders(connection, this.headersTimeoutMs);
+      socket.once('close', () => {
+        clearTimeout(connection.headersDeadline);
+        for (const timer of connection.bodyDeadlines) clearTimeout(timer);
+        if (this.connections.get(key) === connection) this.connections.delete(key);
       });
 
       // A plain timer, cleared on the first byte, so that nothing carries over to the HTTP/TLS server.
@@ -94,8 +148,43 @@ export class DualServer {
 
       socket.once('data', onFirstChunk);
     });
+    this.netServer.maxConnections = options.maxConnections ?? MAX_CONNECTIONS;
+    this.netServer.on('drop', () => {
+      if (Date.now() - this.lastDropWarnAt < DROP_WARN_INTERVAL_MS) return;
+      this.lastDropWarnAt = Date.now();
+      log.warn('Refused a connection: too many are open', { max: this.netServer.maxConnections });
+    });
     // An unheard 'error' after startup (e.g. a failed accept) would end the process.
     this.netServer.on('error', (err) => log.error('Server error', { err: err.message }));
+  }
+
+  private expectHeaders(connection: Connection, timeoutMs: number): void {
+    clearTimeout(connection.headersDeadline);
+    connection.headersDeadline = setTimeout(() => connection.socket.destroy(), timeoutMs);
+  }
+
+  /** Lifts the headers deadline while a response is in progress, however long that takes. */
+  private trackRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const connection = this.connections.get(connectionKey(req.socket));
+    if (!connection) return;
+    connection.activeRequests++;
+    clearTimeout(connection.headersDeadline);
+    res.once('close', () => {
+      connection.activeRequests--;
+      if (connection.activeRequests > 0 || connection.socket.destroyed) return;
+      // Node closes a silent connection after keepAliveTimeout. This also bounds one which keeps
+      // sending: when its next request starts cannot be seen, so both timeouts are allowed.
+      this.expectHeaders(connection, this.keepAliveTimeoutMs + this.headersTimeoutMs);
+    });
+    // The parser has finished a request without a body by the next tick.
+    process.nextTick(() => {
+      if (req.complete || connection.socket.destroyed) return;
+      const timer = setTimeout(() => {
+        connection.bodyDeadlines.delete(timer);
+        if (!req.complete) connection.socket.destroy();
+      }, this.requestTimeoutMs);
+      connection.bodyDeadlines.add(timer);
+    });
   }
 
   updateCert(certPem: string, keyPem: string, isSelfSigned = false): void {
@@ -138,13 +227,14 @@ export class DualServer {
     return this.boundPort;
   }
 
+  /** Stops accepting and cuts every connection, whatever it is doing. */
   close(): Promise<void> {
     return new Promise((resolve) => {
-      this.httpServer.closeAllConnections?.();
-      this.tlsServer.closeAllConnections?.();
       this.netServer.close(() => {
         resolve();
       });
+      // The HTTP and TLS servers do not track connections they did not accept themselves.
+      for (const { socket } of this.connections.values()) socket.destroy();
     });
   }
 }

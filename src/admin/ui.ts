@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
 import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
 import { createLogger, redactText } from '../logger.js';
 import { isSameOrigin } from '../net/origin.js';
@@ -609,4 +610,16 @@ export function createAdminHandler(ctx: AdminContext): RequestListener {
       answerFailure(res, 500);
     });
   };
+}
+
+const ADMIN_MAX_CONNECTIONS = 64;
+
+/** The admin server listens itself, so Node enforces these timeouts; they are tighter than its own. */
+export function createAdminServer(ctx: AdminContext, timeouts: http.ServerOptions = {}): http.Server {
+  const server = http.createServer(
+    { headersTimeout: 30_000, requestTimeout: 60_000, connectionsCheckingInterval: 5_000, ...timeouts },
+    createAdminHandler(ctx),
+  );
+  server.maxConnections = ADMIN_MAX_CONNECTIONS;
+  return server;
 }

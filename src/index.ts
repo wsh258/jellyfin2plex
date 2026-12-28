@@ -1,6 +1,6 @@
-import http from 'node:http';
+import type http from 'node:http';
 import { resolveAdminToken } from './admin/token.js';
-import { createAdminHandler } from './admin/ui.js';
+import { createAdminServer } from './admin/ui.js';
 import { loadConfig } from './config.js';
 import { JellyfinClient } from './jellyfin/client.js';
 import { createLogger, describeError, setLogLevel } from './logger.js';
@@ -92,7 +92,7 @@ async function main(): Promise<void> {
       hasRealCert: () => dualServer?.hasRealCert() ?? false,
       adminToken: resolveAdminToken(config.dataDir, config.adminToken),
     };
-    adminServer = http.createServer(createAdminHandler(adminCtx));
+    adminServer = createAdminServer(adminCtx);
     await new Promise<void>((resolve, reject) => {
       adminServer!.once('error', reject);
       adminServer!.listen(config.adminPort, '0.0.0.0', () => {
@@ -115,6 +115,7 @@ async function main(): Promise<void> {
     disposePlaybackManagers();
     store.flushIdMap();
     adminServer?.close();
+    adminServer?.closeAllConnections();
     if (dualServer) {
       await dualServer.close();
     }

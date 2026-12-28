@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -8,15 +8,17 @@ import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import tls from 'node:tls';
+import { fileURLToPath } from 'node:url';
 import { test, type TestContext } from 'node:test';
 import { ADMIN_TOKEN_FILE, resolveAdminToken } from '../src/admin/token.js';
 import { createLogger, describeError, redactText, unredacted } from '../src/logger.js';
-import { createAdminHandler, handleAdminRequest, type AdminContext } from '../src/admin/ui.js';
+import { createAdminHandler, createAdminServer, handleAdminRequest, type AdminContext } from '../src/admin/ui.js';
 import { loadConfig } from '../src/config.js';
 import { JellyfinClient } from '../src/jellyfin/client.js';
-import { DualServer } from '../src/net/dualServer.js';
+import { DualServer, type DualServerOptions } from '../src/net/dualServer.js';
+import { pipeToResponse } from '../src/net/pipeToResponse.js';
 import { authenticateRequest, buildPlexContext, resetAuthCaches } from '../src/plex/auth.js';
 import { estimateMediaSize, mapJellyfinItemToPlex, normalizeContainer, ticksToMs } from '../src/plex/mapper.js';
 import { buildSplitDashMpd, resetFfmpegAvailability } from '../src/plex/playback/dashManager.js';
@@ -2795,4 +2797,410 @@ test('the container entrypoint checks the data directory before starting the ser
   const readOnly = run(fresh);
   fs.chmodSync(fresh, 0o700); // Before tempDir removes it.
   assert.match(readOnly.stderr, /is not writable/);
+});
+
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// Far apart, so that a loaded machine does not turn one outcome into the other.
+const FAST_TIMEOUTS = { firstByteTimeoutMs: 400, headersTimeoutMs: 600, requestTimeoutMs: 600, keepAliveTimeoutMs: 400 };
+const CLOSE_LIMIT_MS = 6000;
+/** Longer than every one of FAST_TIMEOUTS, alone or added together. */
+const LONGER_THAN_TIMEOUTS_MS = 2500;
+
+/** Like Promise.race with a pause, but leaves no timer behind to hold up the run. */
+async function within<T>(promise: Promise<T>, ms: number): Promise<T | 'timed out'> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<'timed out'>((resolve) => (timer = setTimeout(() => resolve('timed out'), ms)));
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
+async function startDual(t: TestContext, handler: http.RequestListener, options: Partial<DualServerOptions> = {}) {
+  const server = new DualServer({ handler, fallbackCommonName: 'localhost', ...FAST_TIMEOUTS, ...options });
+  const port = await server.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  return { server, port };
+}
+
+/** A raw client connection; "closed" resolves when the server (or the test) ends it. */
+async function openClient(port: number, secure: boolean) {
+  const socket = secure
+    ? tls.connect({ port, host: '127.0.0.1', rejectUnauthorized: false })
+    : net.connect(port, '127.0.0.1');
+  const client = {
+    socket,
+    bytes: 0,
+    head: '',
+    isClosed: false,
+    closed: new Promise<void>((resolve) => socket.once('close', () => resolve())),
+    async waitFor(text: string) {
+      const deadline = Date.now() + CLOSE_LIMIT_MS;
+      while (!client.head.includes(text)) {
+        assert.ok(Date.now() < deadline && !client.isClosed, `never received ${text}`);
+        await pause(10);
+      }
+    },
+  };
+  socket.on('error', () => {});
+  socket.on('close', () => (client.isClosed = true));
+  socket.on('data', (chunk: Buffer) => {
+    client.bytes += chunk.length;
+    if (client.head.length < 100_000) client.head += chunk.toString('latin1');
+  });
+  await new Promise<void>((resolve) => socket.once(secure ? 'secureConnect' : 'connect', () => resolve()));
+  return client;
+}
+
+type Client = Awaited<ReturnType<typeof openClient>>;
+
+/** Sends a byte now and then, which an inactivity timeout would never catch. */
+function drip(client: Client, text: string): void {
+  let sent = 0;
+  const timer = setInterval(() => client.socket.write(text[sent++ % text.length]), 100);
+  client.socket.once('close', () => clearInterval(timer));
+}
+
+async function assertDisconnected(client: Client, what: string): Promise<void> {
+  await within(client.closed, CLOSE_LIMIT_MS);
+  const closed = client.isClosed;
+  client.socket.destroy();
+  assert.ok(closed, `${what} was not disconnected`);
+}
+
+const GET = 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n';
+const HALF_HEADERS = 'GET / HTTP/1.1\r\nHost: loc';
+const HALF_BODY = 'POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\nabc';
+/** The start of a TLS record which announces far more than will ever follow. */
+const PARTIAL_HELLO = Buffer.from([0x16, 0x03, 0x01, 0x02, 0x00, 0x01]);
+
+for (const secure of [false, true]) {
+  const scheme = secure ? 'HTTPS' : 'HTTP';
+
+  test(`DualServer disconnects clients which do not finish a request over ${scheme}`, async (t) => {
+    const { port } = await startDual(t, (req, res) => {
+      // Answers early when asked to, leaving the body unread; otherwise waits for all of it.
+      if (req.url === '/early') res.end('early');
+      else req.on('end', () => res.end('ok')).resume();
+    });
+    const stall = async (what: string, act: (client: Client) => void | Promise<void>, tlsClient = secure) => {
+      const client = await openClient(port, tlsClient);
+      await act(client);
+      await assertDisconnected(client, what);
+    };
+    const second = (then: (client: Client) => void) => async (client: Client) => {
+      client.socket.write(GET);
+      await client.waitFor('ok');
+      then(client);
+    };
+    const cases = [
+      stall('silence', () => {}),
+      stall('half headers', (c) => void c.socket.write(HALF_HEADERS)),
+      stall('dripped headers', (c) => drip(c, HALF_HEADERS)),
+      stall('unfinished body', (c) => void c.socket.write(HALF_BODY)),
+      stall('dripped body', (c) => (c.socket.write(HALF_BODY), drip(c, 'a'))),
+      stall('body left unfinished after the response', (c) => (c.socket.write(HALF_BODY.replace('/', '/early')), drip(c, 'a'))),
+      stall('half headers in a second request', second((c) => void c.socket.write(HALF_HEADERS))),
+      stall('a dripped second request', second((c) => drip(c, HALF_HEADERS))),
+      stall('blank lines after a response', second((c) => drip(c, '\r\n'))),
+      stall('an unfinished second body', second((c) => void c.socket.write(HALF_BODY))),
+    ];
+    if (secure) {
+      cases.push(
+        stall('a partial ClientHello', (c) => void c.socket.write(PARTIAL_HELLO), false),
+        stall('a dripped ClientHello', (c) => (c.socket.write(PARTIAL_HELLO), drip(c, 'a')), false),
+      );
+    }
+    await Promise.all(cases);
+  });
+
+  test(`DualServer closes idle keep-alive connections over ${scheme}`, async (t) => {
+    // The headers deadline is out of the way, so only keepAliveTimeout can close it in time.
+    const { port } = await startDual(t, (_req, res) => res.end('ok'), { headersTimeoutMs: 60_000 });
+    const client = await openClient(port, secure);
+    client.socket.write(GET);
+    await client.waitFor('ok');
+    await pause(100);
+    client.socket.write(GET);
+    await pause(100);
+    assert.equal(client.head.split('200 OK').length, 3);
+    await assertDisconnected(client, 'an idle connection');
+  });
+
+  test(`DualServer never cuts a response which is in progress over ${scheme}`, async (t) => {
+    const size = 32 * 1024 * 1024;
+    const { port } = await startDual(t, (req, res) => {
+      if (req.url === '/big') {
+        res.setHeader('Content-Length', size);
+        res.end(Buffer.alloc(size));
+      } else if (req.url === '/late') {
+        setTimeout(() => res.end('late-done'), LONGER_THAN_TIMEOUTS_MS);
+      } else if (req.url === '/stream') {
+        res.write('start');
+        const tick = setInterval(() => res.write('.'), 100);
+        setTimeout(() => (clearInterval(tick), res.end('stream-done')), LONGER_THAN_TIMEOUTS_MS);
+      } else if (req.url === '/quiet') {
+        // Nothing moves in either direction, as with an event stream between keepalives.
+        res.write('start');
+        setTimeout(() => res.end('quiet-done'), LONGER_THAN_TIMEOUTS_MS);
+      } else {
+        res.end('ok');
+      }
+    });
+    const request = (target: string) => GET.replace('/', target);
+    await Promise.all(
+      ['late', 'stream', 'quiet'].flatMap((name) =>
+        [false, true].map(async (reused) => {
+          const client = await openClient(port, secure);
+          if (reused) {
+            client.socket.write(GET);
+            await client.waitFor('ok');
+          }
+          client.socket.write(request(`/${name}`));
+          await client.waitFor(`${name}-done`);
+          client.socket.destroy();
+        }),
+      ),
+    );
+
+    // A paused player: reads nothing for a long time, then carries on.
+    for (const reused of [false, true]) {
+      const client = await openClient(port, secure);
+      if (reused) {
+        client.socket.write(GET);
+        await client.waitFor('ok');
+      }
+      const before = client.bytes;
+      client.socket.write(request('/big'));
+      client.socket.pause();
+      await pause(LONGER_THAN_TIMEOUTS_MS);
+      client.socket.resume();
+      const deadline = Date.now() + 20_000;
+      while (client.bytes - before < size && !client.isClosed && Date.now() < deadline) await pause(20);
+      assert.ok(client.bytes - before > size, `only ${client.bytes - before} bytes arrived`);
+      client.socket.destroy();
+    }
+  });
+
+  test(`DualServer.close ends promptly with every kind of connection open over ${scheme}`, async (t) => {
+    // Default timeouts, so that nothing expires by itself.
+    const server = new DualServer({
+      handler: (req, res) => {
+        if (req.url === '/stream') res.write('streaming');
+        else if (req.method === 'GET') res.end('ok');
+      },
+      fallbackCommonName: 'localhost',
+    });
+    const port = await server.listen(0, '127.0.0.1');
+    const clients: Client[] = [];
+    const open = async (payload: string | Buffer, tlsClient = secure) => {
+      const client = await openClient(port, tlsClient);
+      clients.push(client);
+      client.socket.write(payload);
+      return client;
+    };
+    await open('');
+    await open(HALF_HEADERS);
+    await open(HALF_BODY);
+    await (await open(GET)).waitFor('ok');
+    await (await open(GET.replace('/', '/stream'))).waitFor('streaming');
+    if (secure) await open(PARTIAL_HELLO, false);
+    await pause(100);
+
+    const started = Date.now();
+    await server.close();
+    assert.ok(Date.now() - started < 3000, 'close() was slow');
+    await Promise.all(clients.map((client) => assertDisconnected(client, 'a client of a closed server')));
+  });
+}
+
+test('DualServer refuses connections beyond its limit', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const { port } = await startDual(t, (_req, res) => res.end('ok'), {
+    maxConnections: 2,
+    firstByteTimeoutMs: 30_000,
+    headersTimeoutMs: 30_000,
+  });
+  const held = [await openClient(port, false), await openClient(port, false)];
+  const extra = await openClient(port, false);
+  await assertDisconnected(extra, 'a connection over the limit');
+  assert.ok(held.every((client) => !client.isClosed));
+  for (const client of held) client.socket.destroy();
+});
+
+test('the admin server enforces timeouts and limits connections', async (t) => {
+  const { deps } = makeClaimFixture(t);
+  const server = createAdminServer(
+    { deps, hasRealCert: () => false, adminToken: ADMIN_TEST_TOKEN },
+    { headersTimeout: 500, requestTimeout: 500, connectionsCheckingInterval: 100 },
+  );
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => (server.closeAllConnections(), server.close()));
+  const port = (server.address() as net.AddressInfo).port;
+  assert.equal(server.maxConnections, 64);
+  for (const payload of [HALF_HEADERS, HALF_BODY]) {
+    const client = await openClient(port, false);
+    drip(client, 'a');
+    client.socket.write(payload);
+    await assertDisconnected(client, 'a stalled admin client');
+  }
+});
+
+test('the notification stream ends when its token is revoked and leaves no timer behind', async (t) => {
+  const { deps, store } = makeClaimFixture(t);
+  store.updateState({ claimed: true, plexToken: 'plex-token', ownerTokens: [{ token: 'device', verifiedAt: Date.now() }] });
+  const { port } = await startDual(t, createPlexHandler({ deps, eventKeepaliveMs: 50 }));
+  const open = async (token: string) => {
+    const client = await openClient(port, false);
+    client.socket.write(`GET /:/eventsource/notifications?X-Plex-Token=${token} HTTP/1.1\r\nHost: localhost\r\n\r\n`);
+    await client.waitFor(': keepalive');
+    return client;
+  };
+  const revoked = await open('device');
+  const kept = await open('plex-token');
+  const interval = t.mock.method(globalThis, 'clearInterval');
+
+  store.updateState({ ownerTokens: [] });
+  // The chunked response is completed, after which the idle connection is closed.
+  await revoked.waitFor('\r\n0\r\n\r\n');
+  const seen = kept.bytes;
+  await pause(200);
+  assert.ok(kept.bytes > seen && !kept.head.includes('\r\n0\r\n\r\n'), 'a valid stream was ended');
+  revoked.socket.destroy();
+
+  const cleared = interval.mock.callCount();
+  kept.socket.destroy();
+  await pause(200);
+  assert.ok(interval.mock.callCount() > cleared, 'the timer of a departed client was not cleared');
+});
+
+test('pipeToResponse releases its source if the client has already gone', async (t) => {
+  let source: Readable | undefined;
+  let finished = () => {};
+  const done = new Promise<void>((resolve) => (finished = resolve));
+  const port = await listenOnLoopback(t, (_req, res) => {
+    res.once('close', () => {
+      source = new Readable({ read() {} });
+      pipeToResponse(source, res);
+      finished();
+    });
+  });
+  const client = await openClient(port, false);
+  client.socket.write(GET);
+  await pause(100);
+  client.socket.destroy();
+  await done;
+  assert.equal(source?.destroyed, true);
+});
+
+test('a local HLS segment file is closed when the client leaves early', async (t) => {
+  if (!fs.existsSync('/proc/self/fd')) return t.skip('needs /proc');
+  const dir = fs.realpathSync(tempDir(t, 'j2p-seg-'));
+  const segment = path.join(dir, 'seg_00000.ts');
+  fs.writeFileSync(segment, Buffer.alloc(32 * 1024 * 1024));
+  const manager = new LocalHlsManager(path.join(dir, 'root'));
+  t.after(() => manager.dispose());
+  const session = { dir, stopping: false, baseSegNum: 0, generation: 0, restarting: null, lastAccess: 0 };
+  (manager as unknown as { sessions: Map<string, unknown> }).sessions.set('s', session);
+  const openCount = () =>
+    fs.readdirSync('/proc/self/fd').filter((fd) => {
+      try {
+        return fs.readlinkSync(`/proc/self/fd/${fd}`) === segment;
+      } catch {
+        return false;
+      }
+    }).length;
+  const port = await listenOnLoopback(t, (req, res) => void manager.serveAsset(req, res, 's', 'seg_00000.ts'));
+
+  const client = await openClient(port, false);
+  client.socket.write(GET);
+  await client.waitFor('200 OK');
+  client.socket.pause();
+  await pause(100);
+  assert.equal(openCount(), 1);
+  client.socket.destroy();
+  for (let i = 0; i < 100 && openCount() > 0; i++) await pause(20);
+  assert.equal(openCount(), 0);
+});
+
+test('an upstream stream is dropped when the client leaves a proxied direct play', async (t) => {
+  let respondAfterMs = 0;
+  let upstreamOpen = 0;
+  const jfPort = await listenOnLoopback(t, (_req, res) => {
+    upstreamOpen++;
+    res.once('close', () => upstreamOpen--);
+    setTimeout(() => res.write(Buffer.alloc(64 * 1024)), respondAfterMs);
+  });
+  // Not makeClaimFixture, which replaces fetch: the loopback upstream has to be reached.
+  const dataDir = tempDir(t, 'j2p-direct-');
+  const store = new Store(dataDir);
+  store.updateState({ claimed: true, plexToken: 'plex-token' });
+  const jellyfin = {
+    buildUrl: () => `http://127.0.0.1:${jfPort}/stream`,
+    authHeaders: () => ({}),
+    getItem: async () => ({ Id: 'local', Name: 'local', MediaSources: [{ Id: 'src1', Container: 'mkv' }] }),
+  };
+  const config = loadConfig({ JELLYFIN_URL: `http://127.0.0.1:${jfPort}`, JELLYFIN_API_KEY: 'key', DATA_DIR: dataDir });
+  const deps = { config, store, jellyfin, activeSessions: new Map() } as unknown as PlexDeps;
+  const part = store.getOrAssignRatingKey('local');
+  const { port } = await startDual(t, createPlexHandler({ deps }));
+  const request = `GET /library/parts/${part}/file.mkv?X-Plex-Token=plex-token HTTP/1.1\r\nHost: localhost\r\n\r\n`;
+
+  // Leaving during the stream, and leaving before Jellyfin has answered.
+  for (const delay of [0, 500]) {
+    respondAfterMs = delay;
+    const client = await openClient(port, false);
+    client.socket.write(request);
+    if (delay === 0) await client.waitFor('200 OK');
+    else await pause(150);
+    assert.equal(upstreamOpen, 1);
+    client.socket.destroy();
+    for (let i = 0; i < 200 && upstreamOpen > 0; i++) await pause(20);
+    assert.equal(upstreamOpen, 0, `upstream left open (answering after ${delay} ms)`);
+  }
+});
+
+test('SIGTERM ends the service promptly with connections held open', async (t) => {
+  const freePort = async () => {
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const { port } = probe.address() as net.AddressInfo;
+    await new Promise((resolve) => probe.close(resolve));
+    return port;
+  };
+  const plexPort = await freePort();
+  const adminPort = await freePort();
+  const dataDir = tempDir(t, 'j2p-stop-');
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../src/index.js', import.meta.url))], {
+    cwd: dataDir,
+    env: {
+      PATH: process.env.PATH,
+      DATA_DIR: dataDir,
+      PLEX_PORT: String(plexPort),
+      ADMIN_PORT: String(adminPort),
+      JELLYFIN_URL: 'http://127.0.0.1:9',
+      JELLYFIN_API_KEY: 'key',
+      ENABLE_PLEX_TV: 'false',
+      ENABLE_GDM: 'false',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => void child.kill('SIGKILL'));
+  let output = '';
+  child.stdout.on('data', (chunk) => (output += chunk));
+  child.stderr.on('data', (chunk) => (output += chunk));
+  const exited = new Promise<number | null>((resolve) => child.once('exit', (code) => resolve(code)));
+  for (let i = 0; i < 500 && !output.includes('Admin Web UI listening'); i++) await pause(20);
+  assert.match(output, /Admin Web UI listening/);
+  await pause(500); // The signal handlers are installed just after.
+
+  for (const [port, secure] of [[plexPort, false], [plexPort, true], [adminPort, false]] as const) {
+    (await openClient(port, secure)).socket.write(HALF_HEADERS);
+  }
+  const eventStream = await openClient(plexPort, false);
+  eventStream.socket.write('GET /:/eventsource/notifications HTTP/1.1\r\nHost: localhost\r\n\r\n');
+  await eventStream.waitFor('event: ping');
+
+  const started = Date.now();
+  child.kill('SIGTERM');
+  assert.equal(await within(exited, 8000), 0);
+  assert.ok(Date.now() - started < 5000);
 });

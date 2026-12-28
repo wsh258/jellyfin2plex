@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { VirtualSection } from '../../store.js';
 import { isSameOrigin } from '../../net/origin.js';
-import { isOwnerToken, type PlexRequestContext } from '../auth.js';
+import { isOwnerToken, isTokenHashStillAccepted, tokenGrantHash, type PlexRequestContext } from '../auth.js';
 import { redactText } from '../../logger.js';
 import { sendHttpError, sendPlex, type MediaContainer, type PlexNode } from '../serializer.js';
 import {
@@ -538,7 +538,16 @@ export function handleStatusSessions(req: IncomingMessage, res: ServerResponse, 
   sendPlex(req, res, { size: metadata.length, Metadata: metadata });
 }
 
-export function handleEventSource(req: IncomingMessage, res: ServerResponse): void {
+const EVENT_KEEPALIVE_MS = 20_000;
+
+export function handleEventSource(
+  res: ServerResponse,
+  ctx: PlexRequestContext,
+  deps: PlexDeps,
+  keepaliveMs = EVENT_KEEPALIVE_MS,
+): void {
+  if (res.destroyed) return; // The client left while being authenticated: 'close' will not come again.
+  const tokenHash = tokenGrantHash(ctx, deps);
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
@@ -551,10 +560,16 @@ export function handleEventSource(req: IncomingMessage, res: ServerResponse): vo
       clearInterval(timer);
       return;
     }
+    // The stream stays open indefinitely, so revoked access has to be looked for.
+    if (tokenHash && !isTokenHashStillAccepted(tokenHash, deps)) {
+      clearInterval(timer);
+      res.end();
+      return;
+    }
     res.write(': keepalive\n\n');
-  }, 20_000);
+  }, keepaliveMs);
   timer.unref?.();
-  req.on('close', () => {
+  res.on('close', () => {
     clearInterval(timer);
   });
 }

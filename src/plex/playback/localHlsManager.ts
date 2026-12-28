@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { createLogger } from '../../logger.js';
+import { pipeToResponse } from '../../net/pipeToResponse.js';
 import { readLines, sanitizeMediaOutput } from './mediaOutput.js';
 import { sanitizeSessionId } from './dashManager.js';
 
@@ -569,11 +570,7 @@ export class LocalHlsManager {
         this.pruneOldSegments(session.dir, localNum);
         return;
       }
-      const stream = fs.createReadStream(targetPath);
-      stream.on('error', () => {
-        if (!res.destroyed) res.destroy();
-      });
-      stream.pipe(res);
+      pipeToResponse(fs.createReadStream(targetPath), res);
       this.pruneOldSegments(session.dir, localNum);
       return;
     }
