@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { VirtualSection } from '../../store.js';
 import { hasUnforgeableHost, isSameOrigin } from '../../net/origin.js';
-import { isOwnerToken, isTokenHashStillAccepted, tokenGrantHash, type PlexRequestContext } from '../auth.js';
+import { isGrantStillValid, isOwnerToken, type PlexRequestContext } from '../auth.js';
 import { redactText } from '../../logger.js';
 import { sendHttpError, sendPlex, type MediaContainer, type PlexNode } from '../serializer.js';
 import {
@@ -552,7 +552,11 @@ export function handleEventSource(
   keepaliveMs = EVENT_KEEPALIVE_MS,
 ): void {
   if (res.destroyed) return; // The client left while being authenticated: 'close' will not come again.
-  const tokenHash = tokenGrantHash(ctx, deps);
+  const { access } = ctx;
+  if (!isGrantStillValid(access, deps)) {
+    sendHttpError(res, 401);
+    return;
+  }
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
@@ -565,8 +569,8 @@ export function handleEventSource(
       clearInterval(timer);
       return;
     }
-    // The stream stays open indefinitely, so revoked access has to be looked for.
-    if (tokenHash && !isTokenHashStillAccepted(tokenHash, deps)) {
+    // The stream stays open indefinitely, so withdrawn access has to be looked for.
+    if (!isGrantStillValid(access, deps)) {
       clearInterval(timer);
       res.end();
       return;

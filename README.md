@@ -155,7 +155,7 @@ So that websites cannot use this through a browser on your LAN, a request is let
 
 If you reach an unclaimed server through any other host name (a public domain or a reverse proxy, say), Plex apps are refused: claim it from the admin panel first. Requests carrying a stored token are not affected.
 
-The notification stream an app keeps open (`/:/eventsource/notifications`) is ended within about 20 seconds of its token being revoked.
+The notification stream an app keeps open (`/:/eventsource/notifications`) is ended within about 20 seconds of its token being revoked, or of the server being claimed if it was opened without one.
 
 ---
 
@@ -165,7 +165,7 @@ The panel listens on `http://<host IP>:32401` by default. It is served only on `
 
 **The admin API always requires a token.** Set `ADMIN_TOKEN`, or leave it empty to have a random one generated in `DATA_DIR/admin-token` (readable by its owner only) and reused on later starts. To replace a generated token, delete that file and restart. Scripts send it as `Authorization: Bearer <token>` or `X-Admin-Token: <token>`; `POST` requests must also send `Content-Type: application/json`, and cross-origin requests are refused. If you use a reverse proxy, it must pass the original `Host` header through. The panel itself is plain HTTP, so do not expose it to the internet.
 
-**Transcode segment URLs work without a Plex token**, because some native players omit it on segment requests. Instead, each URL carries a random per-session token, and Jellyfin HLS URLs are also signed, so only the exact URLs handed out in a playlist can be fetched (`GET` and `HEAD` only). They stop working after 30 minutes of inactivity, after which playback has to be started again, and as soon as the Plex token they were issued to is revoked (a transcode already running is then left to expire when idle). A response which is already being sent, such as a direct play download, is not cut off. Treat them as secrets.
+**Transcode segment URLs work without a Plex token**, because some native players omit it on segment requests. Instead, each URL carries a random per-session token, and Jellyfin HLS URLs are also signed, so only the exact URLs handed out in a playlist can be fetched (`GET` and `HEAD` only). They stop working after 30 minutes of inactivity, after which playback has to be started again, and as soon as the Plex token they were issued to is revoked (a transcode already running is then left to expire when idle). URLs handed to a LAN client which needed no token stop working once the server is claimed, unless `ALLOW_UNAUTHENTICATED_LAN=true`. A response which is already being sent, such as a direct play download, is not cut off. Treat them as secrets.
 
 **Server paths stay on the server.** The file name reported to Plex clients is a made-up one (`/media/<rating key>.<extension>`), so your directory layout and `.strm` URLs are not part of the metadata. The one deliberate exception is `STRM_MODE=redirect`, which sends the `.strm` URL itself to the client.
 

@@ -114,19 +114,20 @@ function isStoredToken(token: string, st: PersistentState, config: AppConfig): b
 const hashToken = (token: string) => crypto.createHash('sha256').update(token).digest('hex');
 
 /**
- * For access which outlives the request (session URLs): identifies the stored token it rests on, or
- * nothing if the request would be let in without one.
+ * What a request was let in on, for access which outlives it (session URLs, the event stream): the LAN
+ * bypass, or else the hash of a stored token.
  */
-export function tokenGrantHash(ctx: PlexRequestContext, deps: PlexDeps): string | undefined {
-  if (deps.config.allowUnauthenticatedLan && ctx.trustedLan) return undefined;
-  return isStoredToken(ctx.token, deps.store.getState(), deps.config) ? hashToken(ctx.token) : undefined;
-}
+export type AccessGrant = string;
+export const LAN_BYPASS: AccessGrant = 'lan-bypass';
 
-export function isTokenHashStillAccepted(hash: string, deps: PlexDeps): boolean {
+const isClaimed = (st: PersistentState) => st.claimed && Boolean(st.plexToken);
+
+export function isGrantStillValid(grant: AccessGrant | undefined, deps: PlexDeps): boolean {
   const st = deps.store.getState();
+  if (grant === LAN_BYPASS) return deps.config.allowUnauthenticatedLan || !isClaimed(st);
   const candidates = [st.plexToken, ...st.ownerTokens.map((owner) => owner.token), ...st.sharedTokens];
   return candidates.some(
-    (token) => token !== undefined && hashToken(token) === hash && isStoredToken(token, st, deps.config),
+    (token) => token !== undefined && hashToken(token) === grant && isStoredToken(token, st, deps.config),
   );
 }
 
@@ -196,6 +197,8 @@ export interface PlexRequestContext {
   url: URL;
   token: string;
   authenticated: boolean;
+  /** Set whenever authenticated. */
+  access?: AccessGrant;
   isLan: boolean;
   remoteAddress: string;
   /** A LAN request which may be let in without a token: not one a website could have made. */
@@ -243,20 +246,16 @@ export function buildPlexContext(req: IncomingMessage, config: AppConfig, store:
   const trustedLan = isLan && mayTrustLanAddress(req);
 
   const st = store.getState();
-  let authenticated = false;
+  let access: AccessGrant | undefined;
 
-  if (!st.claimed || !st.plexToken) {
+  if (!isClaimed(st)) {
     // Before claiming, allow LAN access so initial setup/testing works smoothly. LAN only:
     // ALLOW_UNAUTHENTICATED_LAN must not open an unclaimed server to the internet.
-    authenticated = trustedLan;
-  } else if (token) {
-    if (isStoredToken(token, st, config)) {
-      authenticated = true;
-    }
-  }
-
-  if (!authenticated && config.allowUnauthenticatedLan && trustedLan) {
-    authenticated = true;
+    if (trustedLan) access = LAN_BYPASS;
+  } else if (config.allowUnauthenticatedLan && trustedLan) {
+    access = LAN_BYPASS;
+  } else if (token && isStoredToken(token, st, config)) {
+    access = hashToken(token);
   }
 
   const containerStart = parseIntParam(
@@ -271,7 +270,8 @@ export function buildPlexContext(req: IncomingMessage, config: AppConfig, store:
   return {
     url,
     token,
-    authenticated,
+    authenticated: access !== undefined,
+    access,
     isLan,
     remoteAddress: remoteIp ?? '',
     trustedLan,
@@ -299,11 +299,15 @@ export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDep
   if (!ctx.token) return false;
 
   const st = deps.store.getState();
-  if (!st.claimed || !st.plexToken) return false;
-  if (isStoredToken(ctx.token, st, deps.config)) {
+  if (!isClaimed(st)) return false;
+  // Keyed by hash, so that tokens are not held on to.
+  const tokenHash = hashToken(ctx.token);
+  const admit = () => {
     ctx.authenticated = true;
+    ctx.access = tokenHash;
     return true;
-  }
+  };
+  if (isStoredToken(ctx.token, st, deps.config)) return admit();
   if (!deps.config.enablePlexTv) {
     if (!isSharingAllowed(deps.config)) warnOwnerOnly('disabled');
     return false;
@@ -311,8 +315,6 @@ export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDep
 
   if (ctx.token.length > UNKNOWN_TOKEN_MAX_LENGTH) return false;
 
-  // Keyed by hash, so that tokens are not held on to.
-  const tokenHash = hashToken(ctx.token);
   const cachedFailUntil = negativeTokenCache.get(tokenHash);
   if (cachedFailUntil && Date.now() < cachedFailUntil) {
     return false;
@@ -320,9 +322,7 @@ export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDep
 
   const existingCheck = inFlightTokenChecks.get(tokenHash);
   if (existingCheck) {
-    const ok = await existingCheck;
-    if (ok) ctx.authenticated = true;
-    return ok;
+    return (await existingCheck) && admit();
   }
 
   // Not cached when refused here, so that a genuine new device gets in on a later attempt.
@@ -354,7 +354,5 @@ export async function authenticateRequest(ctx: PlexRequestContext, deps: PlexDep
   })();
 
   inFlightTokenChecks.set(tokenHash, checkPromise);
-  const ok = await checkPromise;
-  if (ok) ctx.authenticated = true;
-  return ok;
+  return (await checkPromise) && admit();
 }

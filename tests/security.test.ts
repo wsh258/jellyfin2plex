@@ -10,10 +10,10 @@ import {
   authenticateRequest,
   buildPlexContext,
   isOwnerToken,
+  LAN_BYPASS,
   resetAuthCaches,
-  tokenGrantHash,
 } from '../src/plex/auth.js';
-import { cleanSubtitleText } from '../src/plex/routes/playback.js';
+import { cleanSubtitleText, disposePlaybackManagers } from '../src/plex/routes/playback.js';
 import { createPlexHandler } from '../src/plex/router.js';
 import type { PlexDeps } from '../src/plex/types.js';
 import { PlexTvError } from '../src/plextv/client.js';
@@ -131,10 +131,10 @@ test('websites cannot use the LAN bypass, ordinary LAN apps still can', (t) => {
     for (const headers of FOREIGN) {
       const ctx = fixture.context({ ...headers, 'x-plex-token': 'server-token' });
       assert.equal(ctx.authenticated, true, 'a stored token works from anywhere');
-      assert.ok(tokenGrantHash(ctx, fixture.deps), 'and what it starts stays revocable');
+      assert.notEqual(ctx.access, LAN_BYPASS, 'and what it starts stays revocable');
     }
     const lan = fixture.context({ host: '192.168.1.2', 'x-plex-token': 'server-token' });
-    assert.equal(tokenGrantHash(lan, fixture.deps) === undefined, fixture.config.allowUnauthenticatedLan);
+    assert.equal(lan.access === LAN_BYPASS, fixture.config.allowUnauthenticatedLan);
   }
 });
 
@@ -304,4 +304,91 @@ test('GDM answers only LAN addresses', (t) => {
   assert.equal(send.mock.callCount(), 0);
   search('192.168.1.50');
   assert.equal(send.mock.callCount(), 1);
+});
+
+const SESSION_BASE = '/video/:/transcode/universal/session/';
+
+/** A server in front of a loopback stand-in for Jellyfin, playing one film. */
+async function makePlayback(t: TestContext, env: Record<string, string> = {}) {
+  const transcodeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-sec-tc-'));
+  // Real fetch, to reach the stand-in.
+  const fixture = makeFixture(t, { TRANSCODE_DIR: transcodeDir, ...env }, { realFetch: true });
+  disposePlaybackManagers();
+  t.after(() => {
+    disposePlaybackManagers();
+    fs.rmSync(transcodeDir, { recursive: true, force: true });
+  });
+  const jfPort = await listenOnLoopback(t, (req, res) => {
+    if (req.url?.includes('master.m3u8')) res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?a=1\n');
+    else if (req.url?.includes('main.m3u8')) {
+      res.end('#EXTM3U\n#EXT-X-MAP:URI="hls1/main/-1.mp4"\n#EXTINF:6.0,\nhls1/main/0.mp4\n');
+    } else res.end('media-bytes');
+  });
+  const jfUrl = `http://127.0.0.1:${jfPort}`;
+  const streams = [
+    { Type: 'Video', Index: 0, Codec: 'h264', Width: 1280, Height: 720 },
+    { Type: 'Audio', Index: 1, Codec: 'aac', Channels: 2 },
+  ];
+  const source = { Id: 'src1', Container: 'mkv', RunTimeTicks: 600_000_000, MediaStreams: streams };
+  const hooks: { onGetItem?: () => void } = {};
+  fixture.deps.jellyfin = {
+    baseUrl: jfUrl,
+    apiKey: 'SECRET',
+    authHeaders: () => ({}),
+    buildUrl: (p: string) => `${jfUrl}${p}?x=1`,
+    getItem: async () => {
+      hooks.onGetItem?.();
+      return { Id: 'film', Name: 'film', Type: 'Movie', RunTimeTicks: 600_000_000, MediaSources: [source] };
+    },
+    stopActiveEncoding: async () => {},
+  } as unknown as PlexDeps['jellyfin'];
+  const port = await listenOnLoopback(t, createPlexHandler({ deps: fixture.deps, eventKeepaliveMs: 20_000 }));
+  const ratingKey = fixture.store.getOrAssignRatingKey('film');
+  const start = (manifest: 'start.m3u8' | 'start.mpd', query: string) =>
+    localRequest(port, `/video/:/transcode/universal/${manifest}?path=/library/metadata/${ratingKey}&${query}`);
+  return { ...fixture, port, ratingKey, hooks, start };
+}
+
+/** The first playlist URL, which is served without a token. */
+const assetUrl = (playlist: string) => playlist.split('\n').find((line) => line.startsWith(SESSION_BASE))!;
+
+test('no session URL is issued if access is withdrawn while playback starts', async (t) => {
+  const { store, claim, hooks, start, port } = await makePlayback(t);
+  // Claimed while a tokenless LAN client's request waits on Jellyfin.
+  hooks.onGetItem = claim;
+  assert.equal((await start('start.m3u8', 'session=a')).status, 401);
+  for (const manifest of ['start.m3u8', 'start.mpd'] as const) {
+    store.updateState({ ownerTokens: [{ token: 'device', verifiedAt: Date.now() }] });
+    hooks.onGetItem = () => store.updateState({ ownerTokens: [] });
+    assert.equal((await start(manifest, 'session=b&X-Plex-Token=device')).status, 401, manifest);
+  }
+  assert.equal((await localRequest(port, '/identity')).status, 200);
+});
+
+test('tokenless session URLs stop working once the server is claimed', async (t) => {
+  for (const allow of ['false', 'true']) {
+    const { claim, start, port } = await makePlayback(t, { ALLOW_UNAUTHENTICATED_LAN: allow });
+    const url = assetUrl((await start('start.m3u8', 'session=a')).body);
+    assert.equal((await localRequest(port, url)).status, 200);
+    claim();
+    assert.equal((await localRequest(port, url)).status, allow === 'true' ? 200 : 404, allow);
+  }
+});
+
+test('a tokenless notification stream ends once the server is claimed', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  for (const allow of ['false', 'true']) {
+    const { claim, port } = await makePlayback(t, { ALLOW_UNAUTHENTICATED_LAN: allow });
+    let received = '';
+    const res = await new Promise<http.IncomingMessage>((resolve) =>
+      http.get({ host: '127.0.0.1', port, path: '/:/eventsource/notifications' }, resolve),
+    );
+    res.on('data', (c) => (received += c));
+    const ended = new Promise((resolve) => res.on('end', () => resolve('ended')));
+    claim();
+    t.mock.timers.tick(20_000);
+    const kept = new Promise((resolve) => res.on('data', () => received.includes('keepalive') && resolve('kept')));
+    assert.equal(await Promise.race([ended, kept]), allow === 'true' ? 'kept' : 'ended', allow);
+    res.destroy();
+  }
 });
