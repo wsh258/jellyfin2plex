@@ -146,7 +146,7 @@ Everyone who uses this server acts as **one Jellyfin user**: they see that user'
 
 > **Upgrading, if you already share the server**: without `JELLYFIN_USERNAME` or `JELLYFIN_USER_ID`, the people you share with stop having access. Set one of them, preferably to a dedicated non-admin user, and restart. Your own devices need `plex.tv` to be reachable the first time they connect after the upgrade.
 
-`ALLOW_UNAUTHENTICATED_LAN=true`, and the period before the server is claimed, let anyone on the LAN in as the mapped user regardless of the above. Neither lets in an internet address. LAN means loopback or a private IPv4 address (including the `100.64.0.0/10` range).
+`ALLOW_UNAUTHENTICATED_LAN=true`, and the period before the server is claimed, let anyone on the LAN in as the mapped user regardless of the above. Neither lets in an internet address. LAN means loopback or a private IPv4 address. The `100.64.0.0/10` range is not included, as some ISPs put other customers in it, so Tailscale clients need a Plex token.
 
 So that websites cannot use this through a browser on your LAN, a request is let in without a stored token only if both of these hold:
 

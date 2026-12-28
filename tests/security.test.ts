@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { loadConfig } from '../src/config.js';
+import { isPrivateIp, loadConfig } from '../src/config.js';
 import {
   authenticateRequest,
   buildPlexContext,
@@ -279,4 +279,11 @@ test('unknown token lookups are rationed in total', async (t) => {
   assert.equal(getUser.mock.callCount(), 60);
   t.mock.timers.tick(1000);
   assert.equal(await check('owner-new-device', '198.51.100.7'), true);
+});
+
+test('carrier-grade NAT addresses are not the LAN', (t) => {
+  for (const address of ['100.64.0.1', '100.100.100.100', '100.127.255.254', '::ffff:100.64.0.1']) {
+    assert.equal(isPrivateIp(address), false, address);
+  }
+  assert.equal(makeFixture(t).context({}, '100.64.0.1').authenticated, false);
 });
