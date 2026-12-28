@@ -148,6 +148,13 @@ Everyone who uses this server acts as **one Jellyfin user**: they see that user'
 
 `ALLOW_UNAUTHENTICATED_LAN=true`, and the period before the server is claimed, let anyone on the LAN in as the mapped user regardless of the above.
 
+So that websites cannot use this through a browser on your LAN, a request is let in without a stored token only if both of these hold:
+
+- it has no `Origin` header, or one naming the server itself or `https://app.plex.tv`;
+- its `Host` is an IP address, `localhost`, a name without a dot, a `*.plex.direct` name, or a name ending in `.local`, `.lan`, `.home`, `.internal`, `.home.arpa` or `.localhost`.
+
+If you reach an unclaimed server through any other host name (a public domain or a reverse proxy, say), Plex apps are refused: claim it from the admin panel first. Requests carrying a stored token are not affected.
+
 The notification stream an app keeps open (`/:/eventsource/notifications`) is ended within about 20 seconds of its token being revoked.
 
 ---
@@ -164,7 +171,7 @@ The panel listens on `http://<host IP>:32401` by default. It is served only on `
 
 **Logs are redacted.** Known token parameters and headers, URL credentials, claim codes and session tokens are replaced with `REDACTED`, and URLs in ffmpeg and ffprobe output are cut down to scheme and host. The one exception is a newly generated admin token, which is logged once so that you can read it. Redaction cannot recognise every secret, so check a log before sharing it.
 
-Claiming through the Plex port (`POST /myplex/claim`) is refused for requests from other websites (any `Origin` other than the server's own or `https://app.plex.tv`), and once claimed only the owner may call it.
+Claiming through the Plex port (`POST /myplex/claim`) is refused for requests from other websites (any `Origin` other than the server's own or `https://app.plex.tv`; before the first claim, also any `Host` not listed under [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user)), and once claimed only the owner may call it.
 
 A claimed server cannot be claimed again. To move it to another Plex account, use **Unclaim server** in the panel, then claim it as before. Until it has been claimed again, devices on the LAN can use the server without a Plex token, just as before the first claim.
 

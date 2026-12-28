@@ -1805,9 +1805,9 @@ test('claiming over the Plex port refuses foreign origins and anyone but the own
   const claim = (headers: Record<string, string>) =>
     localRequest(port, '/myplex/claim?token=claim-web', { method: 'POST', headers });
 
-  // Unclaimed, so any LAN request is authenticated.
+  // Unclaimed, so LAN apps need no token, but other websites are not let in at all.
   for (const origin of ['https://evil.example', 'null', `http://127.0.0.1:${port + 1}`, 'http://app.plex.tv']) {
-    assert.equal((await claim({ Origin: origin })).status, 403, origin);
+    assert.equal((await claim({ Origin: origin })).status, 401, origin);
   }
   assert.equal(exchange.mock.callCount(), 0);
   assert.equal(store.getState().claimed, false);

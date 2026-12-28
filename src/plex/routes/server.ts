@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { VirtualSection } from '../../store.js';
-import { isSameOrigin } from '../../net/origin.js';
+import { hasUnforgeableHost, isSameOrigin } from '../../net/origin.js';
 import { isOwnerToken, isTokenHashStillAccepted, tokenGrantHash, type PlexRequestContext } from '../auth.js';
 import { redactText } from '../../logger.js';
 import { sendHttpError, sendPlex, type MediaContainer, type PlexNode } from '../serializer.js';
@@ -267,6 +267,11 @@ export async function handleMyPlexClaim(
     return;
   }
   const st = deps.store.getState();
+  // A rebound DNS name passes the check above, and before the first claim no token is needed.
+  if (!(st.claimed && st.plexToken) && !hasUnforgeableHost(req)) {
+    sendHttpError(res, 403, 'Claim this server from its admin panel or by its IP address');
+    return;
+  }
   if (st.claimed && st.plexToken && !(await isOwnerToken(ctx.token, deps))) {
     sendHttpError(res, 403, 'Only the server owner may do this');
     return;

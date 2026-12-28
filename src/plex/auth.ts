@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { isPrivateIp, type AppConfig } from '../config.js';
 import { createLogger } from '../logger.js';
+import { mayTrustLanAddress } from '../net/origin.js';
 import { parseRequestUrl } from '../net/requestTarget.js';
 import { PlexTvError, type PlexTvClient } from '../plextv/client.js';
 import type { PersistentState, Store } from '../store.js';
@@ -54,7 +55,7 @@ const hashToken = (token: string) => crypto.createHash('sha256').update(token).d
  * nothing if the request would be let in without one.
  */
 export function tokenGrantHash(ctx: PlexRequestContext, deps: PlexDeps): string | undefined {
-  if (deps.config.allowUnauthenticatedLan && ctx.isLan) return undefined;
+  if (deps.config.allowUnauthenticatedLan && ctx.trustedLan) return undefined;
   return isStoredToken(ctx.token, deps.store.getState(), deps.config) ? hashToken(ctx.token) : undefined;
 }
 
@@ -132,6 +133,8 @@ export interface PlexRequestContext {
   token: string;
   authenticated: boolean;
   isLan: boolean;
+  /** A LAN request which may be let in without a token: not one a website could have made. */
+  trustedLan: boolean;
   clientId: string;
   product: string;
   platform: string;
@@ -172,20 +175,21 @@ export function buildPlexContext(req: IncomingMessage, config: AppConfig, store:
   const token = getHeaderOrQuery(req, url, 'X-Plex-Token');
   const remoteIp = req.socket.remoteAddress;
   const isLan = isPrivateIp(remoteIp);
+  const trustedLan = isLan && mayTrustLanAddress(req);
 
   const st = store.getState();
   let authenticated = false;
 
   if (!st.claimed || !st.plexToken) {
     // Before claiming, allow LAN access so initial setup/testing works smoothly.
-    authenticated = isLan || config.allowUnauthenticatedLan;
+    authenticated = trustedLan || (!isLan && config.allowUnauthenticatedLan);
   } else if (token) {
     if (isStoredToken(token, st, config)) {
       authenticated = true;
     }
   }
 
-  if (!authenticated && config.allowUnauthenticatedLan && isLan) {
+  if (!authenticated && config.allowUnauthenticatedLan && trustedLan) {
     authenticated = true;
   }
 
@@ -203,6 +207,7 @@ export function buildPlexContext(req: IncomingMessage, config: AppConfig, store:
     token,
     authenticated,
     isLan,
+    trustedLan,
     clientId: getHeaderOrQuery(req, url, 'X-Plex-Client-Identifier') || 'unknown-client',
     product: getHeaderOrQuery(req, url, 'X-Plex-Product'),
     platform: getHeaderOrQuery(req, url, 'X-Plex-Platform'),
