@@ -615,7 +615,7 @@ test('proxied direct play and ffmpeg get only safe headers after a redirect', as
 
   assert.equal((await start('start.m3u8', 'session=a&X-Plex-Token=server-token')).status, 200);
   const args = fs.readFileSync(argsFile, 'utf8');
-  assert.match(args, /-protocol_whitelist http,https,tls,tcp,crypto,data -i /);
+  assert.match(args, /-protocol_whitelist http,https,httpproxy,tls,tcp,crypto,data -i /);
   assert.match(args, /-user_agent ua/);
   assert.doesNotMatch(args, /s3cret|c=1|X-Api-Key/);
 

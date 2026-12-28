@@ -19,8 +19,8 @@ const PROBE_CONCURRENCY = 4;
 const MAX_REDIRECTS = 5;
 // What may be shown to a host which the .strm URL did not name; anything else could be a credential.
 const CROSS_ORIGIN_HEADERS = new Set(['user-agent', 'referer', 'accept', 'accept-language']);
-/** ffmpeg and ffprobe may only use what remote HTTP(S) input needs, so never local files. */
-export const INPUT_PROTOCOLS = 'http,https,tls,tcp,crypto,data';
+/** ffmpeg and ffprobe may only use what remote HTTP(S) input needs (through http_proxy too), so never local files. */
+export const INPUT_PROTOCOLS = 'http,https,httpproxy,tls,tcp,crypto,data';
 
 export interface StrmProbeEntry {
   container: string;
