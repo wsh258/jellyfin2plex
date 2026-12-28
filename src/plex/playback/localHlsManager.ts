@@ -25,6 +25,8 @@ export interface LocalHlsMasterOptions {
 
 export interface LocalHlsSessionOptions extends LocalHlsMasterOptions {
   sessionId: string;
+  /** The session component of the URLs handed to the client. */
+  urlId: string;
   signature: string;
   inputUrl: string;
   inputHeaders?: Record<string, string>;
@@ -389,7 +391,7 @@ export class LocalHlsManager {
     const existing = this.sessions.get(id);
     if (existing && !existing.exited && !existing.stopping && existing.options.signature === options.signature) {
       existing.lastAccess = Date.now();
-      return buildLocalHlsMasterPlaylist(id, existing.options);
+      return buildLocalHlsMasterPlaylist(existing.options.urlId, existing.options);
     }
 
     const inflightKey = `${id}:${options.signature}`;
@@ -436,7 +438,7 @@ export class LocalHlsManager {
       }
       if (fileReady(firstSegPath)) {
         session.lastAccess = Date.now();
-        return buildLocalHlsMasterPlaylist(id, options);
+        return buildLocalHlsMasterPlaylist(options.urlId, options);
       }
       if (session.exited) {
         const msg = session.lastStderr || 'no output';
@@ -472,7 +474,7 @@ export class LocalHlsManager {
       let body: string;
       if (session.options.durationMs > 0) {
         body = buildLocalHlsVodPlaylist(
-          id,
+          session.options.urlId,
           session.options.durationMs,
           session.segmentDurationSec,
           session.options.startSec,
@@ -484,7 +486,7 @@ export class LocalHlsManager {
           res.end('Playlist not ready');
           return;
         }
-        body = rewriteLocalHlsPlaylist(fs.readFileSync(playlistPath, 'utf8'), id);
+        body = rewriteLocalHlsPlaylist(fs.readFileSync(playlistPath, 'utf8'), session.options.urlId);
       }
       const buf = Buffer.from(body, 'utf8');
       res.statusCode = 200;

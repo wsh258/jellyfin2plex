@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
@@ -48,6 +49,15 @@ interface HlsProxySession {
   upstreamMasterUrl: string;
   apiKey: string;
   lastAccess: number;
+  stopEncoding: () => Promise<void>;
+}
+
+/** The unguessable path component under which one session's assets are served without a Plex token. */
+interface AssetGrant {
+  token: string;
+  sessionId: string;
+  itemId: string;
+  lastAccess: number;
 }
 
 interface StoredPlayDecision {
@@ -60,7 +70,29 @@ interface StoredPlayDecision {
   subtitleStreamIndex?: number;
   subtitleProfileFormat?: SoftSubtitleFormat | null;
   createdAt: number;
+  lastAccess: number;
 }
+
+// Generous because a paused player that sends no ping makes no requests at all, and an idle entry is
+// cheap: its URLs are unguessable and signed.
+const ASSET_IDLE_MS = 30 * 60 * 1000;
+const DECISION_IDLE_MS = 6 * 60 * 60 * 1000;
+const DECISION_MAX_ENTRIES = 1000;
+const SWEEP_INTERVAL_MS = 60 * 1000;
+const SIGNATURE_PARAM = 'j2pSig';
+
+// What Jellyfin's HLS output references, relative to /videos/{itemId}/.
+const HLS_ASSET_PATHS = [
+  /^(?:main|live)\.m3u8$/,
+  /^hls1?\/[A-Za-z0-9_-]+\/(?:-1|\d+)\.(?:ts|mp4|m4s|aac|m4a|mp3)$/,
+  /^[A-Za-z0-9_-]+\/Subtitles\/\d+\/(?:subtitles\.m3u8|[Ss]tream\.vtt)$/,
+  /^Trickplay\/\d+\/(?:tiles\.m3u8|\d+\.jpg)$/,
+];
+
+const urlSigningKey = crypto.randomBytes(32);
+const assetGrants = new Map<string, AssetGrant>();
+const assetTokensBySession = new Map<string, string>();
+let sweepTimer: NodeJS.Timeout | null = null;
 
 const hlsSessions = new Map<string, HlsProxySession>();
 const sessionDecisions = new Map<string, StoredPlayDecision>();
@@ -90,6 +122,12 @@ export function getLocalHlsManager(transcodeDir?: string): LocalHlsManager {
 }
 
 export function disposePlaybackManagers(): void {
+  if (sweepTimer) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
+  assetGrants.clear();
+  assetTokensBySession.clear();
   sharedJellyfinDash?.dispose();
   sharedJellyfinDash = null;
   sharedLocalDash?.dispose();
@@ -98,6 +136,90 @@ export function disposePlaybackManagers(): void {
   sharedLocalHls = null;
   hlsSessions.clear();
   sessionDecisions.clear();
+}
+
+function sweepIdleState(): void {
+  const now = Date.now();
+  for (const [sessionId, hls] of hlsSessions) {
+    if (now - hls.lastAccess > ASSET_IDLE_MS) {
+      log.info('Stopping idle HLS session', { sessionId });
+      hlsSessions.delete(sessionId);
+      void hls.stopEncoding().catch(() => {});
+    }
+  }
+  for (const [token, grant] of assetGrants) {
+    if (now - grant.lastAccess > ASSET_IDLE_MS) {
+      assetGrants.delete(token);
+      if (assetTokensBySession.get(grant.sessionId) === token) assetTokensBySession.delete(grant.sessionId);
+    }
+  }
+  for (const [key, stored] of sessionDecisions) {
+    if (now - stored.lastAccess > DECISION_IDLE_MS) sessionDecisions.delete(key);
+  }
+}
+
+function ensureSweeper(): void {
+  if (sweepTimer) return;
+  sweepTimer = setInterval(sweepIdleState, SWEEP_INTERVAL_MS);
+  sweepTimer.unref?.();
+}
+
+/** Returns the session's asset token, replacing it when the session moves on to another item. */
+function issueAssetToken(sessionId: string, itemId: string): string {
+  ensureSweeper();
+  const previous = assetTokensBySession.get(sessionId);
+  const existing = previous ? assetGrants.get(previous) : undefined;
+  if (existing && existing.itemId === itemId) {
+    existing.lastAccess = Date.now();
+    return existing.token;
+  }
+  if (previous) assetGrants.delete(previous);
+  const token = crypto.randomBytes(16).toString('hex');
+  assetGrants.set(token, { token, sessionId, itemId, lastAccess: Date.now() });
+  assetTokensBySession.set(sessionId, token);
+  return token;
+}
+
+function storeDecision(key: string, stored: StoredPlayDecision): void {
+  ensureSweeper();
+  // Re-inserting keeps the Map ordered oldest first, which is what the size cap evicts.
+  sessionDecisions.delete(key);
+  sessionDecisions.set(key, stored);
+  for (const oldest of sessionDecisions.keys()) {
+    if (sessionDecisions.size <= DECISION_MAX_ENTRIES) break;
+    sessionDecisions.delete(oldest);
+  }
+}
+
+function getDecision(key: string): StoredPlayDecision | undefined {
+  const stored = sessionDecisions.get(key);
+  if (stored) stored.lastAccess = Date.now();
+  return stored;
+}
+
+/** The query as it is signed and forwarded: no secrets, Plex client parameters or signature. */
+function canonicalAssetQuery(params: URLSearchParams): string {
+  const qs = new URLSearchParams(params);
+  for (const key of Array.from(qs.keys())) {
+    if (/^(?:api_?key|static|x-plex-.*)$/i.test(key) || key === SIGNATURE_PARAM) qs.delete(key);
+  }
+  return qs.toString();
+}
+
+function signHlsAsset(token: string, itemId: string, assetPath: string, query: string): string {
+  return crypto
+    .createHmac('sha256', urlSigningKey)
+    .update([token, itemId, assetPath, query].join('\n'))
+    .digest('base64url');
+}
+
+/** Appends a signature so that only the exact URLs handed out in a playlist can be fetched. */
+function hlsUrlSigner(token: string, itemId: string): (assetPath: string, query: string) => string {
+  return (assetPath, query) => {
+    const canonical = canonicalAssetQuery(new URLSearchParams(query));
+    const signature = `${SIGNATURE_PARAM}=${signHlsAsset(token, itemId, assetPath, canonical)}`;
+    return `${assetPath}?${canonical ? `${canonical}&` : ''}${signature}`;
+  };
 }
 
 function preferAssSidecar(deps: PlexDeps): boolean {
@@ -272,7 +394,12 @@ function pipeWebStream(res: ServerResponse, webBody: ReadableStream<Uint8Array> 
  * Strips api_key from Jellyfin playlist URLs and rewrites relative HLS links
  * so clients always fetch through our proxy endpoint with NO leaked Jellyfin secret.
  */
-export function rewriteHlsPlaylist(content: string, sessionId: string, subDirPrefix = ''): string {
+export function rewriteHlsPlaylist(
+  content: string,
+  sessionId: string,
+  subDirPrefix = '',
+  sign?: (assetPath: string, query: string) => string,
+): string {
   const safeId = encodeURIComponent(sessionId);
   return content
     .split(/\r?\n/)
@@ -282,23 +409,34 @@ export function rewriteHlsPlaylist(content: string, sessionId: string, subDirPre
       if (trimmed.startsWith('#')) {
         // Rewrite URI="..." inside tags like #EXT-X-MAP:URI="..."
         return line.replace(/URI="([^"]+)"/g, (_match, uri: string) => {
-          const clean = stripApiKeyFromPath(uri, subDirPrefix);
+          const clean = stripApiKeyFromPath(uri, subDirPrefix, sign);
           return `URI="/video/:/transcode/universal/session/${safeId}/${clean}"`;
         });
       }
-      const clean = stripApiKeyFromPath(trimmed, subDirPrefix);
+      const clean = stripApiKeyFromPath(trimmed, subDirPrefix, sign);
       return `/video/:/transcode/universal/session/${safeId}/${clean}`;
     })
     .join('\n');
 }
 
-function stripApiKeyFromPath(rawUri: string, subDirPrefix: string): string {
+function stripApiKeyFromPath(
+  rawUri: string,
+  subDirPrefix: string,
+  sign?: (assetPath: string, query: string) => string,
+): string {
   const [rawPath, rawQuery] = rawUri.split('?');
   const normalizedPath = rawPath.replace(/^\/+/, '');
   const fullPath =
     subDirPrefix && !normalizedPath.startsWith(subDirPrefix) && !normalizedPath.includes('/')
       ? `${subDirPrefix}${normalizedPath}`
       : normalizedPath;
+  if (sign) {
+    // Resolve ./ and ../ here: the signature has to cover the path the client will actually request.
+    const assetPath = /(^|\/)\.\.?(\/|$)/.test(normalizedPath)
+      ? new URL(`${subDirPrefix}${normalizedPath}`, 'http://playlist/').pathname.slice(1)
+      : fullPath;
+    return sign(assetPath, rawQuery ?? '');
+  }
   if (!rawQuery) return fullPath;
   const qs = new URLSearchParams(rawQuery);
   qs.delete('api_key');
@@ -377,9 +515,10 @@ export async function handleDecision(
     subtitleStreamIndex: selectedSub?.Index,
     subtitleProfileFormat,
     createdAt: Date.now(),
+    lastAccess: Date.now(),
   };
-  sessionDecisions.set(sessionId, stored);
-  sessionDecisions.set(`${ctx.clientId}:${ratingKey}`, stored);
+  storeDecision(sessionId, stored);
+  storeDecision(`${ctx.clientId}:${ratingKey}`, stored);
 
   const mediaList = metaNode.Media as PlexNode[] | undefined;
   const mediaNode = mediaList?.[0];
@@ -695,6 +834,7 @@ export async function handleStartHLS(
   const deviceId = `j2p-${sanitizeSessionId(ctx.clientId)}`;
   const playSessionId = `j2p-${sessionId}`;
   const mediaSourceId = source.Id ?? item.Id;
+  const assetToken = issueAssetToken(sessionId, item.Id);
 
   const { streams, audio, audioRelativeIndex, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
   const video = streams.find((s) => s.Type === 'Video');
@@ -709,7 +849,7 @@ export async function handleStartHLS(
     Number.parseInt(ctx.url.searchParams.get('videoBitrate') ?? ctx.url.searchParams.get('maxVideoBitrate') ?? '0', 10) ||
     undefined;
 
-  const stored = sessionDecisions.get(sessionId) ?? sessionDecisions.get(`${ctx.clientId}:${ratingKey}`);
+  const stored = getDecision(sessionId) ?? getDecision(`${ctx.clientId}:${ratingKey}`);
   const effectiveDecision =
     stored && stored.ratingKey === ratingKey && stored.decision.targetProtocol === 'hls'
       ? stored.decision
@@ -745,7 +885,7 @@ export async function handleStartHLS(
   const startSec = Number.parseInt(ctx.url.searchParams.get('offset') ?? '0', 10) || 0;
 
   const startLocalStrmHls = async (): Promise<void> => {
-    const signature = `strm:hls:${item.Id}:${transcodeVideo}:${transcodeAudio}:${audioIdx ?? -1}:${startSec}:${maxBitrateKbps ?? 0}`;
+    const signature = `strm:hls:${assetToken}:${item.Id}:${transcodeVideo}:${transcodeAudio}:${audioIdx ?? -1}:${startSec}:${maxBitrateKbps ?? 0}`;
     const targetVideoCodec = transcodeVideo ? 'h264' : videoCodec;
     const targetAudioCodec = transcodeAudio ? 'aac' : audioCodec;
     const bandwidthBps = transcodeVideo
@@ -755,6 +895,7 @@ export async function handleStartHLS(
     const launch = (inputUrl: string) =>
       mgr.startOrReuse({
         sessionId,
+        urlId: assetToken,
         signature,
         inputUrl,
         inputHeaders: source.RequiredHttpHeaders,
@@ -889,6 +1030,7 @@ export async function handleStartHLS(
       upstreamMasterUrl: masterUrl,
       apiKey: deps.jellyfin.apiKey,
       lastAccess: Date.now(),
+      stopEncoding: () => deps.jellyfin.stopActiveEncoding(deviceId, playSessionId),
     });
 
     deps.activeSessions.set(sessionId, {
@@ -906,7 +1048,7 @@ export async function handleStartHLS(
       mode: 'hls',
     });
 
-    const rewritten = rewriteHlsPlaylist(masterText, sessionId, '');
+    const rewritten = rewriteHlsPlaylist(masterText, assetToken, '', hlsUrlSigner(assetToken, item.Id));
     const buf = Buffer.from(rewritten, 'utf8');
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -947,7 +1089,7 @@ export async function handleStartDASH(
     Number.parseInt(ctx.url.searchParams.get('videoBitrate') ?? ctx.url.searchParams.get('maxVideoBitrate') ?? '0', 10) ||
     undefined;
 
-  const stored = sessionDecisions.get(sessionId) ?? sessionDecisions.get(`${ctx.clientId}:${ratingKey}`);
+  const stored = getDecision(sessionId) ?? getDecision(`${ctx.clientId}:${ratingKey}`);
   const effectiveDecision =
     stored && stored.ratingKey === ratingKey
       ? stored.decision
@@ -979,6 +1121,7 @@ export async function handleStartDASH(
   const transcodeAudio = burnSub || effectiveDecision.audioDecision === 'transcode';
   const videoBitrateBps = Math.min(Math.max((maxBitrateKbps ?? 12000) * 1000, 1_500_000), 20_000_000);
   const isRemoteStrm = isRemoteStrmSource(source);
+  const assetToken = issueAssetToken(sessionId, item.Id);
 
   const startLocalStrmDash = async (): Promise<void> => {
     const directUrl = await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders);
@@ -1004,7 +1147,7 @@ export async function handleStartDASH(
       videoBitrateKbps: maxBitrateKbps,
     });
     const localMpd = buildSplitDashMpd({
-      sessionId,
+      sessionId: assetToken,
       durationMs,
       segmentDurationSec,
       width,
@@ -1062,7 +1205,8 @@ export async function handleStartDASH(
     }
   }
 
-  const signature = `jfdash:${item.Id}:${transcodeVideo}:${transcodeAudio}:${burnSub}:${audioIdx ?? -1}:${subIndex ?? -1}:${videoBitrateBps}`;
+  // The cached MPD embeds the asset token, so a new token must not reuse it.
+  const signature = `jfdash:${assetToken}:${item.Id}:${transcodeVideo}:${transcodeAudio}:${burnSub}:${audioIdx ?? -1}:${subIndex ?? -1}:${videoBitrateBps}`;
 
   const dashMgr = getJellyfinDashManager();
   const reusedMpd = dashMgr.getReusableSession(sessionId, signature);
@@ -1143,7 +1287,7 @@ export async function handleStartDASH(
             : 'mp4a.40.2');
 
     mpd = buildTimelineDashMpd({
-      sessionId,
+      sessionId: assetToken,
       durationMs,
       segments: parsed.segments,
       width,
@@ -1216,10 +1360,26 @@ export async function handleTranscodeSessionAsset(
   res: ServerResponse,
   ctx: PlexRequestContext,
   deps: PlexDeps,
-  rawSessionId: string,
+  assetToken: string,
   restPath: string,
 ): Promise<void> {
-  const sessionId = sanitizeSessionId(rawSessionId);
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    sendHttpError(res, 405);
+    return;
+  }
+  // No legitimate asset path needs percent-encoding, so refusing "%" covers every encoded separator.
+  if (/[%\\]/.test(restPath) || restPath.split('/').some((part) => part === '' || part === '.' || part === '..')) {
+    sendHttpError(res, 404);
+    return;
+  }
+  const grant = assetGrants.get(assetToken);
+  if (!grant) {
+    sendHttpError(res, 404, 'Transcode session not found');
+    return;
+  }
+  grant.lastAccess = Date.now();
+  const { sessionId } = grant;
 
   // 0a2. Local VOD ffmpeg HLS assets (STRM)
   if (restPath.startsWith('localhls/')) {
@@ -1319,16 +1479,22 @@ export async function handleTranscodeSessionAsset(
 
   // 2. HLS proxy (main.m3u8, hls1/main/0.mp4, etc.)
   const hls = hlsSessions.get(sessionId);
-  if (!hls) {
+  if (!hls || hls.jellyfinId !== grant.itemId || !HLS_ASSET_PATHS.some((pattern) => pattern.test(restPath))) {
     sendHttpError(res, 404, 'Transcode session not found');
+    return;
+  }
+  const query = canonicalAssetQuery(ctx.url.searchParams);
+  const given = Buffer.from(ctx.url.searchParams.get(SIGNATURE_PARAM) ?? '');
+  const expected = Buffer.from(signHlsAsset(assetToken, hls.jellyfinId, restPath, query));
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+    sendHttpError(res, 404, 'Transcode asset not found');
     return;
   }
   hls.lastAccess = Date.now();
 
-  const safeRest = restPath.replace(/^\/+/, '');
-  const qs = new URLSearchParams(ctx.url.searchParams);
+  const qs = new URLSearchParams(query);
   qs.set('api_key', hls.apiKey);
-  const upstreamUrl = `${hls.upstreamBaseUrl}/${safeRest}?${qs.toString()}`;
+  const upstreamUrl = `${hls.upstreamBaseUrl}/${restPath}?${qs.toString()}`;
 
   try {
     const upstream = await fetch(upstreamUrl, { headers: deps.jellyfin.authHeaders() });
@@ -1336,10 +1502,10 @@ export async function handleTranscodeSessionAsset(
       sendHttpError(res, upstream.status, 'Upstream HLS asset failed');
       return;
     }
-    if (safeRest.endsWith('.m3u8')) {
+    if (restPath.endsWith('.m3u8')) {
       const text = await upstream.text();
-      const subDir = safeRest.includes('/') ? safeRest.slice(0, safeRest.lastIndexOf('/') + 1) : '';
-      const rewritten = rewriteHlsPlaylist(text, sessionId, subDir);
+      const subDir = restPath.includes('/') ? restPath.slice(0, restPath.lastIndexOf('/') + 1) : '';
+      const rewritten = rewriteHlsPlaylist(text, assetToken, subDir, hlsUrlSigner(assetToken, hls.jellyfinId));
       const buf = Buffer.from(rewritten, 'utf8');
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -1348,14 +1514,14 @@ export async function handleTranscodeSessionAsset(
       res.end(buf);
       return;
     }
-    const ct = upstream.headers.get('content-type') ?? (safeRest.endsWith('.ts') ? 'video/mp2t' : 'video/mp4');
+    const ct = upstream.headers.get('content-type') ?? (restPath.endsWith('.ts') ? 'video/mp2t' : 'video/mp4');
     res.statusCode = 200;
     res.setHeader('Content-Type', ct);
     const cl = upstream.headers.get('content-length');
     if (cl) res.setHeader('Content-Length', cl);
     pipeWebStream(res, upstream.body);
   } catch (err) {
-    log.debug('HLS asset proxy error', { sessionId, safeRest, err: err instanceof Error ? err.message : String(err) });
+    log.debug('HLS asset proxy error', { sessionId, restPath, err: err instanceof Error ? err.message : String(err) });
     if (!res.headersSent) sendHttpError(res, 502);
   }
 }
@@ -1416,6 +1582,9 @@ export function handleTranscodePing(
     getLocalHlsManager().touch(sessionId);
     const hls = hlsSessions.get(sessionId);
     if (hls) hls.lastAccess = Date.now();
+    const grant = assetGrants.get(assetTokensBySession.get(sessionId) ?? '');
+    if (grant) grant.lastAccess = Date.now();
+    getDecision(sessionId);
   }
   sendEmptyOk(req, res);
 }
@@ -1433,7 +1602,7 @@ export async function handleTranscodeStop(
     const hls = hlsSessions.get(sessionId);
     if (hls) {
       hlsSessions.delete(sessionId);
-      await deps.jellyfin.stopActiveEncoding(hls.deviceId, hls.playSessionId);
+      await hls.stopEncoding();
     }
     deps.activeSessions.delete(sessionId);
   }
@@ -1492,7 +1661,7 @@ export async function handleTranscodeSubtitles(
 ): Promise<void> {
   let stored: StoredPlayDecision | undefined;
   for (const sid of collectTranscodeSessionIds(ctx)) {
-    const hit = sessionDecisions.get(sid);
+    const hit = getDecision(sid);
     if (hit) {
       stored = hit;
       break;
@@ -1501,7 +1670,7 @@ export async function handleTranscodeSubtitles(
   const pathParam = ctx.url.searchParams.get('path') ?? ctx.url.searchParams.get('key') ?? '';
   const rawRatingKey = parseRatingKeyFromPlayPath(pathParam) ?? stored?.ratingKey ?? null;
   if (!stored && rawRatingKey) {
-    stored = sessionDecisions.get(`${ctx.clientId}:${rawRatingKey}`);
+    stored = getDecision(`${ctx.clientId}:${rawRatingKey}`);
   }
   const clientKind = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName);
   const queryFormatRaw = ctx.url.searchParams.get('format');
@@ -1533,7 +1702,7 @@ export async function handleTranscodeSubtitles(
   }
 
   if (!stored) {
-    stored = sessionDecisions.get(`${ctx.clientId}:${ratingKey}`);
+    stored = getDecision(`${ctx.clientId}:${ratingKey}`);
   }
   const finalExt = resolveTranscodeSubtitleFormat({
     queryFormat: queryFormatRaw,

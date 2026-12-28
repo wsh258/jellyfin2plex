@@ -114,7 +114,10 @@ async function dispatch(
   }
 
   // Allow active transcode session segments even if a native player omits X-Plex-Token on segment fetches.
-  const isTranscodeSegment = /^\/(?:video|music|audio)\/:\/transcode\/universal\/session\/[^/]+\/.+$/.test(pathname);
+  // The session component is a server-generated random token, checked by handleTranscodeSessionAsset.
+  const isTranscodeSegment =
+    (method === 'GET' || method === 'HEAD') &&
+    /^\/(?:video|music|audio)\/:\/transcode\/universal\/session\/[^/]+\/.+$/.test(pathname);
   if (!isTranscodeSegment) {
     const ok = await authenticateRequest(ctx, deps);
     if (!ok) {

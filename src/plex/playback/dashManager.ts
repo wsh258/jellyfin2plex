@@ -18,6 +18,11 @@ export function isFfmpegAvailable(): boolean {
   return ffmpegAvailableCache;
 }
 
+/** Forgets the cached ffmpeg probe, for tests that change PATH. */
+export function resetFfmpegAvailability(): void {
+  ffmpegAvailableCache = null;
+}
+
 export function sanitizeSessionId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '');
   return cleaned.slice(0, 64) || `s${Date.now()}`;

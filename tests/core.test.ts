@@ -13,7 +13,7 @@ import { loadConfig } from '../src/config.js';
 import { DualServer } from '../src/net/dualServer.js';
 import { authenticateRequest, buildPlexContext } from '../src/plex/auth.js';
 import { estimateMediaSize, mapJellyfinItemToPlex, normalizeContainer, ticksToMs } from '../src/plex/mapper.js';
-import { buildSplitDashMpd } from '../src/plex/playback/dashManager.js';
+import { buildSplitDashMpd, resetFfmpegAvailability } from '../src/plex/playback/dashManager.js';
 import { decidePlayback } from '../src/plex/playback/decision.js';
 import { splitFmp4Init, splitFmp4Segment } from '../src/plex/playback/fmp4Split.js';
 import { buildTimelineDashMpd, extractMasterCodecs, parseJellyfinHlsPlaylist } from '../src/plex/playback/jellyfinDash.js';
@@ -25,6 +25,7 @@ import {
 import { mapFormatToContainer, needsStrmProbe, resolveDirectContentType } from '../src/plex/playback/strmProbe.js';
 import {
   cleanSubtitleText,
+  disposePlaybackManagers,
   parseSubtitleProfileFormat,
   resolveTranscodeSubtitleFormat,
   rewriteHlsPlaylist,
@@ -1291,4 +1292,224 @@ test('restarting PubSub presence ignores the dropped connection', async (t) => {
   assert.equal(presence.getStatus().lastError, undefined);
   presence.stop();
   assert.equal(requests[1].destroyed, true);
+});
+
+const SESSION_BASE = '/video/:/transcode/universal/session/';
+
+/** A claimed server in front of a loopback stand-in for Jellyfin, which records every request it gets. */
+async function startPlayback(t: TestContext) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-play-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  disposePlaybackManagers();
+  t.after(() => disposePlaybackManagers());
+
+  const upstream: string[] = [];
+  const jfPort = await listenOnLoopback(t, (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://jf');
+    upstream.push(req.url ?? '');
+    const q = 'MediaSourceId=src1&api_key=SECRET';
+    if (url.pathname.endsWith('/master.m3u8')) {
+      res.end(
+        [
+          '#EXTM3U',
+          `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="en",URI="src1/Subtitles/2/subtitles.m3u8?SegmentLength=30&ApiKey=SECRET"`,
+          '#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="avc1.640028,mp4a.40.2",SUBTITLES="subs"',
+          `main.m3u8?${q}`,
+          `#EXT-X-IMAGE-STREAM-INF:BANDWIDTH=1,URI="Trickplay/320/tiles.m3u8?${q}"`,
+        ].join('\n'),
+      );
+    } else if (url.pathname.endsWith('/main.m3u8')) {
+      res.end(
+        `#EXTM3U\n#EXT-X-MAP:URI="hls1/main/-1.mp4?${q}&runtimeTicks=0"\n#EXTINF:6.0,\nhls1/main/0.mp4?${q}&runtimeTicks=0\n`,
+      );
+    } else if (url.pathname.endsWith('/subtitles.m3u8')) {
+      res.end('#EXTM3U\n#EXTINF:30,\nstream.vtt?CopyTimestamps=true&StartPositionTicks=0&ApiKey=SECRET\n');
+    } else {
+      res.end('media-bytes');
+    }
+  });
+  const jfUrl = `http://127.0.0.1:${jfPort}`;
+
+  const config = loadConfig({
+    JELLYFIN_URL: jfUrl,
+    JELLYFIN_API_KEY: 'SECRET',
+    DATA_DIR: tmpDir,
+    TRANSCODE_DIR: path.join(tmpDir, 'transcode'),
+  });
+  const store = new Store(tmpDir);
+  store.updateState({ claimed: true, plexToken: 'plex-token' });
+  const streams = [
+    { Type: 'Video', Index: 0, Codec: 'h264', Width: 1280, Height: 720 },
+    { Type: 'Audio', Index: 1, Codec: 'aac', Channels: 2 },
+  ];
+  const item = (id: string, source: Record<string, unknown> = {}) => ({
+    Id: id,
+    Name: id,
+    Type: 'Movie',
+    RunTimeTicks: 600_000_000,
+    MediaSources: [{ Id: 'src1', Container: 'mkv', RunTimeTicks: 600_000_000, MediaStreams: streams, ...source }],
+  });
+  const items = new Map([
+    ['local', item('local')],
+    ['strm', item('strm', { IsRemote: true, Protocol: 'Http', Path: `${jfUrl}/remote.mkv` })],
+  ]);
+  const stopped: string[] = [];
+  const jellyfin = {
+    baseUrl: jfUrl,
+    apiKey: 'SECRET',
+    authHeaders: () => ({}),
+    buildUrl: (p: string, params: Record<string, unknown> = {}) =>
+      `${jfUrl}${p}?${new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)]))}`,
+    getItem: async (id: string) => items.get(id),
+    stopActiveEncoding: async (_deviceId: string, playSessionId: string) => void stopped.push(playSessionId),
+  } as unknown as PlexDeps['jellyfin'];
+  const deps = { config, store, jellyfin, activeSessions: new Map() } as unknown as PlexDeps;
+  const port = await listenOnLoopback(t, createPlexHandler({ deps }));
+
+  const get = (requestPath: string, method = 'GET') => localRequest(port, requestPath, { method });
+  const start = async (id: string, manifest: 'start.m3u8' | 'start.mpd', session = 'client-session') => {
+    const ratingKey = store.getOrAssignRatingKey(id);
+    const res = await get(
+      `/video/:/transcode/universal/${manifest}?path=/library/metadata/${ratingKey}&session=${session}&X-Plex-Token=plex-token`,
+    );
+    assert.equal(res.status, 200);
+    return res.body;
+  };
+  const control = (action: 'ping' | 'stop') =>
+    get(`/video/:/transcode/universal/${action}?session=client-session&X-Plex-Token=plex-token`);
+  return { get, start, control, upstream, stopped };
+}
+
+/** The URLs in a playlist, both on their own lines and in URI="..." attributes. */
+function playlistUrls(body: string): string[] {
+  return body
+    .split('\n')
+    .flatMap((line) => (line.startsWith('#') ? [...line.matchAll(/URI="([^"]+)"/g)].map((m) => m[1]) : [line]))
+    .filter(Boolean);
+}
+
+test('tokenless HLS playback follows the handed-out playlist URLs', async (t) => {
+  const { get, start, upstream } = await startPlayback(t);
+  const master = await start('local', 'start.m3u8');
+  const [subs, main, tiles] = playlistUrls(master);
+  assert.match(main, /\/session\/[0-9a-f]{32}\/main\.m3u8\?/);
+  assert.doesNotMatch(master, /SECRET|client-session/);
+  assert.equal((await get(tiles)).status, 200);
+
+  const media = await get(main);
+  assert.equal(media.status, 200);
+  const [init, segment] = playlistUrls(media.body);
+  for (const url of [init, segment]) {
+    assert.equal((await get(url)).body, 'media-bytes');
+    assert.equal((await get(url, 'HEAD')).status, 200);
+    // A native player may still add its own parameters; they are not passed on to Jellyfin.
+    assert.equal((await get(`${url}&X-Plex-Client-Identifier=abc`)).status, 200);
+  }
+  assert.doesNotMatch(upstream.join(), /j2pSig|X-Plex/);
+  assert.match(upstream.at(-1)!, /^\/videos\/local\/hls1\/main\/0\.mp4\?MediaSourceId=src1&runtimeTicks=0&api_key=SECRET$/);
+
+  const [subSegment] = playlistUrls((await get(subs)).body);
+  assert.match(subSegment, /\/src1\/Subtitles\/2\/stream\.vtt\?/);
+  assert.equal((await get(subSegment)).status, 200);
+});
+
+test('tokenless session URLs cannot reach anything that was not handed out', async (t) => {
+  const { get, start, upstream } = await startPlayback(t);
+  const [, main] = playlistUrls(await start('local', 'start.m3u8'));
+  const [, segment] = playlistUrls((await get(main)).body);
+  const base = segment.slice(0, segment.indexOf('hls1/'));
+  const query = segment.slice(segment.indexOf('?'));
+  const before = upstream.length;
+
+  for (const url of [
+    `${base}stream?static=true`,
+    `${base}stream${query}`,
+    `${base}..%2f..%2fSystem%2fInfo`,
+    `${base}hls1/..%2f..%2fSystem%2fInfo/0.mp4${query}`,
+    `${base}hls1%2fmain%2f0.mp4${query}`,
+    `${base}hls1%5cmain%5c0.mp4${query}`,
+    segment.replace('MediaSourceId=src1', 'MediaSourceId=other'),
+    segment.replace('/0.mp4', '/1.mp4'),
+    `${segment}&MediaSourceId=other`,
+    segment.replace(/&j2pSig=.*/, ''),
+    main.replace(/\?.*/, ''),
+    segment.replace(base, `${SESSION_BASE}client-session/`),
+    `${SESSION_BASE}client-session/stream?static=true`,
+  ]) {
+    assert.equal((await get(url)).status, 404, url);
+  }
+  assert.equal(upstream.length, before);
+
+  assert.equal((await get(segment, 'POST')).status, 401);
+  assert.equal((await get(`${segment}&X-Plex-Token=plex-token`, 'DELETE')).status, 405);
+  // Static is dropped even when appended to a genuine URL.
+  assert.equal((await get(`${segment}&static=true`)).status, 200);
+  assert.doesNotMatch(upstream.at(-1)!, /static/i);
+});
+
+test('idle HLS sessions expire, ping keeps them alive, and stop ends them', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_000_000 });
+  const { get, start, control, stopped } = await startPlayback(t);
+  const [, main] = playlistUrls(await start('local', 'start.m3u8'));
+  const minutes = (n: number) => {
+    for (let i = 0; i < n; i++) t.mock.timers.tick(60_000);
+  };
+
+  minutes(20);
+  assert.equal((await control('ping')).status, 200);
+  minutes(20);
+  assert.equal((await get(main)).status, 200);
+  assert.deepEqual(stopped, []);
+  minutes(32);
+  assert.deepEqual(stopped, ['j2p-client-session']);
+  assert.equal((await get(main)).status, 404);
+
+  const [, again] = playlistUrls(await start('local', 'start.m3u8'));
+  assert.notEqual(again.split('/')[6], main.split('/')[6]);
+  assert.equal((await get(again)).status, 200);
+  assert.equal((await control('stop')).status, 200);
+  assert.equal(stopped.length, 2);
+  assert.equal((await get(again)).status, 404);
+});
+
+test('DASH and local HLS URLs carry the random session component', async (t) => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-bin-'));
+  const oldPath = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = oldPath;
+    fs.rmSync(bin, { recursive: true, force: true });
+    resetFfmpegAvailability();
+  });
+  // Stands in for ffmpeg: writes one segment next to the requested output, then idles.
+  fs.writeFileSync(
+    path.join(bin, 'ffmpeg'),
+    '#!/bin/sh\n[ "$1" = "-version" ] && exit 0\nfor last; do :; done\necho x > "$(dirname "$last")/seg_00000.ts"\nexec sleep 30\n',
+    { mode: 0o755 },
+  );
+  process.env.PATH = `${bin}:${oldPath}`;
+  resetFfmpegAvailability();
+  const { get, start, control } = await startPlayback(t);
+  const tokenOf = (body: string) => body.match(/session\/([0-9a-f]{32})\//)![1];
+
+  // Jellyfin DASH, then local DASH: PS5 fetches the MPD twice and must get the same URLs.
+  for (const [id, session] of [['local', 'dash-jf'], ['strm', 'dash-local']]) {
+    const mpd = await start(id, 'start.mpd', session);
+    assert.doesNotMatch(mpd, new RegExp(session));
+    assert.equal(tokenOf(await start(id, 'start.mpd', session)), tokenOf(mpd));
+    const byClientId = await get(`${SESSION_BASE}${session}/0/0.m4s`);
+    assert.equal(byClientId.status, 404);
+  }
+
+  const master = await start('strm', 'start.m3u8');
+  const [index] = playlistUrls(master);
+  assert.equal(index, `${SESSION_BASE}${tokenOf(master)}/localhls/index.m3u8`);
+  assert.equal(tokenOf(await start('strm', 'start.m3u8')), tokenOf(master));
+  const [segment] = playlistUrls((await get(index)).body);
+  assert.ok(segment.startsWith(`${SESSION_BASE}${tokenOf(master)}/localhls/seg_`));
+  assert.equal((await get(segment)).status, 200);
+  assert.equal((await get(segment.replace(tokenOf(master), 'client-session'))).status, 404);
+
+  assert.equal((await control('ping')).status, 200);
+  assert.equal((await control('stop')).status, 200);
+  assert.equal((await get(segment)).status, 404);
 });
