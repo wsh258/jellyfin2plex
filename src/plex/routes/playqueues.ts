@@ -1,6 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isLiveId, isLiveSection, parseLiveId } from '../../live/ids.js';
-import { mapLiveRoomToPlex } from '../../live/mapper.js';
 import type { PlexRequestContext } from '../auth.js';
 import { mapJellyfinItemToPlex } from '../mapper.js';
 import { classifyClient } from '../playback/decision.js';
@@ -44,19 +42,6 @@ async function renderPlayQueue(queue: PlayQueue, ctx: PlexRequestContext, deps: 
     const jfId = deps.store.getJellyfinId(entry.ratingKey);
     if (!jfId) continue;
     try {
-      if (isLiveId(jfId)) {
-        const parsed = parseLiveId(jfId);
-        if (!parsed) continue;
-        const sec = deps.store.getSections().find((s) => isLiveSection(s));
-        const detail = await deps.live.getRoomDetail(parsed.platform, parsed.roomId);
-        const node = mapLiveRoomToPlex(detail, deps.store, sec, {
-          includeMedia: true,
-          introduction: detail.introduction,
-        });
-        node.playQueueItemID = entry.playQueueItemID;
-        out.push(node);
-        continue;
-      }
       const item = await deps.jellyfin.getItem(jfId);
       const sec = await deps.jellyfin.findSectionForItem(item);
       const node = mapJellyfinItemToPlex(item, deps.store, sec, {
@@ -101,50 +86,46 @@ export async function handlePlayQueueCreate(
   let itemRatingKeys: string[] = [];
   let selectedRatingKey = ratingKey;
 
-  if (isLiveId(jfId)) {
-    itemRatingKeys = [selectedRatingKey];
-  } else {
-    const item = await deps.jellyfin.getItem(jfId);
-    selectedRatingKey = String(deps.store.getOrAssignRatingKey(item.Id));
+  const item = await deps.jellyfin.getItem(jfId);
+  selectedRatingKey = String(deps.store.getOrAssignRatingKey(item.Id));
 
-    if (item.Type === 'Series') {
-      const episodes = await deps.jellyfin.getEpisodes(item.Id);
-      if (episodes.length > 0) {
-        itemRatingKeys = episodes.map((ep) => String(deps.store.getOrAssignRatingKey(ep.Id)));
-        const nextUp = await deps.jellyfin.getNextUpItems(undefined, item.Id, 1);
-        if (nextUp[0]) {
-          selectedRatingKey = String(deps.store.getOrAssignRatingKey(nextUp[0].Id));
-        } else {
-          selectedRatingKey = itemRatingKeys[0];
-        }
-      }
-    } else if (item.Type === 'Season') {
-      const episodes = await deps.jellyfin.getEpisodes(item.SeriesId ?? item.ParentId ?? item.Id, item.Id);
+  if (item.Type === 'Series') {
+    const episodes = await deps.jellyfin.getEpisodes(item.Id);
+    if (episodes.length > 0) {
       itemRatingKeys = episodes.map((ep) => String(deps.store.getOrAssignRatingKey(ep.Id)));
-      selectedRatingKey = itemRatingKeys[0] ?? selectedRatingKey;
-    } else if (item.Type === 'Episode' && item.SeriesId) {
-      // Include surrounding episodes in the series so PS5 auto-plays next episode seamlessly
-      try {
-        const episodes = await deps.jellyfin.getEpisodes(item.SeriesId);
-        if (episodes.length > 0) {
-          const allKeys = episodes.map((ep) => String(deps.store.getOrAssignRatingKey(ep.Id)));
-          const idx = allKeys.indexOf(selectedRatingKey);
-          if (idx >= 0) {
-            const start = Math.max(0, idx - 2);
-            const end = Math.min(allKeys.length, idx + 30);
-            itemRatingKeys = allKeys.slice(start, end);
-          } else {
-            itemRatingKeys = [selectedRatingKey];
-          }
+      const nextUp = await deps.jellyfin.getNextUpItems(undefined, item.Id, 1);
+      if (nextUp[0]) {
+        selectedRatingKey = String(deps.store.getOrAssignRatingKey(nextUp[0].Id));
+      } else {
+        selectedRatingKey = itemRatingKeys[0];
+      }
+    }
+  } else if (item.Type === 'Season') {
+    const episodes = await deps.jellyfin.getEpisodes(item.SeriesId ?? item.ParentId ?? item.Id, item.Id);
+    itemRatingKeys = episodes.map((ep) => String(deps.store.getOrAssignRatingKey(ep.Id)));
+    selectedRatingKey = itemRatingKeys[0] ?? selectedRatingKey;
+  } else if (item.Type === 'Episode' && item.SeriesId) {
+    // Include surrounding episodes in the series so PS5 auto-plays next episode seamlessly
+    try {
+      const episodes = await deps.jellyfin.getEpisodes(item.SeriesId);
+      if (episodes.length > 0) {
+        const allKeys = episodes.map((ep) => String(deps.store.getOrAssignRatingKey(ep.Id)));
+        const idx = allKeys.indexOf(selectedRatingKey);
+        if (idx >= 0) {
+          const start = Math.max(0, idx - 2);
+          const end = Math.min(allKeys.length, idx + 30);
+          itemRatingKeys = allKeys.slice(start, end);
         } else {
           itemRatingKeys = [selectedRatingKey];
         }
-      } catch {
+      } else {
         itemRatingKeys = [selectedRatingKey];
       }
-    } else {
+    } catch {
       itemRatingKeys = [selectedRatingKey];
     }
+  } else {
+    itemRatingKeys = [selectedRatingKey];
   }
 
   if (itemRatingKeys.length === 0) {

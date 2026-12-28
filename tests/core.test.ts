@@ -6,16 +6,6 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { makeLiveRoomId, parseLiveId, parseRoomInput } from '../src/live/ids.js';
-import {
-  buildLiveHlsMasterPlaylist,
-  buildStaticLiveDashMpdFromFfmpeg,
-  isDashMpdReady,
-  rewriteLiveDashMpd,
-  rewriteLiveHlsPlaylist,
-} from '../src/live/remuxManager.js';
-import { generateDouyinABogus } from '../src/live/sites/douyinAbogus.js';
-import { buildHuyaAntiCode, encodeHuyaCdnTokenExReq, rotl64 } from '../src/live/sites/huya.js';
 import { DualServer } from '../src/net/dualServer.js';
 import { estimateMediaSize, mapJellyfinItemToPlex, normalizeContainer, ticksToMs } from '../src/plex/mapper.js';
 import { buildSplitDashMpd } from '../src/plex/playback/dashManager.js';
@@ -35,7 +25,6 @@ import {
   rewriteHlsPlaylist,
   subtitleContentType,
 } from '../src/plex/routes/playback.js';
-import { resolvePosterDimensions } from '../src/plex/poster.js';
 import { marshalPlex, sendPlex, setPlexCorsHeaders } from '../src/plex/serializer.js';
 import { parseAccessTokensXml } from '../src/plextv/client.js';
 import { generatePlexDirectCsr, generateSelfSignedCert } from '../src/plextv/csr.js';
@@ -619,15 +608,7 @@ test('sendPlex preserves pre-set Cache-Control header', () => {
   assert.equal(headers.get('cache-control'), 'no-store, no-cache, must-revalidate');
 });
 
-test('Poster dimensions are clamped to portrait sizes', () => {
-  assert.deepEqual(resolvePosterDimensions(), { width: 400, height: 600 });
-  assert.deepEqual(resolvePosterDimensions(640, 360), { width: 400, height: 600 });
-  assert.deepEqual(resolvePosterDimensions(300, 450), { width: 300, height: 450 });
-  assert.deepEqual(resolvePosterDimensions(100, 150), { width: 200, height: 300 });
-  assert.deepEqual(resolvePosterDimensions(800, 1200), { width: 480, height: 720 });
-});
-
-test('Store drops a persisted Bilibili section and keeps the others', () => {
+test('Store drops persisted non-Jellyfin sections', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-legacy-store-'));
   try {
     const section = (sectionId: number, provider: string) => ({
@@ -646,129 +627,11 @@ test('Store drops a persisted Bilibili section and keeps the others', () => {
     );
     assert.deepEqual(
       new Store(dir).getSections().map((s) => s.sectionId),
-      [1, 3],
+      [1],
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test('Live ID parsing, room URL extraction, and provider Store isolation', () => {
-  assert.deepEqual(parseRoomInput('https://www.douyu.com/100'), { platform: 'douyu', roomId: '100' });
-  assert.deepEqual(parseRoomInput('https://www.huya.com/998'), { platform: 'huya', roomId: '998' });
-  assert.deepEqual(parseRoomInput('https://live.douyin.com/141601416352'), {
-    platform: 'douyin',
-    roomId: '141601416352',
-  });
-  assert.deepEqual(parseRoomInput('douyu:666'), { platform: 'douyu', roomId: '666' });
-  assert.deepEqual(parseRoomInput('998', 'huya'), { platform: 'huya', roomId: '998' });
-  assert.equal(parseRoomInput('invalid room id'), null);
-
-  assert.equal(makeLiveRoomId('douyin', '141601416352'), 'live:douyin:141601416352');
-  assert.deepEqual(parseLiveId('live:douyin:141601416352'), { platform: 'douyin', roomId: '141601416352' });
-  assert.equal(parseLiveId('live:unknown:1'), null);
-
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-live-store-'));
-  try {
-    const store = new Store(dir);
-    store.syncProviderSections('jellyfin', [
-      { libraryId: 'jf1', type: 'movie', title: 'Movies', sourceName: 'Movies', isSplit: false },
-    ]);
-    store.syncProviderSections('live', [
-      { libraryId: 'live:main', type: 'movie', title: '聚合直播', sourceName: 'SimpleLive', isSplit: false },
-    ]);
-    assert.equal(store.getSections().length, 2);
-    store.syncProviderSections('jellyfin', [
-      { libraryId: 'jf1', type: 'movie', title: 'Movies', sourceName: 'Movies', isSplit: false },
-    ]);
-    assert.equal(store.getSections().length, 2);
-    assert.equal(store.getSections()[1].libraryId, 'live:main');
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('Huya Tars encoder, rotl64, antiCode, Douyin A-Bogus, and Live MPD rewriter', () => {
-  const pkt = encodeHuyaCdnTokenExReq('123456-123456');
-  assert.ok(pkt.length > 40);
-  assert.equal(pkt.readUInt32BE(0), pkt.length);
-  assert.ok(pkt.includes(Buffer.from('getCdnTokenInfoEx', 'ascii')));
-  assert.ok(pkt.includes(Buffer.from('liveui', 'ascii')));
-
-  assert.equal(rotl64(0x12345678), String(0x34567812));
-
-  const fm = encodeURIComponent(Buffer.from('DWq8BcJ3h6DJt6TY_$0_$1_$2_$3').toString('base64'));
-  const anti = buildHuyaAntiCode('stream1', 12345, `wsSecret=abc&wsTime=6b267edf&fm=${fm}&fs=bgct&ctype=huya_pc_exe&t=100`, 1700000000000);
-  assert.match(anti, /wsSecret=[0-9a-f]{32}/);
-  assert.match(anti, /seqid=1700000012345/);
-  assert.match(anti, /wsTime=6b267edf/);
-
-  const ab = generateDouyinABogus('aid=6383&app_name=douyin_web', 'Mozilla/5.0 Chrome/116.0.0.0');
-  assert.ok(typeof ab === 'string' && ab.length > 40);
-
-  const sampleMpd =
-    '<MPD suggestedPresentationDelay="PT2S"><Period><AdaptationSet><Representation><SegmentTemplate initialization="init-$RepresentationID$.m4s" media="chunk-$RepresentationID$-$Number%05d$.m4s"></SegmentTemplate></Representation></AdaptationSet></Period></MPD>';
-  const rewritten = rewriteLiveDashMpd(sampleMpd, 'sess1');
-  assert.match(rewritten, /initialization="session\/sess1\/live\/init-\$RepresentationID\$\.m4s"/);
-  assert.match(rewritten, /media="session\/sess1\/live\/chunk-\$RepresentationID\$-\$Number%05d\$\.m4s"/);
-  assert.match(rewritten, /suggestedPresentationDelay="PT4S"/);
-  assert.match(rewritten, /<UTCTiming schemeIdUri="urn:mpeg:dash:utc:direct:2014" value="[^"]+" \/>/);
-
-  const master = buildLiveHlsMasterPlaylist('sess1');
-  assert.match(master, /#EXT-X-STREAM-INF:/);
-  assert.match(master, /\/video\/:\/transcode\/universal\/session\/sess1\/live\/index\.m3u8/);
-
-  const sampleHls = [
-    '#EXTM3U',
-    '#EXT-X-VERSION:7',
-    '#EXT-X-MAP:URI="init-0.m4s"',
-    '#EXTINF:2.0,',
-    'chunk-00001.ts',
-    '',
-  ].join('\n');
-  const rewrittenHls = rewriteLiveHlsPlaylist(sampleHls, 'sess1');
-  assert.match(rewrittenHls, /#EXT-X-MAP:URI="\/video\/:\/transcode\/universal\/session\/sess1\/live\/init-0\.m4s"/);
-  assert.match(rewrittenHls, /^\/video\/:\/transcode\/universal\/session\/sess1\/live\/chunk-00001\.ts$/m);
-
-  const audioOnlyMpd =
-    '<MPD minimumUpdatePeriod="PT0S" suggestedPresentationDelay="PT0S"><Period><AdaptationSet id="0" contentType="video"><SegmentTimeline></SegmentTimeline></AdaptationSet><AdaptationSet id="1" contentType="audio"><SegmentTimeline><S t="0" d="96248" /></SegmentTimeline></AdaptationSet></Period></MPD>';
-  assert.equal(isDashMpdReady(audioOnlyMpd), false);
-  assert.match(rewriteLiveDashMpd(audioOnlyMpd, 'sess1'), /suggestedPresentationDelay="PT4S"/);
-
-  const readyMpd =
-    '<MPD minimumUpdatePeriod="PT4S" suggestedPresentationDelay="PT4S"><Period><AdaptationSet id="0" contentType="video"><SegmentTimeline><S t="1344" d="66128" /></SegmentTimeline></AdaptationSet><AdaptationSet id="1" contentType="audio"><SegmentTimeline><S t="0" d="96248" /></SegmentTimeline></AdaptationSet></Period></MPD>';
-  assert.equal(isDashMpdReady(readyMpd), true);
-
-  const ffmpegDynamicMpd = `<?xml version="1.0" encoding="utf-8"?>
-<MPD type="dynamic" availabilityStartTime="2026-12-19T13:10:47.390Z" minimumUpdatePeriod="PT4S" suggestedPresentationDelay="PT4S">
-  <Period id="0" start="PT0.0S">
-    <AdaptationSet id="0" contentType="video">
-      <Representation id="0" mimeType="video/mp4" codecs="avc1.640033" bandwidth="8192000" width="2560" height="1440">
-        <SegmentTemplate timescale="16000" initialization="init-$RepresentationID$.m4s" media="chunk-$RepresentationID$-$Number%05d$.m4s" startNumber="1">
-          <SegmentTimeline><S t="800" d="63984" /></SegmentTimeline>
-        </SegmentTemplate>
-      </Representation>
-    </AdaptationSet>
-    <AdaptationSet id="1" contentType="audio">
-      <Representation id="1" mimeType="audio/mp4" codecs="mp4a.40.2" bandwidth="133196" audioSamplingRate="44100">
-        <AudioChannelConfiguration schemeIdUri="urn:mpeg:dash:23003:3:audio_channel_configuration:2011" value="2" />
-        <SegmentTemplate timescale="44100" initialization="init-$RepresentationID$.m4s" media="chunk-$RepresentationID$-$Number%05d$.m4s" startNumber="1">
-          <SegmentTimeline><S t="22" d="89116" /></SegmentTimeline>
-        </SegmentTemplate>
-      </Representation>
-    </AdaptationSet>
-  </Period>
-</MPD>`;
-  const staticMpd = buildStaticLiveDashMpdFromFfmpeg(ffmpegDynamicMpd, 'sess1');
-  assert.match(staticMpd, /type="static"/);
-  assert.match(staticMpd, /mediaPresentationDuration="PT12H0M0\.000S"/);
-  assert.match(staticMpd, /<Period start="PT0S" id="0" duration="PT12H0M0\.000S">/);
-  assert.ok(!staticMpd.includes('type="dynamic"'));
-  assert.ok(!staticMpd.includes('availabilityStartTime'));
-  assert.ok(!staticMpd.includes('%05d'));
-  assert.match(staticMpd, /timescale="1000" duration="3999" initialization="session\/sess1\/live\/init-\$RepresentationID\$\.m4s" media="session\/sess1\/live\/chunk-\$RepresentationID\$-\$Number\$\.m4s" startNumber="1"/);
-  assert.match(staticMpd, /timescale="1000" duration="2021" initialization="session\/sess1\/live\/init-\$RepresentationID\$\.m4s" media="session\/sess1\/live\/chunk-\$RepresentationID\$-\$Number\$\.m4s" startNumber="1"/);
-  assert.match(staticMpd, /audioSamplingRate="44100"/);
 });
 
 test('STRM Content-Type sanitizer, needsStrmProbe, ASS sidecar preference', () => {

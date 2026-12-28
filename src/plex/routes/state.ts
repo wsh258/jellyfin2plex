@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isLiveId, parseLiveId } from '../../live/ids.js';
 import type { PlexRequestContext } from '../auth.js';
 import { msToTicks, parseStreamId } from '../mapper.js';
 import { sendEmptyOk, sendHttpError } from '../serializer.js';
@@ -19,28 +18,7 @@ export async function handleTimeline(
 
   if (ratingKey) {
     const jfId = deps.store.getJellyfinId(ratingKey);
-    if (jfId && isLiveId(jfId)) {
-      const parsed = parseLiveId(jfId);
-      if (state === 'stopped') {
-        deps.activeSessions.delete(sessionKey);
-      } else {
-        const existing = deps.activeSessions.get(sessionKey);
-        deps.activeSessions.set(sessionKey, {
-          sessionId: sessionKey,
-          ratingKey,
-          jellyfinId: jfId,
-          title: existing?.title ?? (parsed ? `${parsed.platform}:${parsed.roomId}` : `Live ${ratingKey}`),
-          clientId: ctx.clientId,
-          product: ctx.product || 'Plex',
-          platform: ctx.platform || 'Unknown',
-          state: state === 'paused' ? 'paused' : state === 'buffering' ? 'buffering' : 'playing',
-          positionMs: timeMs,
-          durationMs: durationMs || existing?.durationMs || 14_400_000,
-          updatedAt: Date.now(),
-          mode: existing?.mode ?? 'dash',
-        });
-      }
-    } else if (jfId) {
+    if (jfId) {
       const positionTicks = msToTicks(timeMs);
       if (state === 'stopped') {
         deps.activeSessions.delete(sessionKey);

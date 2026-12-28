@@ -3,15 +3,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { createLogger } from '../../logger.js';
-import { isLiveId, isLiveSection, parseLiveId } from '../../live/ids.js';
-import { LIVE_SYNTHETIC_DURATION_MS, mapLiveRoomToPlex } from '../../live/mapper.js';
-import { buildLiveHlsMasterPlaylist, LiveRemuxManager } from '../../live/remuxManager.js';
 import type { JellyfinItem, JellyfinMediaSource } from '../../jellyfin/types.js';
 import type { PlexRequestContext } from '../auth.js';
 import {
   estimateMediaSize,
   isImageSubtitleCodec,
-  makeStreamId,
   mapJellyfinItemToPlex,
   mapJellyfinStreamsToPlex,
   normalizeAudioCodec,
@@ -69,7 +65,6 @@ interface StoredPlayDecision {
 const hlsSessions = new Map<string, HlsProxySession>();
 const sessionDecisions = new Map<string, StoredPlayDecision>();
 let sharedJellyfinDash: JellyfinDashManager | null = null;
-let sharedLiveRemux: LiveRemuxManager | null = null;
 let sharedLocalDash: DashManager | null = null;
 let sharedLocalHls: LocalHlsManager | null = null;
 
@@ -78,13 +73,6 @@ export function getJellyfinDashManager(): JellyfinDashManager {
     sharedJellyfinDash = new JellyfinDashManager();
   }
   return sharedJellyfinDash;
-}
-
-export function getLiveRemuxManager(transcodeDir?: string): LiveRemuxManager {
-  if (!sharedLiveRemux) {
-    sharedLiveRemux = new LiveRemuxManager(transcodeDir ?? '/tmp/jellyfin2plex-transcode');
-  }
-  return sharedLiveRemux;
 }
 
 export function getLocalDashManager(transcodeDir?: string): DashManager {
@@ -104,8 +92,6 @@ export function getLocalHlsManager(transcodeDir?: string): LocalHlsManager {
 export function disposePlaybackManagers(): void {
   sharedJellyfinDash?.dispose();
   sharedJellyfinDash = null;
-  sharedLiveRemux?.dispose();
-  sharedLiveRemux = null;
   sharedLocalDash?.dispose();
   sharedLocalDash = null;
   sharedLocalHls?.dispose();
@@ -321,116 +307,12 @@ function stripApiKeyFromPath(rawUri: string, subDirPrefix: string): string {
   return qStr ? `${fullPath}?${qStr}` : fullPath;
 }
 
-function resolveLiveSessionId(ctx: PlexRequestContext, ratingKey: string): string {
-  return sanitizeSessionId(ctx.url.searchParams.get('session') || ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
-}
-
 export async function handleDecision(
   req: IncomingMessage,
   res: ServerResponse,
   ctx: PlexRequestContext,
   deps: PlexDeps,
 ): Promise<void> {
-  const pathParam = ctx.url.searchParams.get('path') ?? ctx.url.searchParams.get('key') ?? '';
-  const rawRatingKey = parseRatingKeyFromPlayPath(pathParam);
-  const rawItemId = rawRatingKey ? deps.store.getJellyfinId(rawRatingKey) : undefined;
-  if (rawRatingKey && rawItemId && isLiveId(rawItemId)) {
-    const parsed = parseLiveId(rawItemId);
-    if (!parsed) {
-      sendHttpError(res, 404, 'Invalid live room');
-      return;
-    }
-    const sec = deps.store.getSections().find((s) => isLiveSection(s));
-    const protoParam = (ctx.url.searchParams.get('protocol') ?? 'hls').toLowerCase();
-    const useHls = protoParam !== 'dash';
-    const sessionId = resolveLiveSessionId(ctx, rawRatingKey);
-    let detail;
-    try {
-      detail = await deps.live.getRoomDetail(parsed.platform, parsed.roomId);
-    } catch (err) {
-      log.warn('Live room detail failed in decision', {
-        platform: parsed.platform,
-        roomId: parsed.roomId,
-        err: err instanceof Error ? err.message : String(err),
-      });
-      sendHttpError(res, 502, 'Live room unavailable');
-      return;
-    }
-    if (!detail.status) {
-      sendHttpError(res, 503, '主播当前未开播');
-      return;
-    }
-    const metaNode = mapLiveRoomToPlex(detail, deps.store, sec, {
-      includeMedia: true,
-      introduction: detail.introduction,
-    });
-    const mediaNode = (metaNode.Media as PlexNode[] | undefined)?.[0];
-    const partNode = (mediaNode?.Part as PlexNode[] | undefined)?.[0];
-    if (mediaNode && partNode) {
-      mediaNode.selected = true;
-      mediaNode.container = useHls ? 'mpegts' : 'mp4';
-      mediaNode.protocol = useHls ? 'hls' : 'dash';
-      mediaNode.videoCodec = 'h264';
-      mediaNode.audioCodec = 'aac';
-      partNode.selected = true;
-      partNode.container = useHls ? 'mpegts' : 'mp4';
-      partNode.protocol = useHls ? 'hls' : 'dash';
-      partNode.decision = 'transcode';
-      delete partNode.key;
-      delete partNode.file;
-      delete partNode.size;
-      partNode.Stream = [
-        {
-          id: makeStreamId(Number(rawRatingKey), 0),
-          streamType: 1,
-          codec: 'h264',
-          index: 0,
-          default: true,
-          decision: 'copy',
-          location: 'segments-video',
-          width: 1920,
-          height: 1080,
-        },
-        {
-          id: makeStreamId(Number(rawRatingKey), 1),
-          streamType: 2,
-          codec: 'aac',
-          index: 1,
-          default: true,
-          selected: true,
-          channels: 2,
-          decision: 'copy',
-          location: 'segments-audio',
-        },
-      ];
-    }
-    log.info('Live playback decision', {
-      ratingKey: rawRatingKey,
-      protocol: useHls ? 'hls' : 'dash',
-      client: `${ctx.product}/${ctx.platform}`,
-      platform: parsed.platform,
-      roomId: parsed.roomId,
-      title: detail.title,
-    });
-    sendPlex(req, res, {
-      size: 1,
-      allowSync: false,
-      identifier: PLEX_LIBRARY_IDENTIFIER,
-      librarySectionID: sec?.sectionId,
-      librarySectionTitle: sec?.title,
-      librarySectionUUID: sec?.uuid,
-      resourceSession: sessionId,
-      directPlayDecisionCode: 3000,
-      directPlayDecisionText: useHls ? 'Using live remux HLS stream.' : 'Using live remux DASH stream.',
-      generalDecisionCode: 1001,
-      generalDecisionText: 'All streams are compatible; direct streaming.',
-      transcodeDecisionCode: 1001,
-      transcodeDecisionText: 'Conversion OK.',
-      Metadata: [metaNode],
-    });
-    return;
-  }
-
   const resolved = await resolvePlayItem(ctx, deps);
   if (!resolved) {
     sendHttpError(res, 404, 'Media item not found');
@@ -641,11 +523,6 @@ export async function handleDirectPart(
     return;
   }
 
-  if (isLiveId(jfId)) {
-    sendHttpError(res, 404, 'Live stream requires HLS or DASH');
-    return;
-  }
-
   const rawItem = await deps.jellyfin.getItem(jfId);
   const { item } = await enrichStrmItemIfNeeded(rawItem, deps.config.dataDir);
   const source = item.MediaSources?.[0];
@@ -808,65 +685,6 @@ export async function handleStartHLS(
   ctx: PlexRequestContext,
   deps: PlexDeps,
 ): Promise<void> {
-  const pathParam = ctx.url.searchParams.get('path') ?? ctx.url.searchParams.get('key') ?? '';
-  const rawRatingKey = parseRatingKeyFromPlayPath(pathParam);
-  const rawItemId = rawRatingKey ? deps.store.getJellyfinId(rawRatingKey) : undefined;
-  if (rawRatingKey && rawItemId && isLiveId(rawItemId)) {
-    const parsed = parseLiveId(rawItemId);
-    if (!parsed) {
-      sendHttpError(res, 404, 'Invalid live room');
-      return;
-    }
-    const sessionId = resolveLiveSessionId(ctx, rawRatingKey);
-    const signature = `live:hls:${parsed.platform}:${parsed.roomId}`;
-    const mgr = getLiveRemuxManager(deps.config.transcodeDir);
-    try {
-      let master: string;
-      if (mgr.hasReusableSession(sessionId, signature, 'hls')) {
-        master = buildLiveHlsMasterPlaylist(sessionId);
-      } else {
-        const { detail, streams } = await deps.live.resolveStreams(parsed.platform, parsed.roomId);
-        if (!detail.status || streams.length === 0) {
-          sendHttpError(res, 503, '主播当前未开播或暂无可用流');
-          return;
-        }
-        master = await mgr.startOrReuseHls(sessionId, signature, streams);
-        deps.activeSessions.set(sessionId, {
-          sessionId,
-          ratingKey: rawRatingKey,
-          jellyfinId: rawItemId,
-          title: `[${parsed.platform}] ${detail.userName} · ${detail.title}`,
-          clientId: ctx.clientId,
-          product: ctx.product || 'Plex',
-          platform: ctx.platform || 'Unknown',
-          state: 'playing',
-          positionMs: 0,
-          durationMs: LIVE_SYNTHETIC_DURATION_MS,
-          updatedAt: Date.now(),
-          mode: 'hls',
-        });
-      }
-      const buf = Buffer.from(master, 'utf8');
-      res.statusCode = 200;
-      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-      res.setHeader('Content-Length', buf.length);
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-      if (req.method === 'HEAD') {
-        res.end();
-        return;
-      }
-      res.end(buf);
-    } catch (err) {
-      log.warn('Failed to start live HLS session', {
-        platform: parsed.platform,
-        roomId: parsed.roomId,
-        err: err instanceof Error ? err.message : String(err),
-      });
-      sendHttpError(res, 502, 'Failed to start live HLS stream');
-    }
-    return;
-  }
-
   const resolved = await resolvePlayItem(ctx, deps);
   if (!resolved) {
     sendHttpError(res, 404, 'Media item not found');
@@ -1107,69 +925,6 @@ export async function handleStartDASH(
   ctx: PlexRequestContext,
   deps: PlexDeps,
 ): Promise<void> {
-  const pathParam = ctx.url.searchParams.get('path') ?? ctx.url.searchParams.get('key') ?? '';
-  const rawRatingKey = parseRatingKeyFromPlayPath(pathParam);
-  const rawItemId = rawRatingKey ? deps.store.getJellyfinId(rawRatingKey) : undefined;
-  if (rawRatingKey && rawItemId && isLiveId(rawItemId)) {
-    const parsed = parseLiveId(rawItemId);
-    if (!parsed) {
-      sendHttpError(res, 404, 'Invalid live room');
-      return;
-    }
-    const sessionId = resolveLiveSessionId(ctx, rawRatingKey);
-    const signature = `live:dash:${parsed.platform}:${parsed.roomId}`;
-    const mgr = getLiveRemuxManager(deps.config.transcodeDir);
-    try {
-      let mpd: string;
-      if (mgr.hasReusableSession(sessionId, signature, 'dash')) {
-        mpd = mgr.getRewrittenMpd(sessionId) ?? '';
-      } else {
-        const { detail, streams } = await deps.live.resolveStreams(parsed.platform, parsed.roomId);
-        if (!detail.status || streams.length === 0) {
-          sendHttpError(res, 503, '主播当前未开播或暂无可用流');
-          return;
-        }
-        mpd = await mgr.startOrReuseDash(sessionId, signature, streams);
-        deps.activeSessions.set(sessionId, {
-          sessionId,
-          ratingKey: rawRatingKey,
-          jellyfinId: rawItemId,
-          title: `[${parsed.platform}] ${detail.userName} · ${detail.title}`,
-          clientId: ctx.clientId,
-          product: ctx.product || 'Plex',
-          platform: ctx.platform || 'Unknown',
-          state: 'playing',
-          positionMs: 0,
-          durationMs: LIVE_SYNTHETIC_DURATION_MS,
-          updatedAt: Date.now(),
-          mode: 'dash',
-        });
-      }
-      if (!mpd) {
-        sendHttpError(res, 502, 'Live DASH manifest empty');
-        return;
-      }
-      const buf = Buffer.from(mpd, 'utf8');
-      res.statusCode = 200;
-      res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
-      res.setHeader('Content-Length', buf.length);
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-      if (req.method === 'HEAD') {
-        res.end();
-        return;
-      }
-      res.end(buf);
-    } catch (err) {
-      log.warn('Failed to start live DASH session', {
-        platform: parsed.platform,
-        roomId: parsed.roomId,
-        err: err instanceof Error ? err.message : String(err),
-      });
-      sendHttpError(res, 502, 'Failed to start live stream');
-    }
-    return;
-  }
-
   const resolved = await resolvePlayItem(ctx, deps);
   if (!resolved) {
     sendHttpError(res, 404, 'Media item not found');
@@ -1466,13 +1221,6 @@ export async function handleTranscodeSessionAsset(
 ): Promise<void> {
   const sessionId = sanitizeSessionId(rawSessionId);
 
-  // 0a. Live streaming remuxed DASH assets
-  if (restPath.startsWith('live/')) {
-    const filename = restPath.slice(5);
-    await getLiveRemuxManager(deps.config.transcodeDir).serveAsset(req, res, sessionId, filename);
-    return;
-  }
-
   // 0a2. Local VOD ffmpeg HLS assets (STRM)
   if (restPath.startsWith('localhls/')) {
     const filename = restPath.slice(9);
@@ -1664,7 +1412,6 @@ export function handleTranscodePing(
 ): void {
   for (const sessionId of collectTranscodeSessionIds(ctx)) {
     getJellyfinDashManager().touch(sessionId);
-    getLiveRemuxManager().touch(sessionId);
     getLocalDashManager().touch(sessionId);
     getLocalHlsManager().touch(sessionId);
     const hls = hlsSessions.get(sessionId);
@@ -1681,7 +1428,6 @@ export async function handleTranscodeStop(
 ): Promise<void> {
   for (const sessionId of collectTranscodeSessionIds(ctx)) {
     getJellyfinDashManager().stopSession(sessionId);
-    getLiveRemuxManager().stopSession(sessionId);
     getLocalDashManager().stopSession(sessionId);
     getLocalHlsManager().stopSession(sessionId);
     const hls = hlsSessions.get(sessionId);

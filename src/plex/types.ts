@@ -1,5 +1,4 @@
 import type { AppConfig } from '../config.js';
-import type { LiveAggregatorClient } from '../live/client.js';
 import type { JellyfinClient } from '../jellyfin/client.js';
 import type { PlexRegistrar } from '../plextv/registrar.js';
 import type { Store } from '../store.js';
@@ -23,7 +22,6 @@ export interface PlexDeps {
   config: AppConfig;
   store: Store;
   jellyfin: JellyfinClient;
-  live: LiveAggregatorClient;
   registrar: PlexRegistrar;
   activeSessions: Map<string, ActiveSessionInfo>;
 }

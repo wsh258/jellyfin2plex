@@ -1,6 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isLiveSection } from '../../live/ids.js';
-import { mapLiveRoomToPlex } from '../../live/mapper.js';
 import type { PlexRequestContext } from '../auth.js';
 import { mapJellyfinItemToPlex } from '../mapper.js';
 import { classifyClient } from '../playback/decision.js';
@@ -60,24 +58,6 @@ export async function handleHubsHome(
   }
 
   for (const sec of sections) {
-    if (isLiveSection(sec)) {
-      const favs = await deps.live.getLiveFavorites(false).catch(() => []);
-      const rooms = favs.length > 0 ? favs : await deps.live.getCombinedRecommend(1, 16).catch(() => []);
-      if (rooms.length === 0) continue;
-      const meta = rooms.slice(0, 16).map((r) => mapLiveRoomToPlex(r, deps.store, sec));
-      hubs.push({
-        key: `/library/sections/${sec.sectionId}/all?genre=${favs.length > 0 ? 'live_favorites' : 'live_all'}`,
-        title: `${sec.title} - ${favs.length > 0 ? '我的关注' : '热门'}`,
-        type: 'movie',
-        hubIdentifier: `home.live.${sec.sectionId}`,
-        context: 'hub.home.recentlyadded',
-        size: meta.length,
-        more: true,
-        promoted: true,
-        Metadata: meta,
-      });
-      continue;
-    }
     const latest = await deps.jellyfin.getLatestItems(sec, 16);
     if (latest.length === 0) continue;
     const meta = latest.map((item) => mapJellyfinItemToPlex(item, deps.store, sec, { exposeEmbeddedSubtitleKeys }));
@@ -115,36 +95,6 @@ export async function handleContinueWatching(
   if (sectionId) {
     await deps.jellyfin.refreshSections(false);
     const sec = deps.store.getSectionById(sectionId);
-    if (isLiveSection(sec)) {
-      const favs = await deps.live.getLiveFavorites(false).catch(() => []);
-      const cw = favs.map((r) => mapLiveRoomToPlex(r, deps.store, sec));
-      if (itemsOnly) {
-        sendPlex(req, res, { size: cw.length, identifier: PLEX_LIBRARY_IDENTIFIER, Metadata: cw });
-        return;
-      }
-      sendPlex(req, res, {
-        size: cw.length > 0 ? 1 : 0,
-        identifier: PLEX_LIBRARY_IDENTIFIER,
-        Hub:
-          cw.length > 0
-            ? [
-                {
-                  hubKey: `/library/sections/${sec!.sectionId}/onDeck`,
-                  key: `/library/sections/${sec!.sectionId}/onDeck`,
-                  title: '我的关注',
-                  type: 'movie',
-                  hubIdentifier: 'home.continue',
-                  context: 'hub.home.continue',
-                  size: cw.length,
-                  more: false,
-                  promoted: true,
-                  Metadata: cw,
-                },
-              ]
-            : [],
-      });
-      return;
-    }
     parentId = sec?.libraryId;
   }
   const cw = await buildContinueWatchingItems(deps, parentId, 20, exposeEmbeddedSubtitleKeys);
@@ -188,53 +138,6 @@ export async function handleSectionHubs(
   const sec = deps.store.getSectionById(sectionId);
   if (!sec) {
     sendPlex(req, res, { size: 0, identifier: PLEX_LIBRARY_IDENTIFIER });
-    return;
-  }
-
-  if (isLiveSection(sec)) {
-    const hasFavs = deps.live.getFavorites().length > 0;
-    const [favRes, dyRes, hyRes, dyinRes] = await Promise.allSettled([
-      hasFavs ? deps.live.getLiveFavorites(true) : Promise.resolve([]),
-      deps.live.getRecommend('douyu', 1, 20),
-      deps.live.getRecommend('huya', 1, 20),
-      deps.live.getRecommend('douyin', 1, 15),
-    ]);
-    const liveHubs: PlexNode[] = [];
-    const pushLiveHub = (
-      resSettled: PromiseSettledResult<Awaited<ReturnType<typeof deps.live.getRecommend>>>,
-      genre: string,
-      title: string,
-      hubId: string,
-      promoted: boolean,
-    ) => {
-      if (resSettled.status !== 'fulfilled' || resSettled.value.length === 0) return;
-      const meta = resSettled.value.map((r) => mapLiveRoomToPlex(r, deps.store, sec));
-      liveHubs.push({
-        key: `/library/sections/${sec.sectionId}/all?genre=${genre}`,
-        title,
-        type: 'movie',
-        hubIdentifier: `${hubId}.${sec.sectionId}`,
-        context: promoted ? 'hub.recentlyadded' : 'hub.toprated',
-        size: meta.length,
-        more: true,
-        promoted,
-        Metadata: meta,
-      });
-    };
-    pushLiveHub(favRes, 'live_favorites', '我的关注（正在直播）', 'live.favorites', true);
-    pushLiveHub(dyRes, 'live_douyu', '斗鱼热门', 'live.douyu', true);
-    pushLiveHub(hyRes, 'live_huya', '虎牙热门', 'live.huya', true);
-    pushLiveHub(dyinRes, 'live_douyin', '抖音热门', 'live.douyin', true);
-
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    sendPlex(req, res, {
-      size: liveHubs.length,
-      identifier: PLEX_LIBRARY_IDENTIFIER,
-      librarySectionID: sec.sectionId,
-      librarySectionTitle: sec.title,
-      librarySectionUUID: sec.uuid,
-      Hub: liveHubs,
-    });
     return;
   }
 
@@ -316,12 +219,7 @@ export async function handleHubSearch(
   }
 
   const exposeEmbeddedSubtitleKeys = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName) !== 'native';
-  const liveActive = deps.live.isActive();
-  const liveSec = liveActive ? deps.store.getSections().find((s) => isLiveSection(s)) : undefined;
-  const [items, liveResults] = await Promise.all([
-    deps.jellyfin.searchItems(query, 'Movie,Series,Episode', limit * 2).catch(() => []),
-    liveActive ? deps.live.searchAll(query, limit).catch(() => []) : Promise.resolve([]),
-  ]);
+  const items = await deps.jellyfin.searchItems(query, 'Movie,Series,Episode', limit * 2).catch(() => []);
   const movies: PlexNode[] = [];
   const shows: PlexNode[] = [];
   const episodes: PlexNode[] = [];
@@ -360,18 +258,6 @@ export async function handleHubSearch(
       Metadata: episodes,
     },
   ];
-  if (liveActive && liveResults.length > 0) {
-    const liveNodes = liveResults.map((r) => mapLiveRoomToPlex(r, deps.store, liveSec));
-    hubs.push({
-      title: '聚合直播',
-      type: 'movie',
-      hubIdentifier: 'live.room',
-      size: liveNodes.length,
-      more: false,
-      Metadata: liveNodes,
-    });
-  }
-
   sendPlex(req, res, {
     size: hubs.length,
     identifier: PLEX_LIBRARY_IDENTIFIER,
@@ -391,23 +277,14 @@ export async function handleSimpleSearch(
     sendPlex(req, res, { size: 0, identifier: PLEX_LIBRARY_IDENTIFIER, Metadata: [] });
     return;
   }
-  const liveActive = deps.live.isActive();
-  const liveSec = liveActive ? deps.store.getSections().find((s) => isLiveSection(s)) : undefined;
-  const [items, liveResults] = await Promise.all([
-    deps.jellyfin.searchItems(query, 'Movie,Series,Episode', limit).catch(() => []),
-    liveActive ? deps.live.searchAll(query, limit).catch(() => []) : Promise.resolve([]),
-  ]);
+  const items = await deps.jellyfin.searchItems(query, 'Movie,Series,Episode', limit).catch(() => []);
   const exposeEmbeddedSubtitleKeys = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName) !== 'native';
-  const jfMetadata = await Promise.all(
+  const metadata = await Promise.all(
     items.map(async (item) => {
       const sec = await deps.jellyfin.findSectionForItem(item);
       return mapJellyfinItemToPlex(item, deps.store, sec, { exposeEmbeddedSubtitleKeys });
     }),
   );
-  const metadata = [
-    ...jfMetadata,
-    ...liveResults.map((r) => mapLiveRoomToPlex(r, deps.store, liveSec)),
-  ];
   sendPlex(req, res, {
     size: metadata.length,
     identifier: PLEX_LIBRARY_IDENTIFIER,

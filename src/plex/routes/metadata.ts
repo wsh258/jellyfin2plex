@@ -1,7 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { renderWidthFitPoster } from '../poster.js';
-import { isLiveId, isLiveSection, parseLiveId } from '../../live/ids.js';
-import { mapLiveRoomToPlex } from '../../live/mapper.js';
 import type { PlexRequestContext } from '../auth.js';
 import { mapJellyfinItemToPlex } from '../mapper.js';
 import { classifyClient } from '../playback/decision.js';
@@ -38,27 +35,6 @@ export async function handleMetadata(
     const jfId = deps.store.getJellyfinId(key);
     if (!jfId) continue;
     try {
-      if (isLiveId(jfId)) {
-        const parsed = parseLiveId(jfId);
-        if (!parsed) continue;
-        const sec = deps.store.getSections().find((s) => isLiveSection(s));
-        if (sec && sectionId === undefined) {
-          sectionId = sec.sectionId;
-          sectionTitle = sec.title;
-          sectionUUID = sec.uuid;
-        }
-        const detail = await deps.live.getRoomDetail(parsed.platform, parsed.roomId);
-        if (keys.length === 1 && detail.status !== false) {
-          deps.live.prefetchStreams(parsed.platform, parsed.roomId);
-        }
-        metadataList.push(
-          mapLiveRoomToPlex(detail, deps.store, sec, {
-            includeMedia: true,
-            introduction: detail.introduction,
-          }),
-        );
-        continue;
-      }
       const rawItem = await deps.jellyfin.getItem(jfId);
       const item =
         keys.length === 1 ? (await enrichStrmItemIfNeeded(rawItem, deps.config.dataDir)).item : rawItem;
@@ -202,35 +178,6 @@ export async function handleMetadataRelated(
     sendPlex(req, res, { size: 0, identifier: PLEX_LIBRARY_IDENTIFIER });
     return;
   }
-  if (isLiveId(jfId)) {
-    const parsed = parseLiveId(jfId);
-    if (!parsed) {
-      sendPlex(req, res, { size: 0, identifier: PLEX_LIBRARY_IDENTIFIER });
-      return;
-    }
-    const sec = deps.store.getSections().find((s) => isLiveSection(s));
-    const rooms = await deps.live.getRecommend(parsed.platform, 1, 16).catch(() => []);
-    const rel = rooms.filter((r) => r.roomId !== parsed.roomId).map((r) => mapLiveRoomToPlex(r, deps.store, sec));
-    sendPlex(req, res, {
-      size: rel.length > 0 ? 1 : 0,
-      identifier: PLEX_LIBRARY_IDENTIFIER,
-      Hub:
-        rel.length > 0
-          ? [
-              {
-                title: '同平台热门直播',
-                type: 'movie',
-                hubIdentifier: 'movie.similar',
-                context: 'hub.movie.similar',
-                size: rel.length,
-                more: false,
-                Metadata: rel,
-              },
-            ]
-          : [],
-    });
-    return;
-  }
   const similar = await deps.jellyfin.getSimilarItems(jfId, 16);
   const metadata = await Promise.all(
     similar.map(async (item) => {
@@ -302,47 +249,6 @@ export async function handleMetadataImage(
     sendHttpError(res, 404);
     return;
   }
-  if (isLiveId(jfId)) {
-    const parsed = parseLiveId(jfId);
-    if (!parsed) {
-      sendHttpError(res, 404);
-      return;
-    }
-    let cover = deps.live.getCachedSummary(parsed.platform, parsed.roomId)?.cover ?? '';
-    if (!cover) {
-      try {
-        cover = (await deps.live.getRoomDetail(parsed.platform, parsed.roomId)).cover;
-      } catch {
-        cover = '';
-      }
-    }
-    if (!cover) {
-      sendHttpError(res, 404);
-      return;
-    }
-    const el = element.toLowerCase();
-    const wantsPortraitPoster =
-      el !== 'art' && el !== 'background' && !(maxWidth && maxHeight && maxWidth > maxHeight);
-    if (wantsPortraitPoster) {
-      try {
-        const rendered = await renderWidthFitPoster(cover, {}, { width: maxWidth, height: maxHeight });
-        res.statusCode = 200;
-        res.setHeader('Content-Type', rendered.contentType);
-        res.setHeader('Cache-Control', 'public, max-age=300');
-        res.setHeader('Content-Length', rendered.buffer.length);
-        if (req.method === 'HEAD') {
-          res.end();
-          return;
-        }
-        res.end(rendered.buffer);
-        return;
-      } catch {
-        // fallback to raw image proxy below
-      }
-    }
-    await proxyImage(req, res, cover);
-    return;
-  }
   const el = element.toLowerCase();
   const imageType =
     el === 'art' || el === 'background'
@@ -398,31 +304,7 @@ export async function handlePhotoTranscode(
   const secMatch = parsedPath.match(/\/library\/sections\/(\d+)\/(thumb|art)/i);
   if (secMatch) {
     const sec = deps.store.getSectionById(secMatch[1]);
-    if (sec && isLiveSection(sec)) {
-      const sample = await deps.live.getCombinedRecommend(1, 1).catch(() => []);
-      if (sample[0]?.cover) {
-        const isArt = secMatch[2].toLowerCase() === 'art';
-        if (!isArt) {
-          try {
-            const rendered = await renderWidthFitPoster(sample[0].cover, {}, { width, height });
-            res.statusCode = 200;
-            res.setHeader('Content-Type', rendered.contentType);
-            res.setHeader('Cache-Control', 'public, max-age=300');
-            res.setHeader('Content-Length', rendered.buffer.length);
-            if (req.method === 'HEAD') {
-              res.end();
-              return;
-            }
-            res.end(rendered.buffer);
-            return;
-          } catch {
-            // fallback
-          }
-        }
-        await proxyImage(req, res, sample[0].cover);
-        return;
-      }
-    } else if (sec) {
+    if (sec) {
       const sample = await deps.jellyfin.getSectionItems(sec, { limit: 1 });
       const first = sample.Items?.[0];
       if (first) {

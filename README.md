@@ -1,12 +1,11 @@
 # Jellyfin2Plex
 
-A reverse-proxy compatibility layer that exposes your existing **Jellyfin** library over the **Plex Media Server (PMS)** protocol, so the **official PS5 Plex app** and other Plex clients (Android, iOS, Apple TV, Infuse, Plex Web and more) can browse and play it seamlessly. It also ships with a built-in virtual library for **aggregated live streaming (Douyu / Huya / Douyin)**, ready to use out of the box.
+A reverse-proxy compatibility layer that exposes your existing **Jellyfin** library over the **Plex Media Server (PMS)** protocol, so the **official PS5 Plex app** and other Plex clients (Android, iOS, Apple TV, Infuse, Plex Web and more) can browse and play it seamlessly.
 
 The project is written in **Node.js 22 + TypeScript** with **zero third-party npm runtime dependencies**. The image is lean and memory use is low, which makes it well suited to **OpenWrt / software routers / NAS / Linux Docker**.
 
 > The protocol design and streaming implementation draw on the following open-source projects, with thanks:
 > - [braedonsaunders/ether](https://github.com/braedonsaunders/ether) (Plex front-end protocol details, `plex.direct` registration, and the subtitle/playback decision mechanism)
-> - [xiaoyaocz/dart_simple_live](https://github.com/xiaoyaocz/dart_simple_live) (resolving Douyu / Huya / Douyin live streams and danmaku rooms)
 
 ---
 
@@ -16,7 +15,6 @@ The project is written in **Node.js 22 + TypeScript** with **zero third-party np
 - [Playback, STRM and subtitle strategy](#playback-strm-and-subtitle-strategy)
 - [Quick start (Docker Compose)](#quick-start-docker-compose)
 - [PS5 connection and DNS troubleshooting](#ps5-connection-and-dns-troubleshooting)
-- [Using aggregated live streaming](#using-aggregated-live-streaming)
 - [Web admin panel (Chinese)](#web-admin-panel-chinese)
 - [Environment variables](#environment-variables)
 - [Project layout and local development](#project-layout-and-local-development)
@@ -35,7 +33,7 @@ The project is written in **Node.js 22 + TypeScript** with **zero third-party np
 - **GDM LAN auto-discovery**: listens for and answers UDP `32414` broadcasts, so no manual configuration is needed.
 - **Smart library mapping and security isolation**:
   - Jellyfin **mixed-content libraries** (no `CollectionType`, containing both movies and shows) are automatically split into separate Plex **movie** and **TV show** libraries;
-  - Global search (combining results from Jellyfin and live rooms);
+  - Global search across Jellyfin libraries;
   - **Two-way sync of playback progress, On Deck / Continue Watching, and watched status (Scrobble)** with a chosen Jellyfin user;
   - `api_key` is stripped from every proxied playlist and segment URL, so **the Jellyfin API key is never leaked to clients**.
 
@@ -60,10 +58,6 @@ The project is written in **Node.js 22 + TypeScript** with **zero third-party np
   - `sidecar` (default, recommended): converts ASS/SSA to external SRT/VTT soft subtitles without transcoding. It strips `{\...}` styling tags, turns `\N`/`\n` into line breaks and `\h` into spaces, greatly reducing CPU load on software routers and avoiding errors when burning into high-bitrate HEVC;
   - `burn`: burns the ASS subtitles in on the server, preserving complex typesetting and positioning effects (supports Jellyfin CJK fonts; the host needs a reasonable amount of encoding power).
 
-### 4. Aggregated live streaming (Douyu / Huya / Douyin, SimpleLive style)
-- **Lightweight remuxing with no re-encoding**: resolves live streams from **Douyu, Huya** (Tars encoding + `antiCode` signature parsing) and **Douyin** (`a_bogus` signature + a default or custom `ttwid` cookie). The local FFmpeg repackages them without re-encoding (`-c copy`) for both **PS5 (fMP4 DASH)** and **Android/mobile (HLS)**. Child processes are cleaned up when playback stops, and memory and CPU use are very low.
-- **Lobby navigation and personal follows**: includes "my follows (live now only)", popular streams on all three platforms and popular game categories (League of Legends / Hearthstone / Honor of Kings / console games / game streaming). Live rooms are included in global search, and in the admin panel you can search for streamers or paste a room number or link to follow with one click.
-
 ---
 
 ## Playback, STRM and subtitle strategy
@@ -76,7 +70,6 @@ The project is written in **Node.js 22 + TypeScript** with **zero third-party np
 | **Embedded SRT / TEXT subtitles** | SRT by default from `/transcode/universal/subtitles` (or as specified by `profileExtra`) | ASS by default (libjass rendering supported) | Demuxed from the container during Direct Play (no time spent on full-file extraction) |
 | **Styled ASS / SSA subtitles** | `sidecar` cleaned SRT by default (optional `burn`) | `ASS` soft subtitles or server-side burn-in | Native clients keep ASS and render it directly |
 | **PGS / VOBSUB image subtitles** | Local files are burned in on the server; skipped automatically for remote `.strm` to avoid crashes | Server-side burn-in | Decoded directly by native clients |
-| **Douyu / Huya / Douyin live** | Lightweight local FFmpeg remux to DASH | DASH / HLS | Lightweight local FFmpeg remux to HLS |
 
 ---
 
@@ -102,7 +95,7 @@ docker compose up -d --build
 > - **Linux / software router / NAS (recommended)**: `docker-compose.yml` uses `network_mode: host` by default. This allows the host's LAN IP to be detected automatically, supports UDP `32414` GDM LAN discovery, and avoids the overhead of port forwarding.
 > - **Windows / macOS Docker Desktop or bridge mode**: edit `docker-compose.yml`, comment out `network_mode: host` and uncomment `ports` (`32400/tcp`, `32401/tcp`, `32414/udp`). Also set `ADVERTISE_IP=your host's LAN IP` explicitly in `.env` (e.g. `192.168.1.100`).
 
-> **Persistent data volume (`/data`)**: `docker-compose.yml` mounts `./data:/data` by default. It holds the claim state (`state.json`), rating key mappings (`idmap.json`), the live follow list (`live.json`) and the `.strm` probe cache (`strm-probe.json`), so your configuration survives upgrading and rebuilding the container.
+> **Persistent data volume (`/data`)**: `docker-compose.yml` mounts `./data:/data` by default. It holds the claim state (`state.json`), rating key mappings (`idmap.json`) and the `.strm` probe cache (`strm-probe.json`), so your configuration survives upgrading and rebuilding the container.
 
 4. Open the admin panel and **claim the server with your Plex account** (required for PS5):
    - In a browser, go to `http://<host IP>:32401` (or `http://<host IP>:32400/jellyfin2plex`);
@@ -119,7 +112,7 @@ docker compose up -d --build
 ## PS5 connection and DNS troubleshooting
 
 1. On the PS5, open the official **Plex app** and sign in to **the same Plex account**.
-2. Find your server name (default `Jellyfin2Plex`) in the left navigation bar (or under `More`). Open it to browse and pin the movie and TV libraries, plus "聚合直播" (live streaming) if enabled.
+2. Find your server name (default `Jellyfin2Plex`) in the left navigation bar (or under `More`). Open it to browse and pin the movie and TV libraries.
 3. **If the PS5 shows the server as "unreachable" or "Indirect"**:
    - In most cases your router has **DNS Rebinding Protection** turned on, which blocks `*.plex.direct` from resolving to private IPs (`192.168.x.x` / `10.x.x.x`).
    - **Fix**: add an exception for `plex.direct` in your router's DNS settings (for OpenWrt / AdGuard Home / dnsmasq, set `rebind-domain-ok=/plex.direct/`), or temporarily set the DNS in the PS5 network settings to `223.5.5.5` / `1.1.1.1` / `8.8.8.8`.
@@ -128,25 +121,13 @@ docker compose up -d --build
 
 ---
 
-## Using aggregated live streaming
-
-You can enable it from the admin panel without editing `.env` (although it can also be preset there):
-
-- **Enable aggregated live streaming**:
-  1. In the "聚合直播" (live streaming) card of the admin panel, click **「启用直播库」** (enable live library);
-  2. Search for streamers by keyword on each platform and click follow, or paste a Douyu / Huya / Douyin room number or live room link. If Douyin's anti-bot checks block you, enter a custom Douyin cookie in the panel (leave it blank to use the default guest `ttwid`);
-  3. Changes are published to clients automatically after you add a follow or toggle the library. Open "聚合直播" to see "我的关注（正在直播）" (my follows, live now) and the popular sections for each platform.
-
----
-
 ## Web admin panel (Chinese)
 
 The panel's interface is in Chinese. It listens on `http://<host IP>:32401` by default (and is also mounted at `http://<host IP>:32400/jellyfin2plex`; if `ADMIN_TOKEN` is set, actions require the admin password). It covers all day-to-day administration:
 
 - **Plex claim and connection status**: one-click OAuth PIN claim, manual `claim-` claim, republishing the LAN connection, manually requesting or refreshing the `*.plex.direct` certificate, and viewing the PubSub heartbeat and GDM status.
-- **Source server and library management**: view the Jellyfin server version and currently bound user, and refresh all Jellyfin and live library sections with one click.
+- **Source server and library management**: view the Jellyfin server version and currently bound user, and refresh all Jellyfin library sections with one click.
 - **Playback and subtitle settings**: switch the global ASS subtitle mode on the fly (`sidecar` soft subtitles without burn-in / `burn` server-side burn-in), view and clear the `.strm` `ffprobe` probe cache, and check that `ffmpeg` is available.
-- **Live streaming management**: searching live rooms across platforms, adding and removing followed streamers, and seeing who is live.
 - **Active session status**: view connected clients and details of the library `sectionId` and type mappings.
 
 ---
@@ -172,8 +153,6 @@ The panel's interface is in Chinese. It listens on `http://<host IP>:32401` by d
 | `ENABLE_PLEX_TV` | `true` | Enable `plex.tv` registration, PubSub online presence and `plex.direct` certificate requests |
 | `ENABLE_GDM` | `true` | Enable GDM LAN broadcast auto-discovery on UDP `32414` |
 | `ALLOW_UNAUTHENTICATED_LAN` | `false` | Allow access from the LAN without a Plex token (recommended for local debugging only; keep `false` for PS5 use) |
-| `ENABLE_LIVE` | `false` | Enable the aggregated live streaming virtual library (can also be turned on in the admin panel) |
-| `LIVE_SECTION_NAME` | `聚合直播` | Display name of the live streaming virtual library in Plex |
 | `ADMIN_TOKEN` | Empty | Optional admin panel password (if empty, no password is checked on the LAN) |
 | `LOG_LEVEL` | `info` | Log level: `debug` / `info` / `warn` / `error` |
 
@@ -185,7 +164,6 @@ The panel's interface is in Chinese. It listens on `http://<host IP>:32401` by d
 src/
 ├── admin/          # Embedded Chinese web admin panel and status/action API
 ├── jellyfin/       # Jellyfin API wrapper, library sync and mixed-library splitting
-├── live/           # Douyu / Huya / Douyin resolvers and lightweight FFmpeg remux manager
 ├── net/            # Single-port HTTP/HTTPS server
 ├── plex/
 │   ├── playback/   # Playback decision engine, ISO-BMFF demuxed DASH, VOD HLS, STRM ffprobe

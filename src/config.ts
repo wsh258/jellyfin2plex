@@ -23,8 +23,6 @@ export interface AppConfig {
   enablePlexTv: boolean;
   enableGdm: boolean;
   allowUnauthenticatedLan: boolean;
-  enableLive: boolean;
-  liveSectionName: string;
   adminToken?: string;
   logLevel: LogLevel;
   transcodeDir: string;
@@ -118,8 +116,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     enablePlexTv: parseBool(env.ENABLE_PLEX_TV, true),
     enableGdm: parseBool(env.ENABLE_GDM, true),
     allowUnauthenticatedLan: parseBool(env.ALLOW_UNAUTHENTICATED_LAN, false),
-    enableLive: parseBool(env.ENABLE_LIVE, false),
-    liveSectionName: (env.LIVE_SECTION_NAME ?? '聚合直播').trim() || '聚合直播',
     adminToken: env.ADMIN_TOKEN?.trim() || undefined,
     logLevel: parseLogLevel(env.LOG_LEVEL),
     transcodeDir,

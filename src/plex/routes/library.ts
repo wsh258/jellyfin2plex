@@ -1,23 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isLiveSection } from '../../live/ids.js';
-import { mapLiveRoomToPlex } from '../../live/mapper.js';
-
-const LIVE_CATEGORIES: ReadonlyArray<{ key: string; title: string }> = [
-  { key: 'live_favorites', title: '我的关注（正在直播）' },
-  { key: 'live_douyu', title: '斗鱼热门' },
-  { key: 'live_huya', title: '虎牙热门' },
-  { key: 'live_douyin', title: '抖音热门' },
-  { key: 'live_douyu_lol', title: '斗鱼 · 英雄联盟' },
-  { key: 'live_douyu_hs', title: '斗鱼 · 炉石传说' },
-  { key: 'live_huya_lol', title: '虎牙 · 英雄联盟' },
-  { key: 'live_huya_wzry', title: '虎牙 · 王者荣耀' },
-  { key: 'live_huya_console', title: '虎牙 · 主机游戏' },
-  { key: 'live_douyin_game', title: '抖音 · 游戏直播' },
-];
 import type { VirtualSection } from '../../store.js';
 import type { PlexRequestContext } from '../auth.js';
 import { mapJellyfinItemToPlex, mapSectionToPlexDirectory } from '../mapper.js';
-import { renderWidthFitPoster } from '../poster.js';
 import { classifyClient } from '../playback/decision.js';
 import { sendHttpError, sendPlex, type PlexNode } from '../serializer.js';
 import { PLEX_LIBRARY_IDENTIFIER, type PlexDeps } from '../types.js';
@@ -76,25 +60,18 @@ export async function handleSectionDetail(
     sendHttpError(res, 404, 'Section not found');
     return;
   }
-  const dirs: PlexNode[] = isLiveSection(sec)
-    ? [
-        { key: 'all', title: '全平台热门' },
-        { key: 'onDeck', title: '我的关注' },
-        { key: 'recentlyAdded', title: '斗鱼/虎牙/抖音' },
-        { key: 'genre', secondary: true, title: '平台与分区' },
-      ]
-    : [
-        { key: 'all', title: 'All' },
-        { key: 'unwatched', title: 'Unwatched' },
-        { key: 'newest', title: 'Recently Released' },
-        { key: 'recentlyAdded', title: 'Recently Added' },
-        { key: 'recentlyViewed', title: 'Recently Viewed' },
-        { key: 'onDeck', title: 'On Deck' },
-        { key: 'genre', secondary: true, title: 'By Genre' },
-        { key: 'year', secondary: true, title: 'By Year' },
-        { key: 'firstCharacter', secondary: true, title: 'By First Letter' },
-        { key: 'collections', title: 'Collections' },
-      ];
+  const dirs: PlexNode[] = [
+    { key: 'all', title: 'All' },
+    { key: 'unwatched', title: 'Unwatched' },
+    { key: 'newest', title: 'Recently Released' },
+    { key: 'recentlyAdded', title: 'Recently Added' },
+    { key: 'recentlyViewed', title: 'Recently Viewed' },
+    { key: 'onDeck', title: 'On Deck' },
+    { key: 'genre', secondary: true, title: 'By Genre' },
+    { key: 'year', secondary: true, title: 'By Year' },
+    { key: 'firstCharacter', secondary: true, title: 'By First Letter' },
+    { key: 'collections', title: 'Collections' },
+  ];
   sendPlex(req, res, {
     size: dirs.length,
     allowSync: false,
@@ -121,109 +98,6 @@ export async function handleSectionItems(
   const sec = deps.store.getSectionById(sectionId);
   if (!sec) {
     sendHttpError(res, 404, 'Section not found');
-    return;
-  }
-
-  if (isLiveSection(sec)) {
-    if (sub === 'sorts') {
-      const sorts: PlexNode[] = [
-        { title: '全平台综合热门', key: 'random', defaultDirection: 'desc', active: true },
-        { title: '我的关注（刷新）', key: 'addedAt', defaultDirection: 'desc' },
-        { title: '斗鱼热门（刷新）', key: 'audienceRating', defaultDirection: 'desc' },
-        { title: '虎牙热门（刷新）', key: 'titleSort', defaultDirection: 'desc' },
-        { title: '抖音热门（刷新）', key: 'originallyAvailableAt', defaultDirection: 'desc' },
-      ];
-      sendPlex(req, res, { size: sorts.length, Directory: sorts });
-      return;
-    }
-    if (sub === 'filters') {
-      sendPlex(req, res, {
-        size: 1,
-        Directory: [
-          {
-            filter: 'genre',
-            filterType: 'string',
-            key: `/library/sections/${sec.sectionId}/genre`,
-            title: '平台与分区',
-            type: 'filter',
-          },
-        ],
-      });
-      return;
-    }
-    if (sub === 'prefs') {
-      sendPlex(req, res, { size: 0, Setting: [] });
-      return;
-    }
-    if (sub === 'collections' || sub === 'collection') {
-      sendPlex(req, res, {
-        size: 0,
-        identifier: PLEX_LIBRARY_IDENTIFIER,
-        librarySectionID: sec.sectionId,
-        librarySectionTitle: sec.title,
-        librarySectionUUID: sec.uuid,
-      });
-      return;
-    }
-    if ((sub === 'genre' && !subKey) || sub === 'categories') {
-      sendPlex(req, res, {
-        size: LIVE_CATEGORIES.length,
-        identifier: PLEX_LIBRARY_IDENTIFIER,
-        librarySectionID: sec.sectionId,
-        librarySectionTitle: sec.title,
-        viewGroup: 'secondary',
-        Directory: LIVE_CATEGORIES.map((c) => ({
-          type: 'genre',
-          fastKey: `/library/sections/${sec.sectionId}/all?genre=${c.key}`,
-          key: c.key,
-          title: c.title,
-        })),
-      });
-      return;
-    }
-
-    const limit = ctx.containerSize > 0 ? Math.min(ctx.containerSize, 40) : 24;
-    const startIndex = ctx.containerStart > 0 ? ctx.containerStart : 0;
-    const page = Math.floor(startIndex / limit) + 1;
-    const searchTerm = (ctx.url.searchParams.get('title') ?? ctx.url.searchParams.get('query') ?? '').trim();
-    const genreKey =
-      sub === 'genre' && subKey
-        ? decodeURIComponent(subKey)
-        : ctx.url.searchParams.get('genre') ?? '';
-    const sortField = (ctx.url.searchParams.get('sort') ?? '').split(':')[0];
-
-    let rooms;
-    if (searchTerm) {
-      rooms = await deps.live.searchAll(searchTerm, limit);
-    } else if (genreKey) {
-      rooms = await deps.live.getCategory(genreKey, page, limit);
-    } else if (sub === 'onDeck' || sub === 'recentlyViewed' || sortField === 'addedAt') {
-      rooms = await deps.live.getLiveFavorites(true);
-    } else if (sortField === 'audienceRating') {
-      rooms = await deps.live.getRecommend('douyu', page, limit);
-    } else if (sortField === 'titleSort') {
-      rooms = await deps.live.getRecommend('huya', page, limit);
-    } else if (sortField === 'originallyAvailableAt') {
-      rooms = await deps.live.getRecommend('douyin', page, limit);
-    } else {
-      rooms = await deps.live.getCombinedRecommend(page, limit);
-    }
-
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    const metadata = rooms.map((r) => mapLiveRoomToPlex(r, deps.store, sec));
-    sendPlex(req, res, {
-      size: metadata.length,
-      totalSize: genreKey === 'live_favorites' || searchTerm ? metadata.length : Math.min(200, startIndex + metadata.length + limit),
-      offset: startIndex,
-      allowSync: false,
-      identifier: PLEX_LIBRARY_IDENTIFIER,
-      librarySectionID: sec.sectionId,
-      librarySectionTitle: sec.title,
-      librarySectionUUID: sec.uuid,
-      title1: sec.title,
-      viewGroup: 'movie',
-      Metadata: metadata,
-    });
     return;
   }
 
@@ -445,10 +319,6 @@ export async function handleGlobalLibraryRecentlyAdded(
   const perSection = Math.max(5, Math.ceil((ctx.containerSize || 30) / Math.max(1, sections.length)));
   const lists = await Promise.all(
     sections.map(async (sec) => {
-      if (isLiveSection(sec)) {
-        const rooms = await deps.live.getCombinedRecommend(1, perSection).catch(() => []);
-        return rooms.map((r) => mapLiveRoomToPlex(r, deps.store, sec));
-      }
       const items = await deps.jellyfin.getLatestItems(sec, perSection);
       return items.map((item) => mapJellyfinItemToPlex(item, deps.store, sec, { exposeEmbeddedSubtitleKeys }));
     }),
@@ -505,47 +375,6 @@ export async function handleSectionArtwork(
   const sec: VirtualSection | undefined = deps.store.getSectionById(sectionId);
   if (!sec) {
     sendHttpError(res, 404);
-    return;
-  }
-  if (isLiveSection(sec)) {
-    const sample = await deps.live.getCombinedRecommend(1, 1).catch(() => []);
-    const cover = sample[0]?.cover;
-    if (!cover) {
-      sendHttpError(res, 404);
-      return;
-    }
-    try {
-      if (kind === 'thumb') {
-        const rendered = await renderWidthFitPoster(cover, {});
-        res.statusCode = 200;
-        res.setHeader('Content-Type', rendered.contentType);
-        res.setHeader('Cache-Control', 'public, max-age=300');
-        res.setHeader('Content-Length', rendered.buffer.length);
-        if (req.method === 'HEAD') {
-          res.end();
-          return;
-        }
-        res.end(rendered.buffer);
-        return;
-      }
-      const upstream = await fetch(cover);
-      if (!upstream.ok) {
-        sendHttpError(res, 404);
-        return;
-      }
-      res.statusCode = 200;
-      res.setHeader('Content-Type', upstream.headers.get('content-type') ?? 'image/jpeg');
-      res.setHeader('Cache-Control', 'public, max-age=300');
-      if (req.method === 'HEAD') {
-        res.end();
-        return;
-      }
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      res.setHeader('Content-Length', buf.length);
-      res.end(buf);
-    } catch {
-      sendHttpError(res, 502);
-    }
     return;
   }
   const sample = await deps.jellyfin.getSectionItems(sec, { limit: 1 });
