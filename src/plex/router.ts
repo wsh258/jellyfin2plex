@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isBiliSection } from '../bilibili/ids.js';
 import { isLiveSection } from '../live/ids.js';
 import { createLogger } from '../logger.js';
 import { authenticateRequest, buildPlexContext } from './auth.js';
@@ -244,15 +243,7 @@ async function dispatch(
     await handleSectionItems(req, res, ctx, deps, m[1], m[2], m[3]);
     return;
   }
-  // PS5 Plex App fetches category Directory.key directly at root (e.g. GET /bili_rcmd_fresh, GET /live_douyu)
-  m = pathname.match(/^\/(bili_[a-z0-9_]+)$/);
-  if (m) {
-    const biliSec = deps.store.getSections().find((s) => isBiliSection(s));
-    if (biliSec) {
-      await handleSectionItems(req, res, ctx, deps, String(biliSec.sectionId), 'genre', m[1]);
-      return;
-    }
-  }
+  // PS5 Plex App fetches category Directory.key directly at root (e.g. GET /live_douyu)
   m = pathname.match(/^\/(live_[a-z0-9_]+)$/);
   if (m) {
     const liveSec = deps.store.getSections().find((s) => isLiveSection(s));

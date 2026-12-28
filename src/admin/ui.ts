@@ -187,33 +187,6 @@ function buildHtml(basePath: string, requireToken: boolean): string {
   </div>
 
   <div class="card" style="margin-bottom:16px;">
-    <h2>哔哩哔哩（Web 正常版，非 TV 大会员） <span id="biliBadge" class="badge">未启用</span></h2>
-    <div id="biliInfo" style="margin-bottom:10px;"></div>
-    <div class="row">
-      <button id="btnBiliQr" onclick="startBiliQr()">扫码登录 B 站</button>
-      <button id="btnBiliToggle" class="secondary" onclick="toggleBili()">启用 B 站库</button>
-      <button id="btnBiliLogout" class="secondary" style="display:none;" onclick="logoutBili()">退出登录</button>
-    </div>
-    <div class="row" style="margin-top:12px;">
-      <label for="biliQuality" style="font-size:13px;color:var(--muted);white-space:nowrap;">默认画质偏好</label>
-      <select id="biliQuality" style="background:#10131c;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 12px;font-size:13px;flex:1;min-width:180px;">
-        <option value="120">4K / 最高画质</option>
-        <option value="116">1080P60</option>
-        <option value="112">1080P 高码率</option>
-        <option value="80">1080P 标准</option>
-        <option value="64">720P</option>
-      </select>
-      <button class="secondary" onclick="saveBiliQuality()">保存画质偏好</button>
-    </div>
-    <div id="biliQrBox" class="msg" style="display:none;text-align:center;"></div>
-    <div class="row" style="margin-top:12px;">
-      <input id="biliCookieInput" type="password" placeholder="备用：粘贴网页 Cookie（需包含 SESSDATA=...; bili_jct=...）" />
-      <button class="secondary" onclick="submitBiliCookie()">保存 Cookie</button>
-    </div>
-    <div id="biliMsg" class="msg" style="display:none;"></div>
-  </div>
-
-  <div class="card" style="margin-bottom:16px;">
     <h2>聚合直播（斗鱼 / 虎牙 / 抖音，SimpleLive） <span id="liveBadge" class="badge">未启用</span></h2>
     <div id="liveInfo" style="margin-bottom:10px;"></div>
     <div class="row">
@@ -281,8 +254,6 @@ if (adminToken) {
   if (el) el.value = adminToken;
 }
 let pinPollTimer = null;
-let biliPollTimer = null;
-let biliCurrentEnabled = false;
 let liveCurrentEnabled = false;
 
 function headers() {
@@ -361,31 +332,6 @@ async function loadStatus() {
     if (assSel && d.assSubtitleMode) assSel.value = d.assSubtitleMode;
     const strmCnt = document.getElementById('strmProbeCount');
     if (strmCnt) strmCnt.textContent = String(d.strmProbeCount || 0);
-
-    if (d.bilibili) {
-      const b = d.bilibili;
-      biliCurrentEnabled = Boolean(b.enabled);
-      const bq = document.getElementById('biliQuality');
-      if (bq && b.preferQuality) bq.value = String(b.preferQuality);
-      const bb = document.getElementById('biliBadge');
-      if (b.loggedIn) {
-        bb.className = 'badge ok';
-        bb.textContent = '已登录: ' + (b.uname || b.uid || 'OK') + (b.vipLabel ? ' (' + b.vipLabel + ')' : '');
-      } else if (b.enabled) {
-        bb.className = 'badge warn';
-        bb.textContent = '游客模式（画质受限）';
-      } else {
-        bb.className = 'badge';
-        bb.textContent = '未启用';
-      }
-      document.getElementById('biliInfo').innerHTML = [
-        kv('媒体库状态', b.enabled ? ('已启用 (Section ' + (b.sectionId || '-') + ')') : '未启用'),
-        kv('当前账号', b.loggedIn ? ((b.uname || '-') + ' / UID ' + (b.uid || '-')) : '未登录'),
-        kv('权益等级', b.loggedIn ? (b.vipLabel || '普通会员') : '-'),
-      ].join('');
-      document.getElementById('btnBiliToggle').textContent = b.enabled ? '停用 B 站库' : '启用 B 站库';
-      document.getElementById('btnBiliLogout').style.display = b.loggedIn ? 'inline-block' : 'none';
-    }
 
     if (d.live) {
       const l = d.live;
@@ -483,89 +429,6 @@ async function postAction(action) {
     loadStatus();
   } catch (e) {
     showMsg('actionMsg', '操作失败：' + esc(e.message), 'err');
-  }
-}
-
-async function startBiliQr() {
-  try {
-    if (biliPollTimer) { clearInterval(biliPollTimer); biliPollTimer = null; }
-    const res = await fetch(BASE + '/api/bilibili/qr/start', { method: 'POST', headers: headers() });
-    const d = await res.json();
-    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
-    const box = document.getElementById('biliQrBox');
-    box.style.display = 'block';
-    box.className = 'msg';
-    box.innerHTML = '<div style="display:inline-block;padding:10px;background:#fff;border-radius:8px;margin-bottom:8px;">' + d.svg + '</div><div>请使用手机 <b>哔哩哔哩 App</b> 扫码登录</div>';
-    biliPollTimer = setInterval(async () => {
-      try {
-        const pr = await fetch(BASE + '/api/bilibili/qr/poll?key=' + encodeURIComponent(d.qrcodeKey), { headers: headers() });
-        const pd = await pr.json();
-        if (pd.status === 'confirmed') {
-          clearInterval(biliPollTimer); biliPollTimer = null;
-          box.style.display = 'none';
-          showMsg('biliMsg', esc(pd.message || 'B 站登录成功！请在 PS5 Plex 刷新即可看到「哔哩哔哩」媒体库。'), 'ok');
-          loadStatus();
-        } else if (pd.status === 'expired' || pd.status === 'error') {
-          clearInterval(biliPollTimer); biliPollTimer = null;
-          showMsg('biliMsg', esc(pd.message || '二维码已失效'), 'err');
-        } else if (pd.status === 'scanned') {
-          showMsg('biliMsg', esc(pd.message || '已扫码，请在手机确认'), '');
-        }
-      } catch (err) {
-        // ignore transient poll glitch
-      }
-    }, 2000);
-  } catch (e) {
-    showMsg('biliMsg', '获取二维码失败：' + esc(e.message), 'err');
-  }
-}
-
-async function submitBiliCookie() {
-  const cookie = document.getElementById('biliCookieInput').value.trim();
-  if (!cookie) return;
-  try {
-    const res = await fetch(BASE + '/api/bilibili/cookie', {
-      method: 'POST',
-      headers: headers(),
-      body: JSON.stringify({ cookie }),
-    });
-    const d = await res.json();
-    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
-    document.getElementById('biliCookieInput').value = '';
-    showMsg('biliMsg', 'Cookie 保存并验证成功！', 'ok');
-    loadStatus();
-  } catch (e) {
-    showMsg('biliMsg', '保存失败：' + esc(e.message), 'err');
-  }
-}
-
-async function toggleBili() {
-  try {
-    const res = await fetch(BASE + '/api/bilibili/toggle', {
-      method: 'POST',
-      headers: headers(),
-      body: JSON.stringify({ enabled: !biliCurrentEnabled }),
-    });
-    const d = await res.json();
-    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
-    showMsg('biliMsg', esc(d.message || '已更新'), 'ok');
-    loadStatus();
-  } catch (e) {
-    showMsg('biliMsg', '操作失败：' + esc(e.message), 'err');
-  }
-}
-
-async function logoutBili() {
-  try {
-    if (biliPollTimer) { clearInterval(biliPollTimer); biliPollTimer = null; }
-    const res = await fetch(BASE + '/api/bilibili/logout', { method: 'POST', headers: headers() });
-    const d = await res.json();
-    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
-    document.getElementById('biliQrBox').style.display = 'none';
-    showMsg('biliMsg', '已退出 B 站账号', 'ok');
-    loadStatus();
-  } catch (e) {
-    showMsg('biliMsg', '退出失败：' + esc(e.message), 'err');
   }
 }
 
@@ -691,23 +554,6 @@ async function clearStrmCache() {
   }
 }
 
-async function saveBiliQuality() {
-  const quality = Number(document.getElementById('biliQuality').value);
-  try {
-    const res = await fetch(BASE + '/api/bilibili/quality', {
-      method: 'POST',
-      headers: headers(),
-      body: JSON.stringify({ quality }),
-    });
-    const d = await res.json();
-    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
-    showMsg('biliMsg', esc(d.message || '画质偏好已保存'), 'ok');
-    loadStatus();
-  } catch (e) {
-    showMsg('biliMsg', '保存失败：' + esc(e.message), 'err');
-  }
-}
-
 async function searchLiveRooms() {
   const platform = document.getElementById('liveSearchPlatform').value;
   const q = document.getElementById('liveSearchInput').value.trim();
@@ -810,7 +656,6 @@ export async function handleAdminRequest(
           userId: user.id,
           userName: user.name,
         },
-        bilibili: ctx.deps.bilibili.getPublicStatus(),
         live: ctx.deps.live.getPublicStatus(),
         sections: ctx.deps.store.getSections(),
         sessions: Array.from(ctx.deps.activeSessions.values()),
@@ -850,50 +695,9 @@ export async function handleAdminRequest(
     if (subPath === '/api/refresh-libraries' && req.method === 'POST') {
       ctx.deps.jellyfin.invalidateCache();
       await ctx.deps.jellyfin.refreshSections(true);
-      ctx.deps.bilibili.syncSection();
       ctx.deps.live.syncSection();
       const sections = ctx.deps.store.getSections();
       sendJson(res, 200, { ok: true, message: `已刷新 ${sections.length} 个媒体库`, sections });
-      return true;
-    }
-
-    if (subPath === '/api/bilibili/qr/start' && req.method === 'POST') {
-      const qr = await ctx.deps.bilibili.startQrLogin();
-      sendJson(res, 200, qr);
-      return true;
-    }
-
-    if (subPath === '/api/bilibili/qr/poll' && req.method === 'GET') {
-      const key = url.searchParams.get('key') ?? '';
-      const result = await ctx.deps.bilibili.pollQrLogin(key);
-      if (result.status === 'confirmed') {
-        void ctx.deps.registrar.publishNow().catch(() => {});
-      }
-      sendJson(res, 200, result);
-      return true;
-    }
-
-    if (subPath === '/api/bilibili/cookie' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      const user = await ctx.deps.bilibili.setManualCookie(String(body.cookie ?? ''));
-      void ctx.deps.registrar.publishNow().catch(() => {});
-      sendJson(res, 200, { ok: true, user });
-      return true;
-    }
-
-    if (subPath === '/api/bilibili/toggle' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      const enabled = Boolean(body.enabled);
-      const user = ctx.deps.bilibili.setEnabled(enabled);
-      void ctx.deps.registrar.publishNow().catch(() => {});
-      sendJson(res, 200, { ok: true, message: enabled ? '已启用哔哩哔哩媒体库' : '已停用哔哩哔哩媒体库', user });
-      return true;
-    }
-
-    if (subPath === '/api/bilibili/logout' && req.method === 'POST') {
-      const user = ctx.deps.bilibili.logout();
-      void ctx.deps.registrar.publishNow().catch(() => {});
-      sendJson(res, 200, { ok: true, user });
       return true;
     }
 
@@ -952,14 +756,6 @@ export async function handleAdminRequest(
     if (subPath === '/api/strm/clear-cache' && req.method === 'POST') {
       clearStrmProbeCache(ctx.deps.config.dataDir);
       sendJson(res, 200, { ok: true, message: '已清空 STRM 探测缓存', strmProbeCount: 0 });
-      return true;
-    }
-
-    if (subPath === '/api/bilibili/quality' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      const quality = Number(body.quality);
-      const user = ctx.deps.bilibili.setPreferredQuality(quality);
-      sendJson(res, 200, { ok: true, message: 'B 站默认画质偏好已保存', user });
       return true;
     }
 

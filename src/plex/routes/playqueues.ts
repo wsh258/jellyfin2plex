@@ -1,6 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isBiliId, isBiliSection, makeBiliPageId, parseBiliId } from '../../bilibili/ids.js';
-import { mapBiliPageToPlex, mapBiliSummaryToPlex } from '../../bilibili/mapper.js';
 import { isLiveId, isLiveSection, parseLiveId } from '../../live/ids.js';
 import { mapLiveRoomToPlex } from '../../live/mapper.js';
 import type { PlexRequestContext } from '../auth.js';
@@ -59,40 +57,6 @@ async function renderPlayQueue(queue: PlayQueue, ctx: PlexRequestContext, deps: 
         out.push(node);
         continue;
       }
-      if (isBiliId(jfId)) {
-        const parsed = parseBiliId(jfId);
-        if (!parsed) continue;
-        const sec = deps.store.getSections().find((s) => isBiliSection(s));
-        const detail = await deps.bilibili.getVideoDetail(parsed.bvid);
-        const cid = parsed.kind === 'page' ? parsed.cid : detail.cid || detail.pages[0]?.cid || 0;
-        const subtitles = cid > 0 ? await deps.bilibili.getSubtitles(detail.bvid, cid).catch(() => []) : [];
-        const selectedSubtitleIndex = deps.store.getTrackSelection(entry.ratingKey).subtitleStreamIndex;
-        const node =
-          parsed.kind === 'page'
-            ? mapBiliPageToPlex(
-                detail,
-                detail.pages.find((p) => p.cid === parsed.cid || p.page === parsed.page) ??
-                  detail.pages[0] ?? {
-                    cid: parsed.cid,
-                    page: parsed.page,
-                    part: `P${parsed.page}`,
-                    durationSec: detail.durationSec,
-                  },
-                deps.store,
-                sec,
-                { includeMedia: true, subtitles, selectedSubtitleIndex },
-              )
-            : mapBiliSummaryToPlex(detail, deps.store, sec, {
-                includeMedia: true,
-                width: detail.dimension?.width,
-                height: detail.dimension?.height,
-                subtitles,
-                selectedSubtitleIndex,
-              });
-        node.playQueueItemID = entry.playQueueItemID;
-        out.push(node);
-        continue;
-      }
       const item = await deps.jellyfin.getItem(jfId);
       const sec = await deps.jellyfin.findSectionForItem(item);
       const node = mapJellyfinItemToPlex(item, deps.store, sec, {
@@ -137,24 +101,8 @@ export async function handlePlayQueueCreate(
   let itemRatingKeys: string[] = [];
   let selectedRatingKey = ratingKey;
 
-  if (isLiveId(jfId) || isBiliId(jfId)) {
-    const parsed = isBiliId(jfId) ? parseBiliId(jfId) : null;
-    if (parsed?.kind === 'page') {
-      try {
-        const detail = await deps.bilibili.getVideoDetail(parsed.bvid);
-        if (detail.pages.length > 1) {
-          itemRatingKeys = detail.pages.map((p) =>
-            String(deps.store.getOrAssignRatingKey(makeBiliPageId(detail.bvid, p.cid, p.page))),
-          );
-        } else {
-          itemRatingKeys = [selectedRatingKey];
-        }
-      } catch {
-        itemRatingKeys = [selectedRatingKey];
-      }
-    } else {
-      itemRatingKeys = [selectedRatingKey];
-    }
+  if (isLiveId(jfId)) {
+    itemRatingKeys = [selectedRatingKey];
   } else {
     const item = await deps.jellyfin.getItem(jfId);
     selectedRatingKey = String(deps.store.getOrAssignRatingKey(item.Id));

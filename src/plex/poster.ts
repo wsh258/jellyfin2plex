@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { isFfmpegAvailable } from '../plex/playback/dashManager.js';
+import { isFfmpegAvailable } from './playback/dashManager.js';
 
 interface CachedPoster {
   buffer: Buffer;
@@ -49,48 +49,21 @@ export function resolvePosterDimensions(maxWidth?: number, maxHeight?: number): 
   return { width: 400, height: 600 };
 }
 
-export function optimizeBiliThumbUrl(pic: string, targetW: number): string {
-  if (!pic) return pic;
-  if (pic.includes('hdslb.com') && !pic.includes('@') && /\.(jpg|jpeg|png|webp)$/i.test(pic)) {
-    return `${pic}@${Math.max(targetW, 480)}w.jpg`;
-  }
-  return pic;
-}
-
 async function fetchSourceImage(
   picUrl: string,
   headers: Record<string, string>,
-  targetW: number,
 ): Promise<{ buffer: Buffer; contentType: string }> {
-  const optimized = optimizeBiliThumbUrl(picUrl, targetW);
-  const candidates = optimized !== picUrl ? [optimized, picUrl] : [picUrl];
-  let lastErr: unknown;
-
-  for (const url of candidates) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12_000);
-    try {
-      const res = await fetch(url, { headers, signal: controller.signal });
-      if (!res.ok) {
-        lastErr = new Error(`HTTP ${res.status}`);
-        continue;
-      }
-      const buffer = Buffer.from(await res.arrayBuffer());
-      if (buffer.length === 0) {
-        lastErr = new Error('Empty image body');
-        continue;
-      }
-      return {
-        buffer,
-        contentType: res.headers.get('content-type') ?? 'image/jpeg',
-      };
-    } catch (err) {
-      lastErr = err;
-    } finally {
-      clearTimeout(timer);
-    }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const res = await fetch(picUrl, { headers, signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const buffer = Buffer.from(await res.arrayBuffer());
+    if (buffer.length === 0) throw new Error('Empty image body');
+    return { buffer, contentType: res.headers.get('content-type') ?? 'image/jpeg' };
+  } finally {
+    clearTimeout(timer);
   }
-  throw lastErr instanceof Error ? lastErr : new Error('Image fetch failed');
 }
 
 async function renderWithFfmpeg(src: Buffer, width: number, height: number): Promise<Buffer | null> {
@@ -185,7 +158,7 @@ export async function renderWidthFitPoster(
   if (pending) return pending;
 
   const task = (async () => {
-    const src = await fetchSourceImage(picUrl, headers, width);
+    const src = await fetchSourceImage(picUrl, headers);
     const rendered = await renderWithFfmpeg(src.buffer, width, height);
     const result = rendered
       ? { buffer: rendered, contentType: 'image/jpeg' }
