@@ -1,5 +1,5 @@
 import { detectLanIPs, type AppConfig } from '../config.js';
-import { createLogger } from '../logger.js';
+import { createLogger, redactText } from '../logger.js';
 import { resetAuthCaches } from '../plex/auth.js';
 import type { Store } from '../store.js';
 import { CertManager } from './cert.js';
@@ -321,7 +321,7 @@ export class PlexRegistrar {
           session.error = 'PIN has expired';
         } else {
           session.status = 'error';
-          session.error = msg;
+          session.error = redactText(msg);
         }
         stopPolling();
       }
@@ -370,7 +370,7 @@ export class PlexRegistrar {
       log.info('Published server connections to plex.tv', { uris, httpsEnabled: hasCert });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.lastPublishError = msg;
+      this.lastPublishError = redactText(msg);
       log.warn('Failed to publish connections to plex.tv', { err: msg });
     }
 

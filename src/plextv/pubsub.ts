@@ -1,6 +1,6 @@
 import https from 'node:https';
 import type { ClientRequest, IncomingMessage } from 'node:http';
-import { createLogger } from '../logger.js';
+import { createLogger, redactText } from '../logger.js';
 import type { PlexTvClient } from './client.js';
 
 const log = createLogger('plextv-pubsub');
@@ -123,7 +123,7 @@ export class PubsubPresence {
     } catch (err) {
       if (epoch !== this.epoch) return;
       const msg = err instanceof Error ? err.message : String(err);
-      this.status = { connected: false, lastError: msg };
+      this.status = { connected: false, lastError: redactText(msg) };
       log.warn('Failed to list pubsub servers', { err: msg });
       this.scheduleNextRetry();
       return;
@@ -157,7 +157,7 @@ export class PubsubPresence {
         if (res.statusCode !== 200) {
           const msg = `PubSub HTTP ${res.statusCode ?? 'unknown'} from ${host}`;
           log.warn(msg);
-          this.status = { connected: false, host, lastError: msg };
+          this.status = { connected: false, host, lastError: redactText(msg) };
           res.resume();
           this.hostIndex = (this.hostIndex + 1) % Math.max(1, this.hosts.length);
           this.scheduleNextRetry();
@@ -213,7 +213,7 @@ export class PubsubPresence {
           this.clearTimers();
           this.currentReq = null;
           this.status.connected = false;
-          this.status.lastError = err.message;
+          this.status.lastError = redactText(err.message);
           if (!this.stopped) {
             this.hostIndex = (this.hostIndex + 1) % Math.max(1, this.hosts.length);
             this.scheduleNextRetry();
@@ -227,7 +227,7 @@ export class PubsubPresence {
       this.clearTimers();
       this.currentReq = null;
       this.status.connected = false;
-      this.status.lastError = err.message;
+      this.status.lastError = redactText(err.message);
       log.warn('PubSub connection error', { host, err: err.message });
       if (!this.stopped) {
         this.hostIndex = (this.hostIndex + 1) % Math.max(1, this.hosts.length);

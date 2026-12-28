@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AssSubtitleMode } from './config.js';
-import { createLogger } from './logger.js';
+import { createLogger, redactText } from './logger.js';
+import { ensurePrivateDir, tightenDataFiles, writePrivateFile } from './secureFile.js';
 
 const log = createLogger('store');
 
@@ -58,10 +59,8 @@ export interface IdMapData {
 }
 
 function atomicWriteJson(filePath: string, data: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  ensurePrivateDir(path.dirname(filePath));
+  writePrivateFile(filePath, JSON.stringify(data, null, 2));
 }
 
 function readJsonOrNull<T>(filePath: string): T | null {
@@ -99,7 +98,8 @@ export class Store {
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
-    fs.mkdirSync(dataDir, { recursive: true });
+    ensurePrivateDir(dataDir);
+    tightenDataFiles(dataDir);
     this.statePath = path.join(dataDir, 'state.json');
     this.idMapPath = path.join(dataDir, 'idmap.json');
     this.certPath = path.join(dataDir, 'plex.crt');
@@ -121,7 +121,8 @@ export class Store {
       certUpdatedAt: loadedState?.certUpdatedAt,
       certNotAfter: loadedState?.certNotAfter,
       lastCsrAttemptAt: loadedState?.lastCsrAttemptAt,
-      lastCsrError: loadedState?.lastCsrError,
+      // Earlier versions stored the error text unredacted.
+      lastCsrError: loadedState?.lastCsrError && redactText(loadedState.lastCsrError),
       sharedTokens: Array.isArray(loadedState?.sharedTokens) ? loadedState.sharedTokens : [],
       ownerTokens: Array.isArray(loadedState?.ownerTokens) ? loadedState.ownerTokens : [],
       assSubtitleMode:
@@ -129,7 +130,11 @@ export class Store {
           ? loadedState.assSubtitleMode
           : undefined,
     };
-    if (!loadedState?.machineIdentifier || !loadedState?.clientIdentifier) {
+    if (
+      !loadedState?.machineIdentifier ||
+      !loadedState?.clientIdentifier ||
+      loadedState.lastCsrError !== this.state.lastCsrError
+    ) {
       this.saveState();
     }
 
@@ -174,9 +179,8 @@ export class Store {
     const tmpCert = `${this.certPath}.tmp`;
     const tmpKey = `${this.keyPath}.tmp`;
     fs.writeFileSync(tmpCert, certPem, { encoding: 'utf8', mode: 0o644 });
-    fs.writeFileSync(tmpKey, keyPem, { encoding: 'utf8', mode: 0o600 });
+    writePrivateFile(this.keyPath, keyPem, tmpKey);
     fs.renameSync(tmpCert, this.certPath);
-    fs.renameSync(tmpKey, this.keyPath);
   }
 
   loadCert(): { certPem: string; keyPem: string } | null {

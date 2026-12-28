@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { VirtualSection } from '../../store.js';
 import { isSameOrigin } from '../../net/origin.js';
 import { isOwnerToken, type PlexRequestContext } from '../auth.js';
+import { redactText } from '../../logger.js';
 import { sendHttpError, sendPlex, type MediaContainer, type PlexNode } from '../serializer.js';
 import {
   CLIENT_PROFILE_NAMES,
@@ -274,7 +275,7 @@ export async function handleMyPlexClaim(
     try {
       await deps.registrar.claimWithCode(token);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redactText(err instanceof Error ? err.message : String(err));
       sendHttpError(res, 400, msg);
       return;
     }

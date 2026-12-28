@@ -21,6 +21,7 @@ import {
 } from '../mapper.js';
 import { buildSplitDashMpd, DashManager, isFfmpegAvailable, sanitizeSessionId } from '../playback/dashManager.js';
 import { LocalHlsManager } from '../playback/localHlsManager.js';
+import { sanitizeMediaOutput } from '../playback/mediaOutput.js';
 import { classifyClient, decidePlayback, type ClientKind, type PlaybackDecision } from '../playback/decision.js';
 import {
   buildTimelineDashMpd,
@@ -813,7 +814,9 @@ export async function handleDirectPart(
     pipeWebStream(res, upstream.body);
   } catch (err) {
     if (!res.headersSent) {
-      log.warn('Direct stream error', { partId, err: err instanceof Error ? err.message : String(err) });
+      const reason = err instanceof Error ? err.message : String(err);
+      // A fetch error may quote a signed .strm URL.
+      log.warn('Direct stream error', { partId, err: sanitizeMediaOutput(reason) });
       sendHttpError(res, 502, 'Direct stream proxy error');
     }
   }

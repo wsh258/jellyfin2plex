@@ -4,6 +4,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { JellyfinItem, JellyfinMediaSource, JellyfinMediaStream } from '../../jellyfin/types.js';
 import { createLogger } from '../../logger.js';
+import { ensurePrivateDir, writePrivateFile } from '../../secureFile.js';
+import { sanitizeMediaOutput } from './mediaOutput.js';
 
 const execFileAsync = promisify(execFile);
 const log = createLogger('strm-probe');
@@ -15,7 +17,6 @@ const DIRECT_URL_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const PROBE_TIMEOUT_MS = 18_000;
 
 export interface StrmProbeEntry {
-  url: string;
   container: string;
   durationMs: number;
   size: number;
@@ -38,11 +39,17 @@ function ensureProbeCache(dataDir: string): ProbeCacheState {
   if (probeCache && probeCache.dataDir === dataDir) return probeCache;
   const filePath = path.join(dataDir, 'strm-probe.json');
   const entries = new Map<string, StrmProbeEntry>();
+  let hadUrls = false;
   try {
     if (fs.existsSync(filePath)) {
       const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, StrmProbeEntry>;
       const now = Date.now();
       for (const [k, v] of Object.entries(raw)) {
+        // Earlier versions stored the fetched URL, which may carry credentials. Nothing reads it.
+        if (v && typeof v === 'object' && 'url' in v) {
+          delete v.url;
+          hadUrls = true;
+        }
         if (v && typeof v === 'object' && typeof v.probedAt === 'number' && now - v.probedAt < PROBE_CACHE_TTL_MS) {
           entries.set(k, v);
         }
@@ -52,19 +59,18 @@ function ensureProbeCache(dataDir: string): ProbeCacheState {
     // ignore corrupt cache file
   }
   probeCache = { dataDir, filePath, entries };
+  if (hadUrls) saveProbeCache(probeCache);
   return probeCache;
 }
 
 function saveProbeCache(state: ProbeCacheState): void {
   try {
-    fs.mkdirSync(path.dirname(state.filePath), { recursive: true });
+    ensurePrivateDir(path.dirname(state.filePath));
     const obj: Record<string, StrmProbeEntry> = {};
     for (const [k, v] of state.entries) {
       obj[k] = v;
     }
-    const tmp = `${state.filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
-    fs.renameSync(tmp, state.filePath);
+    writePrivateFile(state.filePath, JSON.stringify(obj));
   } catch (err) {
     log.debug('Failed to persist strm-probe cache', { err: err instanceof Error ? err.message : String(err) });
   }
@@ -155,7 +161,7 @@ export async function resolveDirectStrmUrl(
     }
   } catch (err) {
     log.debug('Failed to resolve direct STRM redirect, falling back to raw URL', {
-      err: err instanceof Error ? err.message : String(err),
+      err: sanitizeMediaOutput(err instanceof Error ? err.message : String(err), [rawUrl, cur], headers),
     });
     return rawUrl;
   }
@@ -267,11 +273,23 @@ export async function probeStrmUrl(url: string, headers?: Record<string, string>
     ...buildHeaderArgs(headers),
     url,
   ];
+  let stdout: string;
   try {
-    const { stdout } = await execFileAsync('ffprobe', args, {
+    ({ stdout } = await execFileAsync('ffprobe', args, {
       timeout: PROBE_TIMEOUT_MS,
       maxBuffer: 4 * 1024 * 1024,
+    }));
+  } catch (err) {
+    // Never log err.message: it is the whole command line, headers and URL included.
+    const { code, signal, stderr } = err as { code?: number | string; signal?: string; stderr?: string };
+    log.warn('ffprobe STRM failed', {
+      code,
+      signal: signal ?? undefined,
+      stderr: sanitizeMediaOutput(stderr ?? '', [url], headers).trim().slice(-400),
     });
+    return null;
+  }
+  try {
     const parsed = JSON.parse(stdout) as FfprobeOutput;
     const fmt = parsed.format ?? {};
     const durationSec = Number.parseFloat(fmt.duration ?? '0');
@@ -338,7 +356,6 @@ export async function probeStrmUrl(url: string, headers?: Record<string, string>
     if (!streams.some((s) => s.Type === 'Video')) return null;
 
     return {
-      url,
       container,
       durationMs,
       size,
@@ -346,8 +363,9 @@ export async function probeStrmUrl(url: string, headers?: Record<string, string>
       streams,
       probedAt: Date.now(),
     };
-  } catch (err) {
-    log.warn('ffprobe STRM failed', { err: err instanceof Error ? err.message : String(err) });
+  } catch {
+    // A parse error quotes the output, which can include the URL.
+    log.warn('ffprobe STRM returned unusable output');
     return null;
   }
 }

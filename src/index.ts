@@ -3,9 +3,10 @@ import { resolveAdminToken } from './admin/token.js';
 import { createAdminHandler } from './admin/ui.js';
 import { loadConfig } from './config.js';
 import { JellyfinClient } from './jellyfin/client.js';
-import { createLogger, setLogLevel } from './logger.js';
+import { createLogger, describeError, setLogLevel } from './logger.js';
 import { DualServer } from './net/dualServer.js';
 import { createPlexHandler } from './plex/router.js';
+import { getStrmProbeCacheCount } from './plex/playback/strmProbe.js';
 import { disposePlaybackManagers } from './plex/routes/playback.js';
 import type { ActiveSessionInfo, PlexDeps } from './plex/types.js';
 import { GdmResponder } from './plextv/gdm.js';
@@ -31,6 +32,7 @@ async function main(): Promise<void> {
   });
 
   const store = new Store(config.dataDir);
+  getStrmProbeCacheCount(config.dataDir); // Loading drops URLs stored by earlier versions.
   const jellyfin = new JellyfinClient(config, store);
   const activeSessions = new Map<string, ActiveSessionInfo>();
 
@@ -124,6 +126,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error('Fatal startup error:', err);
+  console.error('Fatal startup error:', describeError(err));
   process.exit(1);
 });

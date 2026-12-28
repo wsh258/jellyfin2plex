@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { createLogger } from '../../logger.js';
+import { readLines, sanitizeMediaOutput } from './mediaOutput.js';
 import { sanitizeSessionId } from './dashManager.js';
 
 const log = createLogger('local-hls');
@@ -316,13 +317,13 @@ export class LocalHlsManager {
     const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
     session.proc = proc;
 
-    proc.stderr?.on('data', (chunk: Buffer) => {
+    readLines(proc.stderr, (lines) => {
       if (session.stopping || session.generation !== myGen) return;
-      const msg = chunk.toString('utf8').trim();
-      if (msg) {
-        session.lastStderr = msg.slice(0, 400);
-        log.warn('ffmpeg local HLS stderr', { sessionId: session.id, gen: myGen, msg: session.lastStderr });
-      }
+      // Sanitised before truncating, so that a cut cannot hide a secret from the patterns.
+      const msg = sanitizeMediaOutput(lines, [options.inputUrl], options.inputHeaders).trim();
+      if (!msg) return;
+      session.lastStderr = msg.slice(-400);
+      log.warn('ffmpeg local HLS stderr', { sessionId: session.id, gen: myGen, msg: session.lastStderr });
     });
     proc.on('exit', (code) => {
       if (session.generation === myGen) {

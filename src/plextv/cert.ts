@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { createLogger } from '../logger.js';
+import { createLogger, redactText } from '../logger.js';
 import type { Store } from '../store.js';
 import { PlexTvClient, PlexTvError } from './client.js';
 import { derToPem, generatePlexDirectCsr } from './csr.js';
@@ -213,12 +213,13 @@ export class CertManager {
 
       throw new Error(`plex.direct certificate was not ready within ${DOWNLOAD_TIMEOUT_MS / 1000}s`);
     } catch (err) {
-      const msg =
+      const msg = redactText(
         err instanceof PlexTvError
           ? `${err.message} (${err.body})`
           : err instanceof Error
             ? err.message
-            : String(err);
+            : String(err),
+      );
       log.warn('Failed to acquire plex.direct certificate', { err: msg });
       this.store.updateState({ lastCsrError: msg });
       return false;

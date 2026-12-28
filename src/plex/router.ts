@@ -78,7 +78,8 @@ export function createPlexHandler(options: PlexRouterOptions): (req: IncomingMes
       }
       log.error('Unhandled request error', {
         method: req.method,
-        url: req.url,
+        // Without the query, which may carry a token.
+        path: req.url?.split('?')[0],
         err: err instanceof Error ? err.message : String(err),
       });
       answerFailure(res, 500);

@@ -2,6 +2,7 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createLogger } from '../../logger.js';
+import { readLines, sanitizeMediaOutput } from './mediaOutput.js';
 
 const log = createLogger('dash-manager');
 
@@ -353,12 +354,12 @@ export class DashManager {
     const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
     session.proc = proc;
 
-    proc.stderr?.on('data', (chunk: Buffer) => {
+    readLines(proc.stderr, (lines) => {
       if (session.stopping || session.generation !== myGen) return;
-      const msg = chunk.toString('utf8').trim();
-      if (msg) {
-        log.warn('ffmpeg stderr', { sessionId: session.id, gen: myGen, msg: msg.slice(0, 400) });
-      }
+      // Sanitised before truncating, so that a cut cannot hide a secret from the patterns.
+      const msg = sanitizeMediaOutput(lines, [inputUrl], options.inputHeaders).trim();
+      if (!msg) return;
+      log.warn('ffmpeg stderr', { sessionId: session.id, gen: myGen, msg: msg.slice(0, 400) });
     });
     proc.on('exit', (code) => {
       if (session.generation === myGen) {

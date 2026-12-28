@@ -7,9 +7,11 @@ import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import tls from 'node:tls';
 import { test, type TestContext } from 'node:test';
 import { ADMIN_TOKEN_FILE, resolveAdminToken } from '../src/admin/token.js';
+import { createLogger, describeError, redactText, unredacted } from '../src/logger.js';
 import { createAdminHandler, handleAdminRequest, type AdminContext } from '../src/admin/ui.js';
 import { loadConfig } from '../src/config.js';
 import { JellyfinClient } from '../src/jellyfin/client.js';
@@ -24,8 +26,16 @@ import {
   buildLocalHlsMasterPlaylist,
   buildLocalHlsVodPlaylist,
   rewriteLocalHlsPlaylist,
+  LocalHlsManager,
 } from '../src/plex/playback/localHlsManager.js';
-import { mapFormatToContainer, needsStrmProbe, resolveDirectContentType } from '../src/plex/playback/strmProbe.js';
+import { readLines, sanitizeMediaOutput } from '../src/plex/playback/mediaOutput.js';
+import {
+  getStrmProbeCacheCount,
+  mapFormatToContainer,
+  needsStrmProbe,
+  probeStrmUrl,
+  resolveDirectContentType,
+} from '../src/plex/playback/strmProbe.js';
 import {
   cleanSubtitleText,
   disposePlaybackManagers,
@@ -1924,4 +1934,232 @@ test('GDM ignores the failure to reply to source port 0', (t) => {
   assert.doesNotThrow(() =>
     socket.emit('message', Buffer.from('M-SEARCH * HTTP/1.1\r\n\r\n'), { address: '127.0.0.1', port: 0 }),
   );
+});
+
+function captureLogs(t: TestContext): string[] {
+  const lines: string[] = [];
+  for (const level of ['log', 'warn', 'error'] as const) {
+    t.mock.method(console, level, (line: string) => void lines.push(line));
+  }
+  return lines;
+}
+
+function tempDir(t: TestContext, prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const modeOf = (file: string) => fs.statSync(file).mode & 0o777;
+
+/** Puts an executable shell script on PATH for the duration of the test. */
+function fakeExecutable(t: TestContext, name: string, script: string): void {
+  const bin = tempDir(t, 'j2p-bin-');
+  const oldPath = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = oldPath;
+  });
+  fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${script}`, { mode: 0o755 });
+  process.env.PATH = `${bin}:${oldPath}`;
+}
+
+test('files holding secrets are created private, in a private new data directory', (t) => {
+  const dataDir = path.join(tempDir(t, 'j2p-modes-'), 'nested', 'data');
+  const store = new Store(dataDir);
+  store.updateState({ plexToken: 'server-token' });
+  store.getOrAssignRatingKey('a'.repeat(32));
+  store.flushIdMap();
+  store.saveCert('cert', 'key');
+
+  assert.equal(modeOf(dataDir), 0o700);
+  for (const name of ['state.json', 'idmap.json', 'plex.key']) {
+    assert.equal(modeOf(path.join(dataDir, name)), 0o600, name);
+  }
+  assert.deepEqual(fs.readdirSync(dataDir).filter((f) => f.endsWith('.tmp')), []);
+});
+
+test('existing secret files are tightened at start-up, but not an existing directory', (t) => {
+  const dataDir = tempDir(t, 'j2p-loose-');
+  fs.chmodSync(dataDir, 0o755);
+  const secret = ['state.json', 'idmap.json', 'strm-probe.json', 'plex.key', 'plex.key.tmp', 'state.json.12.34.tmp', 'strm-probe.json.12.34.tmp', 'idmap.json.12.34.tmp'];
+  for (const name of [...secret, 'other.txt']) {
+    fs.writeFileSync(path.join(dataDir, name), '{}');
+    fs.chmodSync(path.join(dataDir, name), 0o644);
+  }
+
+  const store = new Store(dataDir);
+  for (const name of secret) assert.equal(modeOf(path.join(dataDir, name)), 0o600, name);
+  assert.equal(modeOf(path.join(dataDir, 'other.txt')), 0o644);
+  assert.equal(modeOf(dataDir), 0o755);
+
+  // A leftover temporary file must not lend the new key its mode.
+  fs.chmodSync(path.join(dataDir, 'plex.key.tmp'), 0o644);
+  store.saveCert('cert', 'key');
+  assert.equal(modeOf(path.join(dataDir, 'plex.key')), 0o600);
+});
+
+test('a filesystem which refuses chmod only causes warnings', (t) => {
+  const dataDir = tempDir(t, 'j2p-nochmod-');
+  fs.writeFileSync(path.join(dataDir, 'state.json'), '{}');
+  const lines = captureLogs(t);
+  t.mock.method(fs, 'chmodSync', () => {
+    throw new Error('EPERM: operation not permitted');
+  });
+  new Store(dataDir);
+  resolveAdminToken(dataDir);
+  assert.match(lines.join('\n'), /Could not restrict file permissions.*EPERM/);
+});
+
+test('the STRM probe cache drops stored URLs and is made private', (t) => {
+  const dataDir = tempDir(t, 'j2p-probe-');
+  const file = path.join(dataDir, 'strm-probe.json');
+  const entry = { url: 'https://cdn.example/a?sig=hunter2', container: 'mkv', durationMs: 1, size: 1, bitrate: 1, streams: [], probedAt: Date.now() };
+  fs.writeFileSync(file, JSON.stringify({ fresh: entry, expired: { ...entry, probedAt: 0 } }));
+  fs.chmodSync(file, 0o644);
+
+  assert.equal(getStrmProbeCacheCount(dataDir), 1);
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /url|hunter2/);
+  assert.equal(modeOf(file), 0o600);
+});
+
+test('redactText removes each form of secret and keeps the rest', () => {
+  const cases = [
+    'GET http://jf.example:8096/a/b?X-Plex-Token=hunter2&x=1',
+    'https://jf.example/a?x=1&x-plex-token=hunter2',
+    '/a?token=hunter2',
+    '/a?auth_token=hunter2',
+    '/a?api_key=hunter2',
+    '/a?ApiKey=hunter2',
+    '/a?access_token=hunter2',
+    '/a?j2pSig=hunter2',
+    '/a?X-Amz-Signature=hunter2',
+    'uri=http%3A%2F%2Fh%2F%3Ftoken%3Dhunter2',
+    'url=http://h/p?sig=hunter2',
+    'Authorization: Bearer hunter2',
+    'Authorization: MediaBrowser Client="x", Token="hunter2"',
+    'Cookie: a=b; session=hunter2',
+    'Set-Cookie: session=hunter2',
+    'X-Emby-Token: hunter2',
+    'sent Bearer hunter2hunter2',
+    'https://user:hunter2@cdn.example/file',
+    'code claim-hunter2abc refused',
+    '{"AccessToken":"hunter2"}',
+    '<authentication-token>hunter2</authentication-token>',
+    '<user authToken="hunter2"/>',
+    '/video/:/transcode/universal/session/hunter2/localhls/index.m3u8',
+  ];
+  for (const text of cases) {
+    const safe = redactText(text);
+    assert.doesNotMatch(safe, /hunter2/, text);
+    assert.match(safe, /REDACTED/, text);
+  }
+  assert.equal(
+    redactText('https://jf.example/a?X-Plex-Token=hunter2&x=1'),
+    'https://jf.example/a?X-Plex-Token=REDACTED&x=1',
+  );
+  for (const text of ['http://jf.example:8096/Items/abc?Limit=5', 'exited early (code=1)', 'Claim token must start with "claim-"']) {
+    assert.equal(redactText(text), text);
+  }
+});
+
+test('redactText stays fast on long hostile input', () => {
+  const started = Date.now();
+  for (const unit of ['a', 'a.', '://', '"a', '<a', 'token=', 'a%3D', 'a-token":', 'Bearer ', 'claim-']) {
+    redactText(unit.repeat(200_000 / unit.length));
+  }
+  assert.ok(Date.now() - started < 3000);
+});
+
+test('the logger redacts messages, nested metadata and errors', (t) => {
+  const lines = captureLogs(t);
+  const err = new Error('fetch http://h/?api_key=hunter2 failed', { cause: new Error('Cookie: hunter2') });
+  const loop: Record<string, unknown> = { plexToken: 'hunter2', sharedTokens: ['hunter2'], hasToken: true };
+  loop.self = loop;
+  createLogger('test').warn('at /a?token=hunter2', {
+    err,
+    nested: [{ headers: { Authorization: 'hunter2', 'X-Emby-Token': 'hunter2' }, url: 'http://u:hunter2@h/p' }],
+    loop,
+  });
+  assert.equal(lines.length, 1);
+  assert.doesNotMatch(lines[0], /hunter2/);
+  assert.match(lines[0], /fetch http:\/\/h\/\?api_key=REDACTED failed/);
+  assert.match(lines[0], /"hasToken":true/);
+  assert.doesNotMatch(describeError(err), /hunter2/);
+  assert.match(describeError(err), /fetch http.*core\.test/s);
+});
+
+test('only a value marked as unredacted escapes redaction', (t) => {
+  const lines = captureLogs(t);
+  createLogger('test').warn('new token', { token: unredacted('readable-token'), other: { token: 'hunter2' } });
+  assert.match(lines[0], /"token":"readable-token"/);
+  assert.doesNotMatch(lines[0], /hunter2/);
+});
+
+test('the Plex port logs a failed request without its query', async (t) => {
+  const { deps } = makeClaimFixture(t);
+  const broken: PlexDeps = {
+    ...deps,
+    get config(): never {
+      throw new Error('boom at http://h/?api_key=hunter2');
+    },
+  };
+  const port = await listenOnLoopback(t, createPlexHandler({ deps: broken }));
+  const lines = captureLogs(t);
+
+  const reply = await rawExchange(port, rawRequest('/library/sections?X-Plex-Token=hunter2&other=hunter3'));
+  assert.equal(statusOf(reply), 500);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /"path":"\/library\/sections"/);
+  assert.doesNotMatch(lines[0], /hunter/);
+});
+
+test('an ffprobe failure is logged without the command line or signed URL', async (t) => {
+  // Echoes its whole command line, as a worst case, then the URL as ffprobe does.
+  fakeExecutable(t, 'ffprobe', 'echo "$@" >&2\nfor last; do :; done\necho "$last: Server returned 403 Forbidden" >&2\nexit 3\n');
+  const lines = captureLogs(t);
+  const url = 'https://user:hunter2@cdn.example/d/hunter3/My Film.mkv?sig=hunter4&h=hunter5';
+
+  assert.equal(await probeStrmUrl(url, { Cookie: 'id=hunter6', 'X-Custom': 'hunter7' }), null);
+  assert.equal(lines.length, 1);
+  assert.doesNotMatch(lines[0], /hunter/);
+  assert.match(lines[0], /"code":3/);
+  assert.match(lines[0], /https:\/\/cdn\.example: Server returned 403 Forbidden/);
+});
+
+test('ffmpeg output is sanitised in logs and in the errors it causes', async (t) => {
+  fakeExecutable(t, 'ffmpeg', 'echo "https://cdn.example/d/hunter2?k=hunter3: Server returned 403" >&2\nexit 1\n');
+  const manager = new LocalHlsManager(tempDir(t, 'j2p-hls-'));
+  t.after(() => manager.dispose());
+  const lines = captureLogs(t);
+
+  await assert.rejects(
+    manager.startOrReuse({
+      sessionId: 's',
+      urlId: 'u',
+      signature: 'x',
+      inputUrl: 'https://cdn.example/d/hunter2?k=hunter3',
+      startSec: 0,
+      durationSec: 10,
+      copyVideo: true,
+      copyAudio: true,
+    } as unknown as Parameters<LocalHlsManager['startOrReuse']>[0]),
+    (err: Error) => !err.message.includes('hunter') && err.message.includes('https://cdn.example: Server returned 403'),
+  );
+  assert.match(lines.join('\n'), /https:\/\/cdn\.example: Server returned 403/);
+  assert.doesNotMatch(lines.join('\n'), /hunter/);
+});
+
+test('ffmpeg output split between chunks is put back together before it is sanitised', async () => {
+  const stream = new PassThrough();
+  const seen: string[] = [];
+  readLines(stream, (lines) => seen.push(sanitizeMediaOutput(lines)));
+  stream.write('https://cdn.exam');
+  stream.write('ple/d/hunter2?k=');
+  stream.write('hunter3: failed\nx'.concat('y'.repeat(70_000)));
+  stream.write('hunter4\nlast');
+  stream.end();
+  await new Promise((resolve) => stream.on('end', resolve));
+  assert.equal(seen[0], 'https://cdn.example: failed');
+  assert.doesNotMatch(seen.join(), /hunter/);
+  assert.match(seen.at(-1)!, /last$/);
 });

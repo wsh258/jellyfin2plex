@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createLogger } from '../logger.js';
+import { createLogger, unredacted } from '../logger.js';
+import { ensurePrivateDir, tightenFile } from '../secureFile.js';
 
 const log = createLogger('admin-token');
 
@@ -18,10 +19,10 @@ export function resolveAdminToken(dataDir: string, supplied?: string): string {
   }
 
   const file = path.join(dataDir, ADMIN_TOKEN_FILE);
-  fs.mkdirSync(dataDir, { recursive: true });
+  ensurePrivateDir(dataDir);
 
   if (fs.existsSync(file)) {
-    fs.chmodSync(file, 0o600);
+    tightenFile(file);
     const stored = fs.readFileSync(file, 'utf8').trim();
     if (stored) {
       log.info('Admin token is stored in a file', { file });
@@ -31,7 +32,7 @@ export function resolveAdminToken(dataDir: string, supplied?: string): string {
 
   const token = crypto.randomBytes(32).toString('base64url');
   fs.writeFileSync(file, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
-  fs.chmodSync(file, 0o600);
-  log.warn('Generated a new admin token (logged only this once)', { token, file });
+  tightenFile(file);
+  log.warn('Generated a new admin token (logged only this once)', { token: unredacted(token), file });
   return token;
 }

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
-import { createLogger } from '../logger.js';
+import { createLogger, redactText } from '../logger.js';
 import { isSameOrigin } from '../net/origin.js';
 import { answerFailure, BadRequestError, parseRequestUrl } from '../net/requestTarget.js';
 import { isFfmpegAvailable } from '../plex/playback/dashManager.js';
@@ -569,7 +569,7 @@ export async function handleAdminRequest(
     return true;
   } catch (err) {
     const status = err instanceof ClaimRefusedError ? 409 : 500;
-    sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+    sendJson(res, status, { error: redactText(err instanceof Error ? err.message : String(err)) });
     return true;
   }
 }
