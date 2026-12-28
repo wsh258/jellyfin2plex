@@ -100,9 +100,17 @@ docker compose up -d --build
 
 > **Persistent data volume (`/data`)**: `docker-compose.yml` mounts `./data:/data` by default. It holds the claim state (`state.json`), rating key mappings (`idmap.json`), the `.strm` probe cache (`strm-probe.json`) and the generated admin token (`admin-token`), so your configuration survives upgrading and rebuilding the container. These files, and the TLS key `plex.key`, are readable by their owner only, and files left open by earlier versions are tightened at start-up. A data directory which the service creates is private too; the permissions of an existing directory are not changed.
 
+> **The service does not run as root**: the container starts as root only to give the data directory to the unprivileged `node` user (uid and gid 1000), then runs Node and ffmpeg as that user. On the host, `./data` therefore belongs to uid 1000, and you may need `sudo` to read or back it up. (With rootless Docker or user namespaces it appears as the corresponding subordinate uid.)
+>
+> **Upgrading**: run `git pull`, then `docker compose up -d --build`. Root-owned data from earlier versions is taken over automatically; no manual `chown` is needed. Use the new `docker-compose.yml` as it is, or keep the `CHOWN`, `SETGID` and `SETUID` capabilities if you drop the others.
+>
+> - To run as another user, set `user: "<uid>:<gid>"` in `docker-compose.yml`. Nothing is then chowned, so run `sudo chown -R <uid>:<gid> ./data` first; the container stops with a message if it cannot write to the directory or read its files.
+> - If you mount your own `TRANSCODE_DIR`, make it writable by uid 1000 (or your `user:`). Only the data directory is taken over.
+> - `PLEX_PORT` and `ADMIN_PORT` must be 1024 or higher with host networking.
+
 4. Open the admin panel and **claim the server with your Plex account** (required for PS5):
    - In a browser, go to `http://<host IP>:32401`;
-   - Enter the admin token when asked. It is `ADMIN_TOKEN` if you set it; otherwise a random token is generated on first start, printed once in the log and saved to `data/admin-token` (in Docker: `docker compose exec jellyfin2plex cat /data/admin-token`);
+   - Enter the admin token when asked. It is `ADMIN_TOKEN` if you set it; otherwise a random token is generated on first start, printed once in the log and saved to `data/admin-token` (in Docker: `docker compose exec -u node jellyfin2plex cat /data/admin-token`; leave out `-u node` if you set `user:` in `docker-compose.yml`. Without it, `exec` runs as root, which is not allowed to read the file);
    - Click **Claim with Plex login (OAuth PIN)**, then sign in and authorise on the `app.plex.tv` page that opens;
    - Alternatively, get a `claim-xxxx` code from `https://plex.tv/claim` (valid for 4 minutes), then either enter it in the admin panel or set it as `PLEX_CLAIM` in `.env` and restart.
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -2762,4 +2763,36 @@ test('session URLs stop working when the token they were issued to is revoked', 
   assert.notEqual(again.split('/')[6], main.split('/')[6]);
   assert.equal((await get(again)).status, 200);
   assert.equal((await get(main)).status, 404);
+});
+
+test('the container entrypoint checks the data directory before starting the service', (t) => {
+  // As root it would change ownership and switch user, which needs the real image.
+  if (process.getuid?.() === 0 || process.platform === 'win32') return t.skip('needs an unprivileged POSIX user');
+  const script = path.resolve(import.meta.dirname, '../../docker-entrypoint.sh');
+  const run = (dataDir: string) =>
+    spawnSync('sh', [script, 'echo', 'started'], { env: { PATH: process.env.PATH, DATA_DIR: dataDir }, encoding: 'utf8' });
+  const tmpDir = tempDir(t, 'j2p-entry-');
+
+  const fresh = path.join(tmpDir, 'data');
+  assert.equal(run(fresh).stdout, 'started\n');
+  assert.equal(fs.statSync(fresh).mode & 0o777, 0o700);
+  assert.deepEqual(fs.readdirSync(fresh), []);
+
+  const link = path.join(tmpDir, 'link');
+  fs.symlinkSync(fresh, link);
+  for (const [dataDir, message] of [['', /is empty/], ['/', /must not be/], [link, /symbolic link/]] as const) {
+    const result = run(dataDir);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, message);
+  }
+
+  const state = path.join(fresh, 'state.json');
+  fs.writeFileSync(state, '{}', { mode: 0o000 });
+  assert.match(run(fresh).stderr, /state\.json is not readable/);
+  fs.chmodSync(state, 0o600);
+  fs.chmodSync(fresh, 0o500);
+  const readOnly = run(fresh);
+  fs.chmodSync(fresh, 0o700); // Before tempDir removes it.
+  assert.match(readOnly.stderr, /is not writable/);
 });

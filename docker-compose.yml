@@ -3,6 +3,16 @@ services:
     build: .
     container_name: jellyfin2plex
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    # Only for the entrypoint, which starts as root: CHOWN to take over the data directory, SETUID and
+    # SETGID to switch to the unprivileged user. The service itself holds no capabilities.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
     # Host mode is recommended on Linux: it detects the host LAN IP and supports GDM discovery (UDP 32414)
     network_mode: host
     # For Docker Desktop on Windows/macOS, or bridge mode, comment out the line above, uncomment the lines below and set ADVERTISE_IP=<host LAN IP> in .env
