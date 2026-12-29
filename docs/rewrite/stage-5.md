@@ -9,6 +9,7 @@
 - PubSub presence with backoff and idle timeout; sharing changes trigger an access list sync.
 - GDM responder answering LAN addresses only.
 - Add the pubsub connection to the fake, and an end-to-end check that removing a share revokes access.
+  The pubsub host list gives only a hostname, so the `e2e` build needs an override to reach the plain-HTTP fake.
 
 **Done when:** `./dev.sh test` and `./e2e/run.sh` pass.
 

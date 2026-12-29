@@ -47,6 +47,7 @@ Port the security tests each brief names; `git log --grep 'fix(security)'` expla
 ## Layout
 
 `cmd/jellyfin2plex/`, `internal/{config,logx,store,server,plexapi,auth,plextv,jellyfin,library,playback,admin}/`.
+Run the end-to-end test against Go with `PROXY_DOCKERFILE=Dockerfile.go ./e2e/run.sh`.
 Go runs only in Docker, through `./dev.sh` (created in stage 1). Keep command output short: failures
 and the last lines of logs only.
 
