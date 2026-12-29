@@ -16,4 +16,9 @@
 
 ## Hand over
 
-_Not started._
+- TypeScript, npm files, old Dockerfile and entrypoint are deleted (tag `typescript-final`); `Dockerfile.go` is `Dockerfile`.
+- Tests, both fuzz targets (90s each) and e2e on 10.11.11 and 12.4 pass. Sizes are in `baseline.md`.
+- Compose now uses a named volume, no capabilities and a read-only root; e2e runs the same way, admin page on.
+- Untested: admin.js in a browser, GDM on a real LAN and source port 0, pubsub ending on unclaim, malformed
+  requests on the admin port, SIGTERM in Go tests (`docker stop` checked by hand).
+- Not run: GitHub Actions, the arm64 build, `docker compose` (not installed here).

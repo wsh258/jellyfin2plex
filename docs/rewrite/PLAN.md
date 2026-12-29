@@ -14,7 +14,7 @@ One agent per stage, in order. No subagents.
 
 ## Decisions
 
-- **Branch:** everything on `rewrite/go`. TypeScript (`src/`, `tests/`) is frozen: the reference, never edited.
+- **Branch:** everything on `rewrite/go`. The TypeScript reference is at tag `typescript-final`.
 - **Dependencies:** Go standard library only.
 - **No compatibility** with old data, settings or installs. All Plex clients stay supported.
 - **One Jellyfin user** for all Plex access. `JELLYFIN_USERNAME` is required; no administrator fallback.
@@ -47,7 +47,7 @@ Port the security tests each brief names; `git log --grep 'fix(security)'` expla
 ## Layout
 
 `cmd/jellyfin2plex/`, `internal/{config,logx,store,server,plexapi,auth,plextv,jellyfin,library,playback,admin}/`.
-Run the end-to-end test against Go with `PROXY_DOCKERFILE=Dockerfile.go ./e2e/run.sh`.
+Run the end-to-end test with `./e2e/run.sh`.
 Go runs only in Docker, through `./dev.sh` (created in stage 1). Keep command output short: failures
 and the last lines of logs only.
 
@@ -68,6 +68,6 @@ and the last lines of logs only.
 | R4 Review of stage 4 | [review](review.md) | Opus | done |
 | 5 Presence and discovery | [stage-5](stage-5.md) | Sonnet, medium | done |
 | 6 Admin page | [stage-6](stage-6.md) | Sonnet, medium | done |
-| 7 Harden and switch over | [stage-7](stage-7.md) | Sonnet, medium | todo |
+| 7 Harden and switch over | [stage-7](stage-7.md) | Sonnet, medium | done |
 
 After R4, the user checks playback with Plex Web on a real account.

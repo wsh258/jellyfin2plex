@@ -50,6 +50,20 @@ describe('access', () => {
     }
   });
 
+  test('the admin page is served on its own port, and its API needs the admin token', async () => {
+    const admin = Object.assign(new URL(process.env.PLEX_URL), { port: '32401' }).origin;
+    for (const [path, type] of [['/', 'text/html'], ['/admin.js', 'text/javascript'], ['/admin.css', 'text/css']]) {
+      const res = await fetchOk(admin + path);
+      assert.equal(res.status, 200, path);
+      assert.ok(res.headers.get('content-type').startsWith(type), path);
+      await res.arrayBuffer();
+    }
+    assert.equal((await fetchOk(`${admin}/api/status`)).status, 401);
+    const res = await fetchOk(`${admin}/api/status`, { headers: { 'X-Admin-Token': 'e2e-admin-token' } });
+    assert.equal(res.status, 200);
+    await res.arrayBuffer();
+  });
+
   test('the server, its owner and the person it is shared with are let in', async () => {
     for (const who of ['server', 'shared', 'owner']) assert.equal(await status(TOKENS[who]), 200, who);
     const inQuery = await fetchOk(new URL(`/?X-Plex-Token=${TOKENS.shared}`, PLEX));

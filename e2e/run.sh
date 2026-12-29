@@ -1,26 +1,17 @@
 #!/usr/bin/env bash
 # End-to-end test: generated media, a real Jellyfin, the proxy image and a scripted Plex client.
-# Needs only Docker. Optional settings:
+# Needs only Docker. The proxy is built with the "e2e" tag, which lets it be claimed through a fake plex.tv.
+# Optional settings:
 #   JELLYFIN_IMAGE    another Jellyfin version to test against
-#   PROXY_DOCKERFILE  the Dockerfile of the proxy under test
 #   TESTS             a --test-name-pattern, to run only the matching suites and tests
 #   FILES             the test files to run
-# A proxy built from Dockerfile.go gets the "e2e" build tag, a fake plex.tv and a claim through it.
 #   STATS=1           report the proxy's image size and memory use, idle and under test
 #   KEEP=1            leave everything running afterwards
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 JELLYFIN_IMAGE=${JELLYFIN_IMAGE:-jellyfin/jellyfin:12.4}
-PROXY_DOCKERFILE=${PROXY_DOCKERFILE:-Dockerfile}
-# The TypeScript image cannot be pointed at the fake plex.tv, so it stays unclaimed and tokens are ignored.
-go=
-default_files='transport.test.mjs playback.test.mjs'
-if [ "$(basename "$PROXY_DOCKERFILE")" = Dockerfile.go ]; then
-  go=1
-  default_files="auth.test.mjs $default_files"
-fi
-FILES=${FILES:-$default_files}
+FILES=${FILES:-auth.test.mjs transport.test.mjs playback.test.mjs}
 PROXY_IMAGE=jellyfin2plex:e2e
 RUNNER_IMAGE=jellyfin2plex-e2e-runner
 id=j2p-e2e-$$
@@ -37,13 +28,13 @@ cleanup() {
   if [ -n "$stats_pid" ]; then kill "$stats_pid" 2>/dev/null || true; fi
   if [ -n "$stats_file" ]; then rm -f "$stats_file"; fi
   if [ "$status" -ne 0 ]; then
-    for container in "$proxy" "$jellyfin" ${go:+"$plextv"}; do
+    for container in "$proxy" "$jellyfin" "$plextv"; do
       echo "--- last log lines of $container ---"
       docker logs --tail 60 "$container" 2>&1 || true
     done
   fi
   if [ "${KEEP:-}" = 1 ]; then
-    echo "Left running: $proxy, $jellyfin${go:+, $plextv} (network $network, volume $media)"
+    echo "Left running: $proxy, $jellyfin, $plextv (network $network, volume $media)"
   else
     docker rm --force --volumes "$proxy" "$jellyfin" "$plextv" >/dev/null 2>&1 || true
     docker network rm "$network" >/dev/null 2>&1 || true
@@ -55,7 +46,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 echo "== Building images"
-docker build --quiet --file "$PROXY_DOCKERFILE" ${go:+--build-arg GO_TAGS=e2e} --tag "$PROXY_IMAGE" . >/dev/null
+docker build --quiet --build-arg GO_TAGS=e2e --tag "$PROXY_IMAGE" . >/dev/null
 docker build --quiet --tag "$RUNNER_IMAGE" e2e >/dev/null
 
 # Runs a command in the test container, printing its output only if it fails.
@@ -82,34 +73,31 @@ setup=$(docker run --rm --network "$network" --env JELLYFIN_URL=http://jellyfin:
 api_key=$(sed -n 's/^API_KEY=//p' <<<"$setup")
 user_id=$(sed -n 's/^USER_ID=//p' <<<"$setup")
 
-proxy_env=(--env ENABLE_PLEX_TV=false)
-if [ -n "$go" ]; then
-  docker run --detach --name "$plextv" --network "$network" --network-alias plextv --env PORT=8080 \
-    "$RUNNER_IMAGE" node fakeplextv.mjs >/dev/null
-  quietly docker run --rm --network "$network" "$RUNNER_IMAGE" node -e '
-    const deadline = Date.now() + 30_000;
-    const poll = () => fetch("http://plextv:8080/test/ca.pem", { signal: AbortSignal.timeout(2000) })
-      .catch((err) => { if (Date.now() > deadline) throw err; setTimeout(poll, 500); });
-    poll();
-  '
-  proxy_env=(--env PLEX_CLAIM=claim-fake-owner --env E2E_PLEX_TV_URL=http://plextv:8080)
-fi
+docker run --detach --name "$plextv" --network "$network" --network-alias plextv --env PORT=8080 \
+  "$RUNNER_IMAGE" node fakeplextv.mjs >/dev/null
+quietly docker run --rm --network "$network" "$RUNNER_IMAGE" node -e '
+  const deadline = Date.now() + 30_000;
+  const poll = () => fetch("http://plextv:8080/test/ca.pem", { signal: AbortSignal.timeout(2000) })
+    .catch((err) => { if (Date.now() > deadline) throw err; setTimeout(poll, 500); });
+  poll();
+'
 
 echo "== Starting jellyfin2plex"
-# The capabilities are those docker-compose.yml grants.
+# Restricted as docker-compose.yml restricts it.
 docker run --detach --name "$proxy" --network "$network" --network-alias jellyfin2plex \
-  --security-opt no-new-privileges:true --cap-drop ALL --cap-add CHOWN --cap-add SETGID --cap-add SETUID \
+  --security-opt no-new-privileges:true --cap-drop ALL --read-only \
   --env JELLYFIN_URL=http://jellyfin:8096 --env JELLYFIN_API_KEY="$api_key" --env JELLYFIN_USERNAME=viewer \
-  "${proxy_env[@]}" --env ENABLE_GDM=false --env ADMIN_PORT=0 \
+  --env PLEX_CLAIM=claim-fake-owner --env E2E_PLEX_TV_URL=http://plextv:8080 \
+  --env ENABLE_GDM=false --env ADMIN_TOKEN=e2e-admin-token \
   "$PROXY_IMAGE" >/dev/null
-# Asked from outside: the proxy's image need not have a shell or wget.
+# Asked from outside: the proxy's image has no shell or wget.
 # shellcheck disable=SC2016
-quietly docker run --rm --network "$network" --env CLAIMED="$go" "$RUNNER_IMAGE" node -e '
+quietly docker run --rm --network "$network" "$RUNNER_IMAGE" node -e '
   const deadline = Date.now() + 30_000;
   const poll = () => fetch("http://jellyfin2plex:32400/identity", { signal: AbortSignal.timeout(2000) })
     .then(async (res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      if (process.env.CLAIMED && !(await res.text()).includes("claimed=\"1\"")) throw new Error("not claimed");
+      if (!(await res.text()).includes("claimed=\"1\"")) throw new Error("not claimed");
     })
     .catch((err) => { if (Date.now() > deadline) throw err; setTimeout(poll, 500); });
   poll();

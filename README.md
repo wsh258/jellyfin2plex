@@ -2,7 +2,7 @@
 
 A reverse-proxy compatibility layer that exposes your existing **Jellyfin** library over the **Plex Media Server (PMS)** protocol, so the **official PS5 Plex app** and other Plex clients (Android, iOS, Apple TV, Infuse, Plex Web and more) can browse and play it seamlessly.
 
-The project is written in **Node.js 22 + TypeScript** with **zero third-party npm runtime dependencies**. The image is lean and memory use is low, which makes it well suited to **OpenWrt / software routers / NAS / Linux Docker**.
+It is written in **Go** using only the standard library, and ships as a single static binary in a distroless image (about 11 MB), which suits **OpenWrt / software routers / NAS / Linux Docker**.
 
 This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex).
 
@@ -18,9 +18,8 @@ This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex
 - [Environment variables](#environment-variables)
 - [Playback and subtitle strategy](#playback-and-subtitle-strategy)
 - [PS5 connection and DNS troubleshooting](#ps5-connection-and-dns-troubleshooting)
-- [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user)
+- [Access and the Jellyfin user](#access-and-the-jellyfin-user)
 - [Web admin panel](#web-admin-panel)
-- [Turning plex.tv off](#turning-plextv-off)
 - [What is sent to plex.tv](#what-is-sent-to-plextv)
 - [Project layout and local development](#project-layout-and-local-development)
 - [License](#license)
@@ -32,7 +31,7 @@ This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex
 ### 1. Full Plex protocol and `plex.tv` compatibility
 - **HTTP and HTTPS sniffed on a single port (`32400`)**: by inspecting the TLS ClientHello bytes, the same port serves both plaintext `http://` and encrypted `https://*.plex.direct`.
 - **Complete `plex.tv` registration flow**:
-  - Claim the server with a one-click **OAuth PIN login** in the admin panel, or automatically on first start via the `PLEX_CLAIM` environment variable;
+  - Claim the server with a **Plex PIN login** in the admin panel, or automatically on first start via the `PLEX_CLAIM` environment variable;
   - Automatically requests and hot-reloads an officially issued `*.plex.direct` TLS certificate;
   - Keeps a PubSub SSE heartbeat connection open (so the PS5 and official clients consistently show the server as online) and publishes the LAN address automatically.
 - **GDM LAN auto-discovery**: listens for and answers UDP `32414` broadcasts from LAN addresses, so no manual configuration is needed.
@@ -44,7 +43,7 @@ This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex
 
 ### 2. PS5 / Android / Web playback
 - **Direct Play first**: compatible containers and codecs (such as `MP4 + H.264/HEVC + AAC/AC3/EAC3`) play directly with no transcoding, with `Range` / `206 Partial Content` passed through.
-- **Pure TypeScript ISO-BMFF (fMP4) demuxed DASH engine**: parses and splits the audio and video tracks from Jellyfin transcodes in real time, and generates a `start.mpd` with an RLE-compressed `<SegmentTimeline>`. This avoids the seek freezes of progressive streams and gives near-instant seeking on PS5.
+- **ISO-BMFF (fMP4) demuxed DASH engine**: parses and splits the audio and video tracks from Jellyfin transcodes in real time, and generates a `start.mpd` with an RLE-compressed `<SegmentTimeline>`. This avoids the seek freezes of progressive streams and gives near-instant seeking on PS5.
 - **Legacy container and codec support**: full mapping of the `rm`/`rmvb`, `flv`, `asf`/`wmv`, `mpeg` and `ogg` containers, with codecs that clients do not support (such as `rv40`/`rv30`/`cook`) automatically routed to the transcoding path.
 
 ### 3. Cross-device subtitle compatibility engine
@@ -73,31 +72,29 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
-    # Needed only while the container starts, to set up /data and drop root
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
+    read_only: true
     network_mode: host
     environment:
       JELLYFIN_URL: http://192.168.1.100:8096
       JELLYFIN_API_KEY: your_jellyfin_api_key_here
-      # Recommended: a dedicated non-admin Jellyfin user. Needed to share the server.
-      # JELLYFIN_USERNAME: plex
+      JELLYFIN_USERNAME: plex
     volumes:
-      - ./data:/data
+      - data:/data
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  data:
 ```
 
-2. Set `JELLYFIN_URL` to your Jellyfin server and `JELLYFIN_API_KEY` to a key generated in the Jellyfin dashboard under API Keys. Any of the [environment variables](#environment-variables) can be added under `environment`.
+2. Set `JELLYFIN_URL` to your Jellyfin server, `JELLYFIN_API_KEY` to a key generated in the Jellyfin dashboard under API Keys, and `JELLYFIN_USERNAME` to the user to act as. All three are required. Any of the other [environment variables](#environment-variables) can be added under `environment`.
 
-3. Pull the image and start the container in the background:
+3. Start the container:
 
 ```bash
 docker compose up -d
@@ -109,27 +106,17 @@ docker compose up -d
 > - **Linux / software router / NAS (recommended)**: the example uses `network_mode: host`. This allows the host's LAN IP to be detected automatically, supports UDP `32414` GDM LAN discovery, and avoids the overhead of port forwarding.
 > - **Windows / macOS Docker Desktop or bridge mode**: replace `network_mode: host` with `ports: ["32400:32400/tcp", "32401:32401/tcp", "32414:32414/udp"]`. Also set `ADVERTISE_IP` under `environment` to your host's LAN IP (e.g. `192.168.1.100`).
 
-> **Persistent data volume (`/data`)**: the example mounts `./data:/data`. It holds the claim state (`state.json`), rating key mappings (`idmap.json`) and the generated admin token (`admin-token`), so your configuration survives upgrading and rebuilding the container. These files, and the TLS key `plex.key`, are readable by their owner only, and files left open by earlier versions are tightened at start-up. A data directory which the service creates is private too; the permissions of an existing directory are not changed.
+> **Data (`/data`)**: it holds `state.json` (the claim, certificate, known tokens and library ID mappings) and the generated `admin-token`, both readable by their owner only. The service runs as uid and gid 65532 and never changes ownership. A new named volume, as above, is set up for it. To mount a host directory instead (`./data:/data`), first run `mkdir data && sudo chown 65532:65532 data && sudo chmod 700 data`. The ports must be 1024 or higher with host networking.
 
-> **The service does not run as root**: the container starts as root only to give the data directory to the unprivileged `node` user (uid and gid 1000), then runs Node as that user. On the host, `./data` therefore belongs to uid 1000, and you may need `sudo` to read or back it up. (With rootless Docker or user namespaces it appears as the corresponding subordinate uid.)
->
-> **Upgrading**: run `docker compose pull`, then `docker compose up -d`. Root-owned data from earlier versions is taken over automatically; no manual `chown` is needed.
->
-> If you run from a clone of `wsh258/jellyfin2plex`, first run `git remote set-url origin https://github.com/sam-truscott/jellyfin2plex.git` and `git pull`. Your `.env` and `./data` carry on working.
->
-> - To run as another user, set `user: "<uid>:<gid>"` in the Compose file. Nothing is then chowned, so run `sudo chown -R <uid>:<gid> ./data` first; the container stops with a message if it cannot write to the directory or read its files.
-> - `PLEX_PORT` and `ADMIN_PORT` must be 1024 or higher with host networking.
+> **Coming from the TypeScript version**: nothing is carried over. Start with an empty data directory, remove `cap_add` and `user` from your Compose file, set `JELLYFIN_USERNAME`, and claim the server again (delete the old server from your Plex account). The last TypeScript version is tagged `typescript-final`.
 
 4. Open the admin panel and **claim the server with your Plex account** (required for PS5):
    - In a browser, go to `http://<host IP>:32401`;
-   - Enter the admin token when asked. It is `ADMIN_TOKEN` if you set it; otherwise a random token is generated on first start, printed once in the log and saved to `data/admin-token` (in Docker: `docker compose exec -u node jellyfin2plex cat /data/admin-token`; leave out `-u node` if you set `user:` in the Compose file. Without it, `exec` runs as root, which is not allowed to read the file);
-   - Click **Claim with Plex login (OAuth PIN)**, then sign in and authorise on the `app.plex.tv` page that opens;
-   - Alternatively, get a `claim-xxxx` code from `https://plex.tv/claim` (valid for 4 minutes), then either enter it in the admin panel or set it as `PLEX_CLAIM` under `environment` and run `docker compose up -d` again.
+   - Enter the admin token when asked. It is `ADMIN_TOKEN` if you set it; otherwise a random token is generated on first start, printed once in the log and saved to `/data/admin-token`. The image has no shell, so to read the file copy it out: `docker compose cp jellyfin2plex:/data/admin-token - | tar -xO`;
+   - Click **Claim with Plex login**, then sign in and authorise on the `app.plex.tv` page that opens;
+   - Alternatively, get a `claim-xxxx` code from `https://plex.tv/claim` (valid for 4 minutes), then set it as `PLEX_CLAIM` under `environment` and run `docker compose up -d` again.
 
-5. Wait about 15–30 seconds, then confirm in the admin panel that all three of these are green / ready:
-   - **Claimed** (shows your Plex username)
-   - **PubSub online** (shows `Connected`)
-   - **plex.direct certificate** (shows `Ready (*.xxxx.plex.direct)`)
+5. Wait about 15–30 seconds, then confirm in the admin panel that the server is shown as claimed, the PubSub connection as up and the `plex.direct` certificate as ready.
 
 ---
 
@@ -139,17 +126,15 @@ docker compose up -d
 | --- | --- | --- |
 | `JELLYFIN_URL` | **Required** | Jellyfin server address, e.g. `http://192.168.1.100:8096` |
 | `JELLYFIN_API_KEY` | **Required** | API key created in the Jellyfin dashboard |
-| `JELLYFIN_USER_ID` | First administrator, owner only | UUID of the Jellyfin user to map (playback history syncs to this user). See [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user) |
-| `JELLYFIN_USERNAME` | First administrator, owner only | Username of the Jellyfin user to map (used when `JELLYFIN_USER_ID` is not set). Required, or `JELLYFIN_USER_ID`, to share the server |
+| `JELLYFIN_USERNAME` | **Required** | The Jellyfin user that all Plex access acts as. See [Access and the Jellyfin user](#access-and-the-jellyfin-user) |
 | `PLEX_SERVER_NAME` | `Jellyfin2Plex` | Server name shown in Plex clients |
 | `PLEX_PORT` | `32400` | Plex protocol port (serves both HTTP and HTTPS) |
 | `ADMIN_PORT` | `32401` | Standalone admin panel HTTP port; set to `0` to disable the panel |
 | `ADVERTISE_IP` | Auto-detected | LAN IP reported to `plex.tv` (recommended for multiple network interfaces, Docker bridge mode or cross-subnet setups; comma-separated for several) |
 | `ADVERTISE_PORT` | Same as `PLEX_PORT` | Port reported to `plex.tv` |
-| `PLEX_CLAIM` | Empty | `claim-xxxx` code for automatic claiming on first start (valid for 4 minutes; you can instead claim via OAuth login in the admin panel after startup) |
-| `DATA_DIR` | `./data` | Persistent data directory (always mounted at `/data` in Docker deployments) |
+| `PLEX_CLAIM` | Empty | `claim-xxxx` code for claiming on first start (valid for 4 minutes; or claim from the admin panel) |
+| `DATA_DIR` | `./data` (`/data` in the image) | Persistent data directory |
 | `ASS_SUBTITLE_MODE` | `sidecar` | ASS/SSA subtitle handling: `sidecar` (convert to external SRT without burn-in, recommended) / `burn` (server-side burn-in) |
-| `ENABLE_PLEX_TV` | `true` | Allow this service to contact `plex.tv` and Plex PubSub. See [Turning plex.tv off](#turning-plextv-off) |
 | `ENABLE_GDM` | `true` | Enable GDM LAN broadcast auto-discovery on UDP `32414` |
 | `ADMIN_TOKEN` | Empty | Admin panel token (if empty, a random one is generated and saved to `DATA_DIR/admin-token`) |
 | `LOG_LEVEL` | `info` | Log level: `debug` / `info` / `warn` / `error` |
@@ -159,8 +144,6 @@ docker compose up -d
 ## `.strm` files
 
 `.strm` files are not specifically supported. Such an item is handled like any other, using only what Jellyfin reports about it, and all streaming and transcoding goes through Jellyfin. If Jellyfin has no stream information or duration for it, playback may fail or start in the wrong mode.
-
-Versions which did support them kept a probe cache, `strm-probe.json`, in the data directory. It is deleted at start-up, as it may hold URLs with credentials in them. The `STRM_MODE`, `MAX_TRANSCODES` and `TRANSCODE_DIR` settings are no longer read.
 
 ---
 
@@ -188,52 +171,32 @@ Versions which did support them kept a probe cache, `strm-probe.json`, in the da
 
 ---
 
-## Sharing and the Jellyfin user
+## Access and the Jellyfin user
 
-Everyone who uses this server acts as **one Jellyfin user**: they see that user's libraries and share its watch history. Playback sessions are kept apart: someone you share with can list, stop or replace only their own, while the owner (and a LAN client which needs no token) sees them all. If `plex.tv` cannot say that a device on the access list is the owner's, it is treated like one you share with until it can.
+All Plex access acts as **one Jellyfin user**, `JELLYFIN_USERNAME`: everyone sees that user's libraries and shares its watch history. There is no distinction between the owner and people you share with: anyone let in can see and control every playback session.
 
-- **Recommended**: create a dedicated non-admin user in Jellyfin, give it access to only the libraries you want to serve, and set `JELLYFIN_USERNAME` (or `JELLYFIN_USER_ID`) to it. A warning is logged at start-up if the chosen user is an administrator.
-- **If neither is set**, the first Jellyfin administrator is used, and **only the Plex account that claimed the server is let in**. People you share the server with through Plex are refused. Each of your devices is checked with `plex.tv` the first time and then remembered, so it keeps working when `plex.tv` is unreachable. A remembered device is checked again about once a day, and forgotten only if `plex.tv` answers that its token is invalid or belongs to someone else; an outage, a server error or rate limiting changes nothing.
-- **If either is set**, people the Plex server is shared with can use it, as that Jellyfin user. When you stop sharing, their access ends at the next successful fetch of the access list: when Plex reports the change, and otherwise within 30 minutes. If the list cannot be fetched, the stored one stays in force.
-- A username or ID which matches no Jellyfin user is an error. Another user is never substituted; the service keeps running and tries again on later requests.
+- Create a dedicated non-admin user in Jellyfin and give it access to only the libraries you want to serve. A warning is logged if the chosen user is an administrator.
+- A name which matches no Jellyfin user is an error. Another user is never substituted; the service keeps running and tries again on later requests.
 
-> **Upgrading, if you already share the server**: without `JELLYFIN_USERNAME` or `JELLYFIN_USER_ID`, the people you share with stop having access. Set one of them, preferably to a dedicated non-admin user, and restart. Your own devices need `plex.tv` to be reachable the first time they connect after the upgrade.
+**Every request needs a Plex token**, on the LAN too, except `/identity`, CORS preflights and the stream URLs below. The tokens let in are the server's own, those on the server's plex.tv access list, and ones `plex.tv` says are the owner's. **Until the server is claimed nobody is let in.** If `plex.tv` cannot be reached, stored tokens keep working and new ones are refused. When you stop sharing, access ends at the next successful fetch of the access list: when Plex reports the change, and otherwise within 30 minutes.
 
-Until the server is claimed, anyone on the LAN is let in as the mapped user regardless of the above, but no internet address is. Once it is claimed, every request needs a token. LAN means loopback or a private IPv4 address. The `100.64.0.0/10` range is not included, as some ISPs put other customers in it, so Tailscale clients need a Plex token.
-
-So that websites cannot use this through a browser on your LAN, a request is let in without a stored token only if both of these hold:
-
-- it has no `Origin` header, or one naming the server itself or `https://app.plex.tv`;
-- its `Host` is an IP address, `localhost`, a name without a dot, a `*.plex.direct` name, or a name ending in `.local`, `.lan`, `.home`, `.internal`, `.home.arpa` or `.localhost`.
-
-If you reach an unclaimed server through any other host name (a public domain or a reverse proxy, say), Plex apps are refused: claim it from the admin panel first. Requests carrying a stored token are not affected.
-
-The notification stream an app keeps open (`/:/eventsource/notifications`) is ended within about 20 seconds of its token being revoked, or of the server being claimed if it was opened without one.
+The notification stream an app keeps open (`/:/eventsource/notifications`) is ended within about 20 seconds of its token being revoked.
 
 ---
 
 ## Web admin panel
 
-The panel listens on `http://<host IP>:32401` by default. It is served only on `ADMIN_PORT`, never on the Plex port.
+The panel listens on `http://<host IP>:32401` by default. It is served only on `ADMIN_PORT`, never on the Plex port. It claims (with a Plex login) and unclaims the server, and shows the state of the Plex and Jellyfin sides, the mapped libraries and the current playback sessions. Settings are changed through the environment only.
 
-**The admin API always requires a token.** Set `ADMIN_TOKEN`, or leave it empty to have a random one generated in `DATA_DIR/admin-token` (readable by its owner only) and reused on later starts. To replace a generated token, delete that file and restart. Scripts send it as `Authorization: Bearer <token>` or `X-Admin-Token: <token>`; `POST` requests must also send `Content-Type: application/json`, and cross-origin requests are refused. Wrong tokens are limited to 10 at once and then one every 6 seconds for each client address; beyond that the address gets `429` whatever it sends. Clients behind one reverse proxy or Docker NAT share that allowance. If you use a reverse proxy, it must pass the original `Host` header through. The panel itself is plain HTTP, so do not expose it to the internet.
+**The admin API always requires a token.** Set `ADMIN_TOKEN`, or leave it empty to have a random one generated in `DATA_DIR/admin-token` and reused on later starts. To replace a generated token, delete that file and restart. Scripts send it as `Authorization: Bearer <token>` or `X-Admin-Token: <token>`; `POST` requests must also send `Content-Type: application/json`, and cross-origin requests are refused. Wrong tokens are limited to 10 at once and then one every 6 seconds for each client address; beyond that the address gets `429` whatever it sends. Clients behind one reverse proxy or Docker NAT share that allowance. If you use a reverse proxy, it must pass the original `Host` header through. The panel itself is plain HTTP, so do not expose it to the internet.
 
-**Transcode segment URLs work without a Plex token**, because some native players omit it on segment requests. Instead, each URL carries a random per-session token, and Jellyfin HLS URLs are also signed, so only the exact URLs handed out in a playlist can be fetched (`GET` and `HEAD` only). They stop working after 30 minutes of inactivity, after which playback has to be started again, and as soon as the Plex token they were issued to is revoked (a transcode already running is then left to expire when idle). URLs handed to a LAN client which needed no token stop working once the server is claimed. A response which is already being sent, such as a direct play download, is not cut off. Treat them as secrets.
+A claimed server cannot be claimed again. To move it to another Plex account, use **Unclaim server**, then claim it as before.
 
-**Server paths stay on the server.** The file name reported to Plex clients is a made-up one (`/media/<rating key>.<extension>`), so your directory layout and remote media URLs are not part of the metadata.
+**Stream URLs work without a Plex token**, because some native players omit it on segment requests. Instead, each URL carries a random per-session token, and Jellyfin HLS URLs are also signed, so only the exact URLs handed out in a playlist can be fetched (`GET` and `HEAD` only). They stop working after 30 minutes of inactivity, and as soon as the Plex token they were issued to is revoked. A response which is already being sent, such as a direct play download, is not cut off. Treat them as secrets.
 
-**Logs are redacted.** Known token parameters and headers, URL credentials, claim codes and session tokens are replaced with `REDACTED`, and URLs in direct play errors are cut down to scheme and host. The one exception is a newly generated admin token, which is logged once so that you can read it. Redaction cannot recognise every secret, so check a log before sharing it.
+**Server paths stay on the server.** The file name reported to Plex clients is a made-up one (`/media/<rating key>.<extension>`).
 
-Claiming through the Plex port (`POST /myplex/claim`) is refused for requests from other websites (any `Origin` other than the server's own or `https://app.plex.tv`; before the first claim, also any `Host` not listed under [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user)), and once claimed only the owner may call it.
-
-A claimed server cannot be claimed again. To move it to another Plex account, use **Unclaim server** in the panel, then claim it as before. Until it has been claimed again, devices on the LAN can use the server without a Plex token, just as before the first claim.
-
-It covers all day-to-day administration:
-
-- **Plex claim and connection status**: one-click OAuth PIN claim, manual `claim-` claim, unclaiming, republishing the LAN connection, manually requesting or refreshing the `*.plex.direct` certificate, and viewing the PubSub heartbeat and GDM status.
-- **Source server and library management**: view the Jellyfin server version and currently bound user, and refresh all Jellyfin library sections with one click.
-- **Playback and subtitle settings**: switch the global ASS subtitle mode on the fly (`sidecar` soft subtitles without burn-in / `burn` server-side burn-in).
-- **Active session status**: view connected clients and details of the library `sectionId` and type mappings.
+**Logs are redacted.** Known token parameters and headers, URL credentials, claim codes and session tokens are replaced with `REDACTED`. The one exception is a newly generated admin token, which is logged once so that you can read it. Redaction cannot recognise every secret, so check a log before sharing it.
 
 ---
 
@@ -249,31 +212,20 @@ A response which is being sent is never timed out, so long direct plays and paus
 
 ---
 
-## Turning plex.tv off
-
-With `ENABLE_PLEX_TV=false` this service makes no request to `plex.tv` or Plex PubSub. It does not control what Plex apps send to Plex themselves, and it does not remove what was already registered with your account.
-
-- **Tokens** are checked only against those stored here: the server's own, the owner devices verified earlier and, if `JELLYFIN_USERNAME` or `JELLYFIN_USER_ID` is set, the access list as last synced. New devices are refused. The stored access list no longer changes and owner devices are not checked again, so **someone you have since stopped sharing with, or a device you have since signed out, keeps access** until you unclaim the server or turn `plex.tv` back on.
-- **Claiming** (OAuth login, claim code, `PLEX_CLAIM` and `POST /myplex/claim`), republishing and certificate requests are unavailable. The panel disables these buttons and the API answers HTTP 409. **Unclaim server** still works.
-- **The stored `*.plex.direct` certificate** is still used, but is not renewed, so it eventually expires.
-- **A server which was never claimed** serves the LAN as before.
-
----
-
 ## What is sent to plex.tv
 
-This applies when `ENABLE_PLEX_TV` is `true` (the default). Nothing is sent on a schedule until the server is claimed. As with any connection, Plex also sees your public IP address.
+Nothing is sent until the server is claimed. As with any connection, Plex also sees your public IP address.
 
 **Every HTTPS API request** carries identifying headers: product (`Plex Media Server`), the emulated server version, the machine identifier, the server name, `Linux` as device and platform, and the CPU architecture. Login requests made by the panel instead send `Jellyfin2Plex` `1.0.0`, a separate random client identifier, the server name followed by `Setup`, `Web`, and the operating system. The PubSub stream sends only the product and machine identifier headers.
 
 | What | Data | When |
 | --- | --- | --- |
-| Claiming | The claim code, then the new server token to look up the owner's account. With OAuth login, a PIN is created and checked, and your account token is used to fetch a claim code | When you claim. The PIN is checked every 2 seconds for up to 5 minutes |
-| Publishing | Server token, machine identifier, LAN addresses and port, server name, version, and each library's number, name, type and UUID | On claiming, at start-up, every 30 minutes, after a new certificate, and on **Republish connection** |
-| Access list | Server token and machine identifier, to fetch the tokens allowed to use the server | On claiming, at start-up, every 30 minutes, when PubSub reports a sharing or Plex Home change and, if sharing is enabled, when an unknown token arrives (at most every 15 seconds). Never more than one request at a time |
-| Token checks | **The token presented by a client**, sent to `servers.plex.tv` to ask whose it is. This includes invalid tokens sent by anyone who can reach the server | When a claimed server receives a token it has not stored, of at most 4096 characters. A refusal is remembered for 60 seconds (5 if `plex.tv` could not answer). `POST /myplex/claim` asks again for a token which is not a stored owner token. Lookups are limited to 10 at once and then one every 3 seconds for each client address, and 60 at once and then one a second in total; beyond that a token is refused without being remembered, so a later attempt can succeed. Clients behind one proxy or NAT share an address. If sharing is enabled, each token on the access list is also asked about when it is first used after a start and then about once a day (after 5 minutes if there was no answer), to tell the owner's devices from other people's |
+| Claiming | The claim code, then the new server token to look up the owner's account. With a PIN login, a PIN is created and checked, and your account token is used to fetch a claim code | When you claim. The PIN is checked every 2 seconds for up to 5 minutes |
+| Publishing | Server token, machine identifier, LAN addresses and port, server name, version, and each library's number, name, type and UUID | On claiming, at start-up, every 30 minutes, and after a new certificate |
+| Access list | Server token and machine identifier, to fetch the tokens allowed to use the server | On claiming, at start-up, every 30 minutes, when PubSub reports a sharing or Plex Home change and, when an unknown token arrives (at most every 15 seconds). Never more than one request at a time |
+| Token checks | **The token presented by a client**, sent to `servers.plex.tv` to ask whose it is. This includes invalid tokens sent by anyone who can reach the server | When a claimed server receives a token it has not stored, of at most 4096 characters. A refusal is remembered for 60 seconds (5 if `plex.tv` could not answer). Lookups are limited to 10 at once and then one every 3 seconds for each client address, and 60 at once and then one a second in total; beyond that a token is refused without being remembered, so a later attempt can succeed. Clients behind one proxy or NAT share an address. |
 | Owner device re-checks | **Each stored owner device token**, sent to `servers.plex.tv` to ask whether it is still the owner's | At start-up and every 30 minutes, for tokens not confirmed in the last 24 hours: one at a time, at most 5 each time, stopping at the first which gets no answer |
-| Certificate | Server token, machine identifier and a signing request for `*.<hash>.plex.direct` containing the public key. **The private key never leaves the server** | On claiming, then when the certificate is missing or has under 30 days left (checked at start-up and every 30 minutes, at most one attempt a day), and whenever the panel or Plex asks for one. The result is polled every 3 seconds for up to 90 seconds |
+| Certificate | Server token, machine identifier and a signing request for `*.<hash>.plex.direct` containing the public key. **The private key never leaves the server** | On claiming, then when the certificate is missing or has under 30 days left (checked at start-up and every 30 minutes, at most one attempt a day). The result is polled every 3 seconds for up to 90 seconds |
 | PubSub connection | Server token, to fetch the list of PubSub hosts; then a connection to one of them with the owner's account number, the machine identifier and the server token | Kept open while claimed; reconnects after between 5 seconds and 5 minutes |
 
 ---
@@ -281,44 +233,41 @@ This applies when `ENABLE_PLEX_TV` is `true` (the default). Nothing is sent on a
 ## Project layout and local development
 
 ```text
-src/
-├── admin/          # Embedded web admin panel and status/action API
-├── jellyfin/       # Jellyfin API wrapper, library sync and mixed-library splitting
-├── net/            # Single-port HTTP/HTTPS server
-├── plex/
-│   ├── playback/   # Playback decision engine, ISO-BMFF demuxed DASH
-│   └── routes/     # Plex routes (libraries, metadata, Hubs/search, PlayQueue, progress sync, playback and subtitles)
-├── plextv/         # plex.tv account claiming, CSR/TLS certificate requests, PubSub heartbeat, GDM LAN discovery
-├── config.ts       # Loading and parsing of environment variables and .env
-└── store.ts        # Persistent storage in /data (state, ID mappings, track selection memory, virtual libraries)
-tests/              # Unit tests using Node's built-in test runner
-e2e/                # End-to-end test against a real Jellyfin server, run in Docker
+cmd/jellyfin2plex/   # Start-up and the healthcheck command
+internal/
+├── admin/           # Admin page and its API
+├── auth/            # Which Plex tokens are let in
+├── config/          # Settings from the environment
+├── jellyfin/        # Jellyfin API client
+├── library/         # Libraries, metadata, images, hubs, search and play queues
+├── logx/            # Redacting logger
+├── playback/        # Playback decisions and sessions, DASH and HLS, subtitles and watch state
+├── plexapi/         # Plex routes and responses
+├── plextv/          # plex.tv claiming, certificates, publishing, PubSub and GDM discovery
+├── server/          # HTTP and HTTPS on one port, with limits
+└── store/           # The state file
+e2e/                 # End-to-end test against a real Jellyfin server
 ```
 
-### Local development and testing
+### Development and testing
 
-Requires **Node.js >= 22.0.0**:
-
-```bash
-npm install
-npm run build
-npm test
-```
-
-Start the development or production server:
+Only Docker is needed. `dev.sh` runs the Go tools in a container:
 
 ```bash
-npm run dev   # Runs TypeScript natively with Node 22
-npm start     # Runs the compiled output, dist/src/index.js
+./dev.sh test                 # go vet, then all tests with the race detector
+./dev.sh test -count=1 -run TestKey ./internal/playback
+./dev.sh test -run '^$' -fuzz FuzzSplit -fuzztime 60s ./internal/playback
+./dev.sh vet
+./dev.sh build
 ```
 
 #### End-to-end test
 
-`./e2e/run.sh` needs only Docker. It generates a few short videos, sets up a real Jellyfin server with them, starts the image built from this checkout and drives it with a scripted client which identifies itself as the PS5, web and Android apps. It covers browsing and search, direct play, DASH and HLS conversion (decoded with ffmpeg), seeking, subtitles and watch state. It does not use `plex.tv`, so claiming, certificates and sharing are not covered, and it is no substitute for trying a real Plex app.
+`./e2e/run.sh` generates a few short videos, sets up a real Jellyfin server with them, starts the image built from this checkout and drives it with a scripted client which identifies itself as the PS5, web and Android apps. It covers claiming, access and sharing against a fake `plex.tv`, the admin page's files and token check, browsing and search, direct play, DASH and HLS conversion (decoded with ffmpeg), seeking, subtitles and watch state. The test client is written in Node.js and runs only in its own container. The test never contacts the real `plex.tv`, and it is no substitute for trying a real Plex app.
 
 Set `JELLYFIN_IMAGE` to try another Jellyfin version (`JELLYFIN_IMAGE=jellyfin/jellyfin:10.11.11 ./e2e/run.sh`), or `KEEP=1` to leave the containers running afterwards.
 
-Every push to `main` and every pull request triggers GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), which runs `npm test`, builds the Docker image and runs the end-to-end test against Jellyfin 10.11 and 12.4.
+Every push to `main` and every pull request runs CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): the Go tests, the image build for both architectures and the end-to-end test against Jellyfin 10.11 and 12.4.
 
 ---
 

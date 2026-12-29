@@ -1,2 +1,2 @@
-# The container cannot run a script with CRLF line endings.
+# A script with CRLF line endings does not run.
 *.sh text eol=lf
