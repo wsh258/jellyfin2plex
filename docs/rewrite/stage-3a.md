@@ -16,4 +16,10 @@
 
 ## Hand over
 
-_Not started._
+- `lib` (`library.New`) is made in `main`; add routes in `Register`. `plexapi.Options.Sections` now returns an error too.
+- 3b: `Map(item, section, optionsFor(r))`, `mapAll`, `mapEach`, `list`, `MediaList`, `Hub`; `Refresh`, `sectionFor`, `latest`.
+  `/hubs/metadata/{id}/related` is done. Add search to `jellyfin.Client` (`Query.SearchTerm` only searches one parent).
+- 4: `library.ClassifyClient`, `StreamID`, `ParseStreamID`, `Normalize*`, `IsImageSubtitle`, `TicksToMs`. `Stream` and
+  `Part` still need the decision fields. Call `jellyfin.CanAccess` before using the key on a client's ID.
+- 4c: add the write calls to `jellyfin.Client`, then `Invalidate("/Users/", "/Shows/NextUp")`. Port the scrobble,
+  timeline, stream and part cases of the TypeScript "client-supplied item IDs" test.

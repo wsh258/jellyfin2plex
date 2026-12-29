@@ -229,8 +229,8 @@ func TestPathsAreNormalisedWithoutRedirects(t *testing.T) {
 
 func TestServerRoutes(t *testing.T) {
 	a := newAPI(t, Options{
-		Sections: func(context.Context) []store.Section {
-			return []store.Section{{SectionSpec: store.SectionSpec{Type: store.Show, Title: "Shows"}, ID: 2, UUID: "u"}}
+		Sections: func(context.Context) ([]store.Section, error) {
+			return []store.Section{{SectionSpec: store.SectionSpec{Type: store.Show, Title: "Shows"}, ID: 2, UUID: "u"}}, nil
 		},
 		Transcodes: func() int { return 3 },
 	})

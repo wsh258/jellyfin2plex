@@ -142,7 +142,11 @@ func sectionPivots(section store.Section) []pivot {
 func (a *API) providers(w http.ResponseWriter, r *Request) error {
 	now := time.Now().Unix()
 	directories := []providerDirectory{{HubKey: "/hubs", Title: "Home"}}
-	for _, section := range a.Sections(r.Context()) {
+	sections, err := a.Sections(r.Context())
+	if err != nil {
+		return err
+	}
+	for _, section := range sections {
 		id := strconv.Itoa(section.ID)
 		agent, scanner := "tv.plex.agents.movie", "Plex Movie"
 		if section.Type == store.Show {

@@ -41,7 +41,7 @@ type Options struct {
 	Auth   Authenticator // nil is RefuseAll
 
 	// Sections are the library sections to offer; nil is those stored.
-	Sections func(context.Context) []store.Section
+	Sections func(context.Context) ([]store.Section, error)
 	// Transcodes counts the playback sessions which are not direct play; nil is none.
 	Transcodes func() int
 	// EventKeepalive is how often an event stream is written to and its access looked at; 0 is 20s.
@@ -70,7 +70,7 @@ func New(o Options) *API {
 		o.Auth = RefuseAll{}
 	}
 	if o.Sections == nil {
-		o.Sections = func(context.Context) []store.Section { return o.Store.Sections() }
+		o.Sections = func(context.Context) ([]store.Section, error) { return o.Store.Sections(), nil }
 	}
 	if o.Transcodes == nil {
 		o.Transcodes = func() int { return 0 }
