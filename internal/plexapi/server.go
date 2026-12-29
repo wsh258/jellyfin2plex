@@ -190,7 +190,8 @@ func (a *API) providers(w http.ResponseWriter, r *Request) error {
 				{Flavor: "universal", Key: "/playlists", Type: "playlist"},
 				{Flavor: "universal", Key: "/playQueues", Type: "playqueue"},
 				{Key: "/library/collections", Type: "collection"},
-				{ScrobbleKey: "/:/scrobble", Type: "watched", UnscrobbleKey: "/:/unscrobble"},
+				// Plex Web reports no progress unless told where to send it.
+				{Key: "/:/timeline", ScrobbleKey: "/:/scrobble", Type: "timeline", UnscrobbleKey: "/:/unscrobble"},
 			},
 		}},
 	})
