@@ -20,7 +20,7 @@
   stranger, shared user, revoked token).
 
 - `run.sh` also needs test file selection (`auth.test.mjs` alone), the fake started, and a build argument
-  for `-tags e2e`. Keep the `NEW CERTIFICATE REQUEST` label on the CSR.
+  for `-tags e2e` (`Dockerfile.go` takes `GO_TAGS`). Keep the `NEW CERTIFICATE REQUEST` label on the CSR.
 
 **Done when:** `./dev.sh test` passes and `auth.test.mjs` passes through `./e2e/run.sh` against the Go image.
 
