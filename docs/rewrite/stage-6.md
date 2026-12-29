@@ -11,6 +11,9 @@ no inline script. Port 0 disables it.
 
 Redact errors from `Claim` and `StartPINLogin` before showing them (R2).
 
+The ASS mode comes only from `ASS_SUBTITLE_MODE`: there is no stored or page setting (PLAN.md), whatever
+an earlier hand over says.
+
 **Done when:** `./dev.sh test` passes.
 
 ## Hand over

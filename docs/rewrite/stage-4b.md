@@ -4,7 +4,7 @@
 `src/plex/routes/playback.ts` lines 200-227, 417-467, 786-1265. Tests: `tests/core.test.ts`
 lines 313-328, 537-635, 1268-1399, 2491-2510; `tests/security.test.ts` lines 366-386.
 
-**Write:** `internal/playback/`.
+**Write:** `internal/playback/`, `internal/jellyfin/`.
 
 **Do**
 - HLS playlist rewrite with signed URLs and the allow-list of asset paths.

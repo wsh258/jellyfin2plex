@@ -6,6 +6,9 @@ lines 389-536, 795-932; `tests/security.test.ts` lines 179-259, 495-508.
 
 **Write:** `internal/playback/`, `internal/jellyfin/`.
 
+Also read `src/plex/routes/playback.ts` lines 758-780 and port the subtitle warm-up and stored subtitle
+profile format that 4a left out. PUT/POST on parts (404 since 4a) is track selection.
+
 **Do**
 - Subtitle format negotiation, cleaning (linear time, fuzzed) and size limit.
 - Timeline, progress, scrobble, unscrobble, track selection. Keep the direct resume-position write:
