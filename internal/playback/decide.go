@@ -284,7 +284,7 @@ func (p *Playback) decision(w http.ResponseWriter, r *plexapi.Request) error {
 	choice := Choice{
 		ClientID: r.ClientID, RatingKey: found.ratingKey, ItemID: found.item.ID,
 		MediaSourceID: cmp.Or(found.source.ID, found.item.ID), Decision: d,
-		AudioRelativeIndex: t.audioRelativeIndex,
+		AudioRelativeIndex: t.audioRelativeIndex, SubtitleProfileFormat: profileSubtitleFormat(r.ProfileExtra),
 	}
 	if t.audio != nil {
 		choice.AudioStreamIndex = new(t.audio.Index)
@@ -315,6 +315,18 @@ func (p *Playback) decision(w http.ResponseWriter, r *plexapi.Request) error {
 		"client", r.Product+"/"+r.Platform+"/"+r.ProfileName, "protocol", protocol, "kind", d.Kind,
 		"videoDecision", d.VideoDecision, "audioDecision", d.AudioDecision, "reasons", d.Reasons,
 		"durationMs", library.TicksToMs(cmp.Or(found.source.RunTimeTicks, found.item.RunTimeTicks)))
+
+	// A text track inside the film, which will be asked for beside it.
+	if s := t.subtitle; d.Kind == Transcode && !d.BurnSubtitles && s != nil && !s.IsExternal {
+		if codec := library.NormalizeSubtitleCodec(s.Codec); !library.IsImageSubtitle(codec) {
+			fallback := srt
+			if client == library.Web || client == library.Native && codec == ass {
+				fallback = ass
+			}
+			p.warmSubtitle(found.item.ID, choice.MediaSourceID, s.Index,
+				cmp.Or(choice.SubtitleProfileFormat, fallback))
+		}
+	}
 
 	return plexapi.Send(w, r.Request, body)
 }

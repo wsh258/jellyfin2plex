@@ -18,4 +18,8 @@ profile format that 4a left out. PUT/POST on parts (404 since 4a) is track selec
 
 ## Hand over
 
-_Not started._
+- `internal/playback`: `subtitles.go` (negotiation, cleaning, both routes, warm-up), `state.go` (timeline,
+  scrobble, track selection), `report.go`. `internal/jellyfin/state.go` holds the new calls.
+- Unlike the TypeScript, timeline reports are sent in order for each session by a bounded background sender
+  which keeps only the latest waiting position; warm-ups are limited to 4 at once. No wiring changed.
+- `FuzzCleanSubtitle` was run for 45 s with `go test` in Docker directly (`dev.sh` cannot take `-fuzz`).

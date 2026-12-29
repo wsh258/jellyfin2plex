@@ -33,10 +33,10 @@ func directContentType(upstream, fallback string) string {
 
 var containerTypes = map[string]string{"mp4": "video/mp4", "mkv": "video/x-matroska", "webm": "video/webm"}
 
-// part serves a file as it is.
+// part serves a file as it is; PUT and POST choose its tracks.
 func (p *Playback) part(w http.ResponseWriter, r *plexapi.Request) error {
 	if r.Method == http.MethodPut || r.Method == http.MethodPost {
-		return fail(w, http.StatusNotFound, "Not Found") // track selection is not yet handled
+		return p.selectTracks(w, r)
 	}
 	partID := r.Match[1]
 	id, ok := p.Store.JellyfinID(partID)

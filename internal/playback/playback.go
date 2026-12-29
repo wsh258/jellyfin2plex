@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"context"
 	"crypto/rand"
 	"log/slog"
 	"net/http"
@@ -32,17 +33,28 @@ type Playback struct {
 
 	signingKey [32]byte // of the URLs in playlists
 	segments   *segmentCache
+	reports    *reporter
+	warming    chan struct{}   // one for each subtitle being asked for ahead of time
+	ctx        context.Context // ends when closed
+	cancel     context.CancelFunc
 }
 
 // New returns a Playback, which is to be closed.
 func New(o Options) *Playback {
 	p := &Playback{Options: o, Sessions: NewSessions(o.Watch), segments: newSegmentCache(segmentCacheBytes)}
 	rand.Read(p.signingKey[:])
+	p.reports = newReporter(o.Jellyfin, o.Log)
+	p.warming = make(chan struct{}, maxWarming)
+	p.ctx, p.cancel = context.WithCancel(context.Background())
 	return p
 }
 
-// Close ends every session.
-func (p *Playback) Close() { p.Sessions.Close() }
+// Close ends every session, and sends the watch state which is waiting.
+func (p *Playback) Close() {
+	p.cancel()
+	p.reports.close()
+	p.Sessions.Close()
+}
 
 // Transcodes counts the sessions which are not direct play.
 func (p *Playback) Transcodes() int {
@@ -66,6 +78,10 @@ func (p *Playback) Register(api *plexapi.API) {
 	api.Handle(universal+`start\.mpd`, p.startDASH)
 	api.HandlePublic(universal+`session/([^/]+)/(.+)`, p.asset, http.MethodGet, http.MethodHead)
 	api.Handle(`/status/sessions`, p.status)
+	api.Handle(`/:/(?:timeline|progress)`, p.timeline)
+	api.Handle(`/:/(un)?scrobble`, p.scrobble)
+	api.Handle(`/library/streams/([0-9]+)`, p.streamSubtitle)
+	api.Handle(`/(?:video|music|audio|subtitles)/:/transcode/universal/(?:subtitles|start)`, p.transcodeSubtitles)
 	api.Handle(`/library/parts/([0-9]+)(?:/[0-9]+(?:/[^/]*)?|/[^/]*)?`, p.part)
 }
 

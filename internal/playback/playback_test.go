@@ -52,6 +52,11 @@ type fixture struct {
 	mu       sync.Mutex
 	upstream []string // what was asked of the HLS streams
 	stopped  []string // the play sessions whose encoding was ended
+
+	writes        []string // the changes made to watch state
+	subtitles     []string // the subtitle tracks asked for
+	subtitleBytes atomic.Int64
+	chunked       atomic.Bool // subtitles are sent without a length
 }
 
 func (f *fixture) watch(token string) func() bool {
@@ -91,6 +96,33 @@ func (f *fixture) hls(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// subtitle answers for track 2: with a short text, or with as many bytes as have been set.
+func (f *fixture) subtitle(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.subtitles = append(f.subtitles, r.URL.RequestURI())
+	f.mu.Unlock()
+	if !strings.Contains(r.URL.Path, "/Subtitles/2/") {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	size := f.subtitleBytes.Load()
+	if size == 0 {
+		io.WriteString(w, "\uFEFFWEBVTT\r\n\r\n{\\an8}Hi\r\n")
+		return
+	}
+	if !f.chunked.Load() {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	}
+	chunk := []byte(strings.Repeat("a", 64<<10))
+	for size > 0 {
+		n, err := w.Write(chunk[:min(size, int64(len(chunk)))])
+		if err != nil {
+			return
+		}
+		size -= int64(n)
+	}
+}
+
 // newFixture serves playback over a Jellyfin with an MP4 and an MKV film.
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
@@ -112,6 +144,18 @@ func newFixture(t *testing.T) *fixture {
 		}
 		if strings.HasPrefix(r.URL.Path, "/videos/") {
 			f.hls(w, r)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/Subtitles/") {
+			f.subtitle(w, r)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			body, _ := io.ReadAll(r.Body)
+			f.mu.Lock()
+			f.writes = append(f.writes, r.Method+" "+r.URL.RequestURI()+" "+string(body))
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		id := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]

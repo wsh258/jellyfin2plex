@@ -27,6 +27,8 @@ const (
 	maxSegment  = 128 << 20
 )
 
+var errTooLarge = errors.New("response too large")
+
 // encoding is the transcoding Jellyfin does for a session, and what it was asked for.
 type encoding struct {
 	jf                      *jellyfin.Client
@@ -97,10 +99,10 @@ func read(res *http.Response, limit int64) ([]byte, error) {
 		data, err = io.ReadAll(io.LimitReader(res.Body, limit+1))
 		data = bytes.Clone(data) // ReadAll leaves room to spare, which the cache would not count
 	} else {
-		err = errors.New("response too large")
+		err = errTooLarge
 	}
 	if err == nil && int64(len(data)) > limit {
-		err = errors.New("response too large")
+		err = errTooLarge
 	}
 	return data, err
 }

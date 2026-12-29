@@ -64,7 +64,7 @@ and the last lines of logs only.
 | 3b Hubs, search, queues | [stage-3b](stage-3b.md) | Sonnet, medium | done |
 | 4a Decisions and direct play | [stage-4a](stage-4a.md) | Sonnet, high | done |
 | 4b HLS and DASH | [stage-4b](stage-4b.md) | Sonnet, high | done |
-| 4c Subtitles and watch state | [stage-4c](stage-4c.md) | Sonnet, high | todo |
+| 4c Subtitles and watch state | [stage-4c](stage-4c.md) | Sonnet, high | done |
 | R4 Review of stage 4 | [review](review.md) | Opus | todo |
 | 5 Presence and discovery | [stage-5](stage-5.md) | Sonnet, medium | todo |
 | 6 Admin page | [stage-6](stage-6.md) | Sonnet, medium | todo |

@@ -38,6 +38,7 @@ type Choice struct {
 	Decision                                   Decision
 	AudioStreamIndex, SubtitleStreamIndex      *int
 	AudioRelativeIndex                         int
+	SubtitleProfileFormat                      string // the client's profile asked for; "" if none
 }
 
 // Activity is what a session is playing, as listed to clients.
