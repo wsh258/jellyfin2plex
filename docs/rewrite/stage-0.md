@@ -19,4 +19,9 @@
 
 ## Hand over
 
-_Not started._
+- Tag `typescript-final` is local. `run.sh`: `PROXY_DOCKERFILE`, `TESTS`, `STATS=1`, `KEEP=1`; readiness needs no shell.
+- `run.sh` still runs only `playback.test.mjs`, unclaimed, with no fake and no build arguments: 2b adds these.
+- Fake: `e2e/fakeplextv.mjs`, port `PORT` (80), one base URL for both hosts. `TOKENS` and `CLAIM_TOKEN` are exported.
+- Test routes: `/test/ca.pem`, `/test/requests`, `POST /test/share?shared=0|1`. PINs approve on first poll.
+- The CSR is labelled `NEW CERTIFICATE REQUEST` (as PMS does); keep that in Go.
+- Pubsub list returns only a host name; stage 5 must work out how to reach the fake (port, no TLS).

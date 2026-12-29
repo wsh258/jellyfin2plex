@@ -54,7 +54,7 @@ and the last lines of logs only.
 
 | Stage | Brief | Model, effort | Status |
 |---|---|---|---|
-| 0 Freeze and harness | [stage-0](stage-0.md) | Sonnet, medium | todo |
+| 0 Freeze and harness | [stage-0](stage-0.md) | Sonnet, medium | done |
 | 1 Skeleton | [stage-1](stage-1.md) | Sonnet, medium | todo |
 | 2a Server and responses | [stage-2a](stage-2a.md) | Sonnet, high | todo |
 | 2b plex.tv and access | [stage-2b](stage-2b.md) | Sonnet, high | todo |
