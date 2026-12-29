@@ -5,6 +5,7 @@
 **Write:** anything outside `internal/` needed for the switch; small fixes inside it.
 
 **Do**
+- `dev.sh` passes extra arguments to `go vet` too, so `-fuzz` and `-count` fail: fix that first.
 - Run fuzz targets and `-race`; compare the test names in `tests/` with the Go tests and list real gaps.
 - Measure image size and memory as in `baseline.md`, and record both.
 - Delete `src/`, `tests/`, npm and TypeScript files and the old Dockerfile and entrypoint; rename
