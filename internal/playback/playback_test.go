@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,6 +45,50 @@ type fixture struct {
 
 	open  atomic.Int32 // upstream streams in progress
 	stall atomic.Int64 // how long a stream waits before answering; then it never ends
+
+	revoked sync.Map // Plex tokens which are withdrawn
+	onItem  atomic.Pointer[func()]
+
+	mu       sync.Mutex
+	upstream []string // what was asked of the HLS streams
+	stopped  []string // the play sessions whose encoding was ended
+}
+
+func (f *fixture) watch(token string) func() bool {
+	return func() bool { _, gone := f.revoked.Load(token); return !gone }
+}
+
+func (f *fixture) asked() (upstream, stopped []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.upstream), slices.Clone(f.stopped)
+}
+
+// hls answers as Jellyfin's HLS endpoints do, quoting the key in its URIs as Jellyfin does.
+func (f *fixture) hls(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.upstream = append(f.upstream, r.URL.RequestURI())
+	f.mu.Unlock()
+	const query = "MediaSourceId=src&runtimeTicks=0&ApiKey=SECRET"
+	_, ref, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/videos/"), "/")
+	switch ref {
+	case "master.m3u8":
+		io.WriteString(w, "#EXTM3U\n"+
+			`#EXT-X-MEDIA:TYPE=SUBTITLES,URI="src/Subtitles/2/subtitles.m3u8?api_key=SECRET"`+"\n"+
+			"#EXT-X-STREAM-INF:CODECS=\"avc1.424029,mp4a.40.2\"\nmain.m3u8?"+query+"\n"+
+			`#EXT-X-IMAGE-STREAM-INF:URI="Trickplay/320/tiles.m3u8?api_key=SECRET"`+"\n")
+	case "main.m3u8":
+		io.WriteString(w, "#EXTM3U\r\n#EXT-X-MAP:URI=\"hls1/main/-1.mp4?"+query+"\"\r\n#EXTINF:3.0,\r\n"+
+			"hls1/main/0.mp4?"+query+"\r\n#EXTINF:2.5,\r\nhls1/main/1.mp4?"+query+"\r\n")
+	case "src/Subtitles/2/subtitles.m3u8":
+		io.WriteString(w, "#EXTM3U\n#EXTINF:30,\nstream.vtt?api_key=SECRET\n")
+	case "hls1/main/-1.mp4":
+		w.Write(testInit())
+	case "hls1/main/0.mp4", "hls1/main/1.mp4":
+		w.Write(testSegment())
+	default:
+		io.WriteString(w, "media-bytes")
+	}
 }
 
 // newFixture serves playback over a Jellyfin with an MP4 and an MKV film.
@@ -52,8 +98,20 @@ func newFixture(t *testing.T) *fixture {
 	f.stall.Store(-1)
 	log := slog.New(slog.DiscardHandler)
 	jf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Emby-Token") != "SECRET" || strings.Contains(r.URL.RawQuery, "SECRET") {
+		// A stream's segments are asked for with the query of Jellyfin's own URIs, key and all.
+		if r.Header.Get("X-Emby-Token") != "SECRET" ||
+			!strings.HasPrefix(r.URL.Path, "/videos/") && strings.Contains(r.URL.RawQuery, "SECRET") {
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodDelete && r.URL.Path == "/Videos/ActiveEncodings" {
+			f.mu.Lock()
+			f.stopped = append(f.stopped, r.URL.Query().Get("PlaySessionId"))
+			f.mu.Unlock()
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/videos/") {
+			f.hls(w, r)
 			return
 		}
 		id := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
@@ -86,6 +144,9 @@ func newFixture(t *testing.T) *fixture {
 		case strings.HasSuffix(r.URL.Path, "/Ancestors"):
 			send([]object{})
 		case (id == mp4ID || id == mkvID) && strings.Contains(r.URL.Path, "/Items/"):
+			if hook := f.onItem.Load(); hook != nil {
+				(*hook)()
+			}
 			name, container := "Film", "mp4"
 			if id == mkvID {
 				name, container = "Other", "mkv"
@@ -110,7 +171,7 @@ func newFixture(t *testing.T) *fixture {
 	f.store = st
 	client := jellyfin.New(jf.URL, "SECRET", "family", log)
 	lib := library.New(client, st, log)
-	f.play = New(Options{Store: st, Jellyfin: client, Library: lib, Log: log, Watch: anyone{}.Watch,
+	f.play = New(Options{Store: st, Jellyfin: client, Library: lib, Log: log, Watch: f.watch,
 		ASSSidecar: func() bool { return true }})
 	t.Cleanup(f.play.Close)
 	api := plexapi.New(plexapi.Options{Config: config.Config{PlexPort: 32400}, Store: st, Log: log,
@@ -138,9 +199,8 @@ func (f *fixture) request(t *testing.T, method, path string, header ...string) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, h := range []string{"X-Plex-Token", "t", "X-Plex-Client-Identifier", "c"} {
-		header = append(header, h)
-	}
+	// Headers given come last, and so win.
+	header = append([]string{"X-Plex-Token", "t", "X-Plex-Client-Identifier", "c"}, header...)
 	for i := 0; i < len(header); i += 2 {
 		req.Header.Set(header[i], header[i+1])
 	}

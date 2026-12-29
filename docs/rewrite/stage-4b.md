@@ -16,4 +16,10 @@ lines 313-328, 537-635, 1268-1399, 2491-2510; `tests/security.test.ts` lines 366
 
 ## Hand over
 
-_Not started._
+- `internal/playback`: `stream.go` (start and asset routes; states `hlsStream`, `dashStream`), `fmp4.go`,
+  `manifest.go`, `playlist.go` (signed URLs), `cache.go` (64 MiB over all sessions).
+- A session holds one stream; asking for the same one again keeps the held one (`shared` in `session.go`).
+- Jellyfin's master and main playlists are fetched one after the other, unlike the TypeScript: asked at once,
+  12.4 can answer 500 on its first ever transcode.
+- `Activity.SessionID` is the client's own, unsanitised, so that `Key` finds the session; `/status/sessions`
+  sanitises it for transcodes. 4c: pass it to `Playing` as received.

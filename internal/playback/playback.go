@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"crypto/rand"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -28,11 +29,16 @@ type Options struct {
 type Playback struct {
 	Options
 	Sessions *Sessions
+
+	signingKey [32]byte // of the URLs in playlists
+	segments   *segmentCache
 }
 
 // New returns a Playback, which is to be closed.
 func New(o Options) *Playback {
-	return &Playback{Options: o, Sessions: NewSessions(o.Watch)}
+	p := &Playback{Options: o, Sessions: NewSessions(o.Watch), segments: newSegmentCache(segmentCacheBytes)}
+	rand.Read(p.signingKey[:])
+	return p
 }
 
 // Close ends every session.
@@ -56,6 +62,9 @@ func (p *Playback) Register(api *plexapi.API) {
 	api.Handle(universal+`decision`, p.decision)
 	api.Handle(universal+`ping`, p.ping)
 	api.Handle(universal+`stop`, p.stopSessions)
+	api.Handle(universal+`start\.m3u8`, p.startHLS)
+	api.Handle(universal+`start\.mpd`, p.startDASH)
+	api.HandlePublic(universal+`session/([^/]+)/(.+)`, p.asset, http.MethodGet, http.MethodHead)
 	api.Handle(`/status/sessions`, p.status)
 	api.Handle(`/library/parts/([0-9]+)(?:/[0-9]+(?:/[^/]*)?|/[^/]*)?`, p.part)
 }
@@ -132,11 +141,15 @@ func (p *Playback) status(w http.ResponseWriter, r *plexapi.Request) error {
 	list := p.Sessions.List()
 	body := sessionList{Size: len(list), Metadata: make([]sessionItem, len(list))}
 	for i, a := range list {
+		id := a.SessionID
+		if a.Mode != DirectPlay {
+			id = SanitizeID(id) // as it is in the URLs
+		}
 		body.Metadata[i] = sessionItem{
 			RatingKey: a.RatingKey, Key: "/library/metadata/" + a.RatingKey, Title: a.Title, Type: "movie",
-			ViewOffset: a.PositionMs, Duration: a.DurationMs, SessionKey: a.SessionID,
+			ViewOffset: a.PositionMs, Duration: a.DurationMs, SessionKey: id,
 			Player:  player{a.ClientID, a.Platform, a.Product, a.State},
-			Session: sessionInfo{ID: a.SessionID, Location: "lan"},
+			Session: sessionInfo{ID: id, Location: "lan"},
 		}
 	}
 	return plexapi.Send(w, r.Request, body)

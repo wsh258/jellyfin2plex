@@ -28,6 +28,10 @@ const (
 // waits for it.
 type State interface{ Close() }
 
+// shared is a State which can say that another stands for the same upstream stream. The one already held
+// is then kept, and the other dropped unclosed, as closing it would end the encoding of both.
+type shared interface{ sameStream(State) bool }
+
 // Choice is what was decided when a client asked how to play an item.
 type Choice struct {
 	ClientID, RatingKey, ItemID, MediaSourceID string
@@ -283,6 +287,10 @@ func (s *Sessions) Attach(assetToken string, state State) bool {
 	case x == nil:
 		out = releases{state}
 	case x.state != state:
+		if held, ok := x.state.(shared); ok && held.sameStream(state) {
+			x.used = time.Now()
+			break
+		}
 		if x.state != nil {
 			out = releases{x.state}
 		}
