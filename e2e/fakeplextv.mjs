@@ -1,10 +1,12 @@
-// A stand-in for plex.tv and servers.plex.tv, on one plain HTTP port. It has every endpoint of
-// src/plextv/client.ts except the PubSub connection itself. The paths of the two hosts do not collide.
+// A stand-in for plex.tv, servers.plex.tv and a pubsub server, on one plain HTTP port. It has every
+// endpoint of src/plextv/client.ts and the PubSub connection. The paths of the hosts do not collide.
 //
 // Run directly, it listens on PORT (80). Tests steer it through /test/...:
 //   GET  /test/ca.pem    the CA that signs certificate requests
 //   GET  /test/requests  what was published: { connections, registrations }
-//   POST /test/share?shared=0|1   takes the shared user off the access list, or puts them back
+//   GET  /test/subscribers      how many PubSub connections are open: { count }
+//   POST /test/share?shared=0|1   takes the shared user off the access list, or puts them back, and says so
+//                                 on every PubSub connection
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -78,6 +80,7 @@ export async function startFake({ port = 0, host } = {}) {
   const certificates = new Map();
   const published = { connections: [], registrations: [] };
   let shared = true;
+  const subscribers = new Set();
 
   async function handle(req, body) {
     const url = new URL(req.url, 'http://fake');
@@ -90,8 +93,10 @@ export async function startFake({ port = 0, host } = {}) {
 
     if (route === 'GET /test/ca.pem') return [200, 'application/x-pem-file', ca.pem];
     if (route === 'GET /test/requests') return json(published);
+    if (route === 'GET /test/subscribers') return json({ count: subscribers.size });
     if (route === 'POST /test/share') {
       shared = url.searchParams.get('shared') !== '0';
+      for (const res of subscribers) res.write('data: <Message command="notifySharingChange"/>\n\n');
       return [204];
     }
 
@@ -179,6 +184,15 @@ export async function startFake({ port = 0, host } = {}) {
         size += chunk.length;
         if (size > MAX_BODY) return void res.writeHead(413).end();
         chunks.push(chunk);
+      }
+      // The PubSub connection stays open. It takes its token in the query.
+      const url = new URL(req.url, 'http://fake');
+      if (req.method === 'GET' && /^\/sub\/eventsource\/\d+\/[^/]+$/.test(url.pathname)) {
+        if (url.searchParams.get('X-Plex-Token') !== TOKENS.server) return void res.writeHead(401).end();
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' }).write(': connected\n\n');
+        subscribers.add(res);
+        res.once('close', () => subscribers.delete(res));
+        return;
       }
       const [status, type, body] = await handle(req, Buffer.concat(chunks).toString('utf8'));
       res.writeHead(status, type ? { 'Content-Type': type } : {}).end(body);

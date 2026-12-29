@@ -63,6 +63,8 @@ var (
 type claimPeriod struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	present bool // presence has been started; guarded by Registrar.mu
 }
 
 // Registrar keeps the server's registration with plex.tv. It is safe for concurrent use.
@@ -92,6 +94,8 @@ type Registrar struct {
 	recheckFailed map[string]time.Time
 	certFlight    *certFlight
 	pin           *pinLogin
+	presence      Presence
+	pubsub        *http.Client // for the pubsub streams
 }
 
 // New returns a registrar which does nothing until asked or started.
@@ -118,6 +122,7 @@ func New(o Options) *Registrar {
 			deviceName: name + " Setup", device: "Web", platform: "Web", platformVersion: "linux",
 		}, o.Transport),
 	}
+	r.pubsub = newPubsubClient(o.Transport)
 	r.base, r.stop = context.WithCancel(context.Background())
 	r.period = r.newPeriod()
 	return r
@@ -125,7 +130,7 @@ func New(o Options) *Registrar {
 
 func (r *Registrar) newPeriod() *claimPeriod {
 	ctx, cancel := context.WithCancel(r.base)
-	return &claimPeriod{ctx, cancel}
+	return &claimPeriod{ctx: ctx, cancel: cancel}
 }
 
 // background runs a task which Close waits for. It reports false, without running it, after Close.
@@ -307,17 +312,19 @@ func (r *Registrar) Unclaim() {
 	})
 	clear(r.recheckFailed)
 	r.publishedURIs, r.lastPublishAt, r.lastPublishError = nil, time.Time{}, ""
+	r.presence = Presence{}
 	r.mu.Unlock()
 	r.options.Unclaimed()
 	r.log.Info("Server unclaimed")
 }
 
-// activate publishes a claimed server and fetches who may use it. The certificate is requested in the
+// activate publishes a claimed server, fetches who may use it and shows it as online. The certificate is requested in the
 // background, so that a claim returns soon.
 func (r *Registrar) activate(e *claimPeriod, forceCertificate bool) {
 	r.publish(e.ctx)
 	r.SyncSharedTokens(e.ctx)
 	if e.ctx.Err() == nil {
+		r.startPresence(e)
 		r.background(func() { r.EnsureCertificate(forceCertificate) })
 	}
 }
@@ -574,6 +581,7 @@ type Status struct {
 	LastCSRError      string    `json:"lastCsrError,omitempty"`
 	SharedTokenCount  int       `json:"sharedTokenCount"`
 	PendingPIN        *PIN      `json:"pendingPin,omitempty"`
+	Presence          Presence  `json:"presence"`
 }
 
 // Status returns the state of the registration.
@@ -596,6 +604,7 @@ func (r *Registrar) Status() Status {
 		CertificateExpiry: state.Certificate.NotAfter,
 		LastCSRError:      state.Certificate.LastCSRError,
 		SharedTokenCount:  len(state.SharedTokens),
+		Presence:          r.presence,
 	}
 	if r.pin != nil {
 		status.PendingPIN = new(r.pin.PIN)

@@ -13,3 +13,9 @@ func endpoints() (plexTV, servers string) {
 	url := cmp.Or(os.Getenv("E2E_PLEX_TV_URL"), "http://plextv.invalid")
 	return url, url
 }
+
+// pubsubURL is the fake too, which serves plain HTTP on its own port: the list names only a host.
+func pubsubURL(string) string {
+	plexTV, _ := endpoints()
+	return plexTV
+}

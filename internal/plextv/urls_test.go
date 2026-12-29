@@ -14,6 +14,9 @@ func TestNormalBuildCannotRedirectPlexTV(t *testing.T) {
 	if plexTV, servers := endpoints(); plexTV != "https://plex.tv" || servers != "https://servers.plex.tv" {
 		t.Error(plexTV, servers)
 	}
+	if got := pubsubURL("a.plex.bz"); got != "https://a.plex.bz:443" {
+		t.Error(got)
+	}
 
 	// The files compiled without tags have nothing which reads an override.
 	pkg, err := build.Default.ImportDir(".", 0)

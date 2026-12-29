@@ -418,6 +418,26 @@ func decodeJSON(body []byte, into any) error {
 	return nil
 }
 
+var serverHost = regexp.MustCompile(`(?i)<Server\b[^>]*\bhost="([^"]+)"`)
+
+// pubsubServers are the hosts which announce changes to the server.
+func (c *client) pubsubServers(ctx context.Context, token string) ([]string, error) {
+	_, body, err := c.do(ctx, call{method: "GET", path: "/services/pubsub/servers", token: token, accept: acceptXML})
+	if err != nil {
+		return nil, err
+	}
+	var hosts []string
+	for _, m := range serverHost.FindAllStringSubmatch(string(body), -1) {
+		if host := strings.TrimSpace(m[1]); host != "" {
+			hosts = append(hosts, host)
+		}
+	}
+	if len(hosts) == 0 {
+		return nil, errors.New("plex.tv returned an empty pubsub server list")
+	}
+	return hosts, nil
+}
+
 type certificateSubject struct {
 	hash string
 	raw  []byte // the subject as DER, if plex.tv gave it

@@ -2,6 +2,7 @@
 package plextvtest
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -28,6 +29,8 @@ type Reply struct {
 	Status int // 0 is 200
 	Body   string
 	Err    error // fails the request instead
+	// Stream, if set, is the body instead. It is closed when the request is given up.
+	Stream *io.PipeReader
 }
 
 // Handler answers a request of one route. It may block: it is not stopped when the request is given up,
@@ -55,7 +58,8 @@ func New() *Fake {
 }
 
 // On replaces the answers of a route; nil restores the default. The routes are createPIN, checkPIN,
-// claimToken, exchange, user, publish, register, accessList, certSubject, certUpload and certDownload.
+// claimToken, exchange, user, publish, register, accessList, certSubject, certUpload, certDownload,
+// pubsubServers and pubsub, which by default stays open and says nothing.
 func (f *Fake) On(route string, h Handler) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -98,6 +102,8 @@ var routes = []struct {
 	{"certSubject", "GET", regexp.MustCompile(`/certificate/subject$`)},
 	{"certUpload", "PUT", regexp.MustCompile(`/certificate/csr$`)},
 	{"certDownload", "GET", regexp.MustCompile(`/certificate/download$`)},
+	{"pubsubServers", "GET", regexp.MustCompile(`^/services/pubsub/servers$`)},
+	{"pubsub", "GET", regexp.MustCompile(`^/sub/eventsource/[^/]+/[^/]+$`)},
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -127,8 +133,13 @@ func (f *Fake) RoundTrip(r *http.Request) (*http.Response, error) {
 	if reply.Status == 0 {
 		reply.Status = http.StatusOK
 	}
-	return &http.Response{StatusCode: reply.Status, Header: http.Header{}, Request: r,
-		Body: io.NopCloser(strings.NewReader(reply.Body))}, nil
+	res := &http.Response{StatusCode: reply.Status, Header: http.Header{}, Request: r,
+		Body: io.NopCloser(strings.NewReader(reply.Body))}
+	if stream := reply.Stream; stream != nil {
+		context.AfterFunc(r.Context(), func() { stream.CloseWithError(context.Cause(r.Context())) })
+		res.Body = stream
+	}
+	return res, nil
 }
 
 func (f *Fake) answer(route string, r *http.Request, body string) Reply {
@@ -169,6 +180,11 @@ func (f *Fake) answer(route string, r *http.Request, body string) Reply {
 			return Reply{Status: 202}
 		}
 		return Reply{Body: f.issued}
+	case "pubsubServers":
+		return Reply{Body: `<MediaContainer size="1"><Server host="pubsub.invalid"/></MediaContainer>`}
+	case "pubsub":
+		stream, _ := io.Pipe()
+		return Reply{Stream: stream}
 	}
 	return Reply{Status: 404}
 }

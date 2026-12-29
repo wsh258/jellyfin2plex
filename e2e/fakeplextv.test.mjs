@@ -77,6 +77,25 @@ test('there is a pubsub server to connect to', async () => {
   assert.match(res.text, /<Server\b[^>]*host="127\.0\.0\.1"/);
 });
 
+test('the pubsub connection announces sharing changes', async () => {
+  const path = `${fake.url}/sub/eventsource/1001/${DEVICE}?X-Plex-Token=`;
+  const refused = await fetch(`${path}${TOKENS.shared}`, { signal: AbortSignal.timeout(20_000) });
+  assert.equal(refused.status, 401);
+
+  const stream = await fetch(`${path}${TOKENS.server}`, { signal: AbortSignal.timeout(20_000) });
+  assert.equal(stream.status, 200);
+  assert.equal(JSON.parse((await call('GET', '/test/subscribers')).text).count, 1);
+  await call('POST', '/test/share?shared=1');
+  const reader = stream.body.getReader();
+  let text = '';
+  while (!text.includes('command="notifySharingChange"')) {
+    const { value, done } = await reader.read();
+    assert.ok(!done, text);
+    text += Buffer.from(value).toString('utf8');
+  }
+  await reader.cancel();
+});
+
 test('a certificate request is signed by the test CA', async () => {
   const base = `/api/v2/devices/${DEVICE}/certificate`;
   const subject = await call('GET', `${base}/subject`, TOKENS.server);

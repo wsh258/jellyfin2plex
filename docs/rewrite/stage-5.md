@@ -16,4 +16,8 @@ revocation and leaves the share off.
 
 ## Hand over
 
-_Not started._
+- `Registrar.Status().Presence` (connected, host, since, lastError, lastMessage) is for the admin page.
+- GDM is `plextv.StartGDM` in `main`, with `Active()`; 6 needs the variable kept in scope to show it.
+- Presence starts on activation and ends with the claim period. `plextvtest` has `pubsubServers` and `pubsub` routes.
+- The fake announces `/test/share` on its pubsub streams; `auth.test.mjs` revokes through that alone.
+- Not tested: GDM multicast on a real LAN (e2e sets `ENABLE_GDM=false`), and TLS to the real pubsub hosts.

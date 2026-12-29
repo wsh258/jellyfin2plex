@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -109,6 +110,15 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer, ready f
 	failed := make(chan error, 1)
 	go func() { failed <- srv.Serve(listener) }()
 	registrar.Start() // once srv can be given a certificate
+	if cfg.EnableGDM {
+		gdm, err := plextv.StartGDM(plextv.GDMOptions{Name: cfg.PlexServerName,
+			Port: cmp.Or(cfg.AdvertisePort, cfg.PlexPort), MachineIdentifier: state.MachineIdentifier, Log: log})
+		if err != nil {
+			log.Warn("GDM LAN discovery is unavailable", "err", err)
+		} else {
+			defer gdm.Close()
+		}
+	}
 	select {
 	case err = <-failed:
 	case <-ctx.Done():

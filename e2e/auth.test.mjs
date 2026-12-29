@@ -76,14 +76,12 @@ describe('access', () => {
     assert.equal(stream.status, 200);
     const ended = stream.text(); // resolves when the server ends the stream
 
+    await eventually('the proxy is connected to pubsub', async () =>
+      (await (await fetchOk(`${PLEXTV}/test/subscribers`)).json()).count > 0);
     assert.equal((await fetchOk(`${PLEXTV}/test/share?shared=0`, { method: 'POST' })).status, 204);
-    // Nothing announces the change yet. An unknown token makes the proxy read the access list again, at
-    // most every 15s.
-    let probe = 0;
-    await eventually('the shared token is refused', async () => {
-      await status(`probe-${++probe}`);
-      return (await status(TOKENS.shared)) === 401;
-    }, 45_000, 4000);
+    // No unknown token is sent here, which would also make the proxy read the list again: only the
+    // notification can.
+    await eventually('the shared token is refused', async () => (await status(TOKENS.shared)) === 401, 10_000);
     assert.match(await ended, /^event: ping/);
     assert.equal(await status(TOKENS.server), 200);
   });
