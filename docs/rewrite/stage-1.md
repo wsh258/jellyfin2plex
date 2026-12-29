@@ -19,4 +19,9 @@
 
 ## Hand over
 
-_Not started._
+- `./dev.sh vet|test|build` covers `./cmd/... ./internal/...`: Go reads `Dockerfile.go` as source, so never `./...`.
+- `config.Load(getenv)`; `LANIPs`, `IsPrivateIP` ported too. `logx.New`, `RedactText`, `Unredacted`; output is JSON.
+- `store.Open`; `State()`/`Update()` hold claim, certificate (PEM included) and tokens; `Account.Token` set = claimed.
+- Library data: `RatingKey`, `JellyfinID`, `SyncSections`, `TrackSelection`. `Close()` flushes.
+- `cmd/.../main.go`: `run()` has a temporary `/identity` handler and `flag` (0/1 in XML) for 2a to replace.
+- `healthcheck` uses plain HTTP on `PLEX_PORT`. `Dockerfile.go` takes build arg `GO_TAGS` (for 2b's `e2e`).

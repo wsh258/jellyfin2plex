@@ -30,6 +30,22 @@ jobs:
       - name: Run tests
         run: npm test
 
+  go:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Vet and test with the race detector
+        run: ./dev.sh test
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the Go image for amd64 and arm64
+        run: docker buildx build --file Dockerfile.go --platform linux/amd64,linux/arm64 .
+
   docker:
     runs-on: ubuntu-latest
 
