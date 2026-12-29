@@ -9,6 +9,8 @@
 token, constant-time compare, guess rate limit, Origin and content-type checks, security headers and
 no inline script. Port 0 disables it.
 
+Redact errors from `Claim` and `StartPINLogin` before showing them (R2).
+
 **Done when:** `./dev.sh test` passes.
 
 ## Hand over
