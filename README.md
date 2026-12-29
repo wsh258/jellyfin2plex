@@ -15,13 +15,13 @@ This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex
 
 - [Core features](#core-features)
 - [Quick start (Docker Compose)](#quick-start-docker-compose)
+- [Environment variables](#environment-variables)
 - [Playback and subtitle strategy](#playback-and-subtitle-strategy)
 - [PS5 connection and DNS troubleshooting](#ps5-connection-and-dns-troubleshooting)
 - [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user)
 - [Web admin panel](#web-admin-panel)
 - [Turning plex.tv off](#turning-plextv-off)
 - [What is sent to plex.tv](#what-is-sent-to-plextv)
-- [Environment variables](#environment-variables)
 - [Project layout and local development](#project-layout-and-local-development)
 - [License](#license)
 
@@ -102,6 +102,29 @@ docker compose up -d --build
    - **Claimed** (shows your Plex username)
    - **PubSub online** (shows `Connected`)
    - **plex.direct certificate** (shows `Ready (*.xxxx.plex.direct)`)
+
+---
+
+## Environment variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `JELLYFIN_URL` | **Required** | Jellyfin server address, e.g. `http://192.168.1.100:8096` |
+| `JELLYFIN_API_KEY` | **Required** | API key created in the Jellyfin dashboard |
+| `JELLYFIN_USER_ID` | First administrator, owner only | UUID of the Jellyfin user to map (playback history syncs to this user). See [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user) |
+| `JELLYFIN_USERNAME` | First administrator, owner only | Username of the Jellyfin user to map (used when `JELLYFIN_USER_ID` is not set). Required, or `JELLYFIN_USER_ID`, to share the server |
+| `PLEX_SERVER_NAME` | `Jellyfin2Plex` | Server name shown in Plex clients |
+| `PLEX_PORT` | `32400` | Plex protocol port (serves both HTTP and HTTPS) |
+| `ADMIN_PORT` | `32401` | Standalone admin panel HTTP port; set to `0` to disable the panel |
+| `ADVERTISE_IP` | Auto-detected | LAN IP reported to `plex.tv` (recommended for multiple network interfaces, Docker bridge mode or cross-subnet setups; comma-separated for several) |
+| `ADVERTISE_PORT` | Same as `PLEX_PORT` | Port reported to `plex.tv` |
+| `PLEX_CLAIM` | Empty | `claim-xxxx` code for automatic claiming on first start (valid for 4 minutes; you can instead claim via OAuth login in the admin panel after startup) |
+| `DATA_DIR` | `./data` | Persistent data directory (always mounted at `/data` in Docker deployments) |
+| `ASS_SUBTITLE_MODE` | `sidecar` | ASS/SSA subtitle handling: `sidecar` (convert to external SRT without burn-in, recommended) / `burn` (server-side burn-in) |
+| `ENABLE_PLEX_TV` | `true` | Allow this service to contact `plex.tv` and Plex PubSub. See [Turning plex.tv off](#turning-plextv-off) |
+| `ENABLE_GDM` | `true` | Enable GDM LAN broadcast auto-discovery on UDP `32414` |
+| `ADMIN_TOKEN` | Empty | Admin panel token (if empty, a random one is generated and saved to `DATA_DIR/admin-token`) |
+| `LOG_LEVEL` | `info` | Log level: `debug` / `info` / `warn` / `error` |
 
 ---
 
@@ -224,29 +247,6 @@ This applies when `ENABLE_PLEX_TV` is `true` (the default). Nothing is sent on a
 | Owner device re-checks | **Each stored owner device token**, sent to `servers.plex.tv` to ask whether it is still the owner's | At start-up and every 30 minutes, for tokens not confirmed in the last 24 hours: one at a time, at most 5 each time, stopping at the first which gets no answer |
 | Certificate | Server token, machine identifier and a signing request for `*.<hash>.plex.direct` containing the public key. **The private key never leaves the server** | On claiming, then when the certificate is missing or has under 30 days left (checked at start-up and every 30 minutes, at most one attempt a day), and whenever the panel or Plex asks for one. The result is polled every 3 seconds for up to 90 seconds |
 | PubSub connection | Server token, to fetch the list of PubSub hosts; then a connection to one of them with the owner's account number, the machine identifier and the server token | Kept open while claimed; reconnects after between 5 seconds and 5 minutes |
-
----
-
-## Environment variables
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `JELLYFIN_URL` | **Required** | Jellyfin server address, e.g. `http://192.168.1.100:8096` |
-| `JELLYFIN_API_KEY` | **Required** | API key created in the Jellyfin dashboard |
-| `JELLYFIN_USER_ID` | First administrator, owner only | UUID of the Jellyfin user to map (playback history syncs to this user). See [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user) |
-| `JELLYFIN_USERNAME` | First administrator, owner only | Username of the Jellyfin user to map (used when `JELLYFIN_USER_ID` is not set). Required, or `JELLYFIN_USER_ID`, to share the server |
-| `PLEX_SERVER_NAME` | `Jellyfin2Plex` | Server name shown in Plex clients |
-| `PLEX_PORT` | `32400` | Plex protocol port (serves both HTTP and HTTPS) |
-| `ADMIN_PORT` | `32401` | Standalone admin panel HTTP port; set to `0` to disable the panel |
-| `ADVERTISE_IP` | Auto-detected | LAN IP reported to `plex.tv` (recommended for multiple network interfaces, Docker bridge mode or cross-subnet setups; comma-separated for several) |
-| `ADVERTISE_PORT` | Same as `PLEX_PORT` | Port reported to `plex.tv` |
-| `PLEX_CLAIM` | Empty | `claim-xxxx` code for automatic claiming on first start (valid for 4 minutes; you can instead claim via OAuth login in the admin panel after startup) |
-| `DATA_DIR` | `./data` | Persistent data directory (always mounted at `/data` in Docker deployments) |
-| `ASS_SUBTITLE_MODE` | `sidecar` | ASS/SSA subtitle handling: `sidecar` (convert to external SRT without burn-in, recommended) / `burn` (server-side burn-in) |
-| `ENABLE_PLEX_TV` | `true` | Allow this service to contact `plex.tv` and Plex PubSub. See [Turning plex.tv off](#turning-plextv-off) |
-| `ENABLE_GDM` | `true` | Enable GDM LAN broadcast auto-discovery on UDP `32414` |
-| `ADMIN_TOKEN` | Empty | Admin panel token (if empty, a random one is generated and saved to `DATA_DIR/admin-token`) |
-| `LOG_LEVEL` | `info` | Log level: `debug` / `info` / `warn` / `error` |
 
 ---
 
