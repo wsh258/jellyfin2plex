@@ -12,7 +12,7 @@ lines 313-328, 537-635, 1268-1399, 2491-2510; `tests/security.test.ts` lines 366
 - Segment cache with a total byte limit across sessions; share in-flight fetches.
 - Revoking the access token stops its session URLs. Idle sessions stop Jellyfin's encoding.
 
-**Done when:** `./dev.sh test` passes and `TESTS='DASH|HLS' ./e2e/run.sh` passes.
+**Done when:** `./dev.sh test` passes and `PROXY_DOCKERFILE=Dockerfile.go TESTS='DASH|HLS' ./e2e/run.sh` passes.
 
 ## Hand over
 

@@ -7,7 +7,7 @@
 **Do:** home and section hubs, Continue Watching, both searches, play queues (bounded in number), empty
 playlists.
 
-**Done when:** `./dev.sh test` passes and `TESTS='library' ./e2e/run.sh` passes.
+**Done when:** `./dev.sh test` passes and `PROXY_DOCKERFILE=Dockerfile.go TESTS='library' ./e2e/run.sh` passes.
 
 ## Hand over
 

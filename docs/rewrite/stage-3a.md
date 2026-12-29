@@ -12,7 +12,7 @@
 - Mapper, sections (including mixed-library split), metadata, children, images. Fake file paths as now.
 - Give 2b's publisher the real sections.
 
-**Done when:** `./dev.sh test` passes and `TESTS='library' ./e2e/run.sh` passes except search.
+**Done when:** `./dev.sh test` passes and `PROXY_DOCKERFILE=Dockerfile.go TESTS='library' ./e2e/run.sh` passes except search.
 
 ## Hand over
 

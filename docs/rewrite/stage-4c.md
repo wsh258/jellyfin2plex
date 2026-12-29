@@ -11,7 +11,7 @@ lines 389-536, 795-932; `tests/security.test.ts` lines 179-259, 495-508.
 - Timeline, progress, scrobble, unscrobble, track selection. Keep the direct resume-position write:
   Jellyfin ignores playback reports made with an API key.
 
-**Done when:** `./dev.sh test` passes and the whole `./e2e/run.sh` passes against the Go image.
+**Done when:** `./dev.sh test` passes and the whole `PROXY_DOCKERFILE=Dockerfile.go ./e2e/run.sh` passes.
 
 ## Hand over
 

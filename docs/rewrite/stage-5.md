@@ -11,7 +11,8 @@
 - Add the pubsub connection to the fake, and an end-to-end check that removing a share revokes access.
   The pubsub host list gives only a hostname, so the `e2e` build needs an override to reach the plain-HTTP fake.
 
-**Done when:** `./dev.sh test` and `./e2e/run.sh` pass.
+**Done when:** `./dev.sh test` and `PROXY_DOCKERFILE=Dockerfile.go ./e2e/run.sh` pass. `auth.test.mjs` already covers share
+revocation and leaves the share off.
 
 ## Hand over
 

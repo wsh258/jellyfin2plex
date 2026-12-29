@@ -12,7 +12,7 @@ lines 236-312, 677-794, 2835-2871.
 - Port `decision.ts` rule for rule, with its tests as a table.
 - Decision endpoint, direct play (HEAD, Range, client disconnect), ping, stop, sessions list.
 
-**Done when:** `./dev.sh test` passes and `TESTS='direct play' ./e2e/run.sh` passes.
+**Done when:** `./dev.sh test` passes and `PROXY_DOCKERFILE=Dockerfile.go TESTS='direct play' ./e2e/run.sh` passes.
 
 ## Hand over
 
