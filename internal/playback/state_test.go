@@ -90,6 +90,32 @@ func TestTimelineSavesWatchState(t *testing.T) {
 	}
 }
 
+// A browser asks for the file without the session identifier which its timeline carries.
+func TestTimelineStopClearsTheStreamListing(t *testing.T) {
+	f := newFixture(t)
+	key := strconv.Itoa(f.store.RatingKey(mp4ID))
+	get := func(path string) {
+		t.Helper()
+		if res, body := f.request(t, "GET", path); res.StatusCode != 200 {
+			t.Fatal(res.StatusCode, body)
+		}
+	}
+	timeline := "/:/timeline?ratingKey=" + key + "&time=1000&X-Plex-Session-Identifier=tab&state="
+
+	get("/library/parts/" + key + "/0/file.mp4")
+	title := f.play.Sessions.List()[0].Title
+	get(timeline + "playing")
+	if list := f.play.Sessions.List(); len(list) != 1 || list[0].SessionID != "tab" || list[0].Title != title {
+		t.Error(list)
+	}
+	get("/library/parts/" + key + "/0/file.mp4") // a seek
+	get(timeline + "stopped")
+	if list := f.play.Sessions.List(); len(list) != 0 {
+		t.Error("still listed", list)
+	}
+	f.written()
+}
+
 func TestScrobble(t *testing.T) {
 	f := newFixture(t)
 	key := strconv.Itoa(f.store.RatingKey(mp4ID))

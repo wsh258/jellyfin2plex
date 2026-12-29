@@ -166,4 +166,9 @@ $('btnToken').addEventListener('click', saveToken);
 $('btnOauth').addEventListener('click', startPin);
 $('btnUnclaim').addEventListener('click', unclaim);
 
+// Sessions change as people play and stop. Not while a token is being asked for.
+setInterval(() => {
+  if (!document.hidden && $('tokenBox').hidden) loadStatus();
+}, 5000);
+
 loadStatus();

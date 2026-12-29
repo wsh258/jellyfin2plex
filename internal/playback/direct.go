@@ -110,7 +110,7 @@ func (p *Playback) part(w http.ResponseWriter, r *plexapi.Request) error {
 	p.Sessions.Playing(Activity{
 		SessionID: r.ClientID + ":" + partID, RatingKey: partID, ItemID: id, Title: item.Name,
 		ClientID: r.ClientID, Product: cmp.Or(r.Product, "Plex"), Platform: cmp.Or(r.Platform, "Unknown"),
-		State: "playing", Mode: DirectPlay,
+		State: "playing", Mode: DirectPlay, Provisional: true,
 		DurationMs: library.TicksToMs(cmp.Or(ticks, item.RunTimeTicks)),
 	})
 

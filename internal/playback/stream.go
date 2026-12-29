@@ -215,7 +215,7 @@ func (p *Playback) started(r *plexapi.Request, s starting, mode string, position
 	p.Sessions.Playing(Activity{
 		SessionID: s.id, RatingKey: s.ratingKey, ItemID: s.item.ID, Title: s.item.Name,
 		ClientID: r.ClientID, Product: cmp.Or(r.Product, "Plex"), Platform: cmp.Or(r.Platform, "Unknown"),
-		State: "playing", Mode: mode, PositionMs: positionMs, DurationMs: durationMs,
+		State: "playing", Mode: mode, PositionMs: positionMs, DurationMs: durationMs, Provisional: true,
 	})
 }
 

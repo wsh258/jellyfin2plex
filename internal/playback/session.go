@@ -48,6 +48,9 @@ type Activity struct {
 	State                               string // playing, paused or buffering
 	Mode                                string // DirectPlay, HLS or DASH
 	PositionMs, DurationMs              int64
+	// Provisional marks a listing made from a request for the stream, which may not carry the ID the
+	// client's timeline does.
+	Provisional bool
 }
 
 // Asset is what the unguessable component of a session's URLs stands for.
@@ -351,6 +354,28 @@ func (s *Sessions) Unlist(id string) {
 	if x := s.byKey[Key(id)]; x != nil {
 		x.activity, x.used = nil, time.Now()
 	}
+}
+
+// Supersede takes a client's provisional listings of an item off the list, other than that of the session
+// given, and returns the latest of them. What they are streaming is left alone.
+func (s *Sessions) Supersede(clientID, ratingKey, id string) (Activity, bool) {
+	clientID = clip(clientID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keep := s.byKey[Key(id)]
+	var latest Activity
+	var listed uint64
+	for _, x := range s.byKey {
+		a := x.activity
+		if x == keep || a == nil || !a.Provisional || a.ClientID != clientID || a.RatingKey != ratingKey {
+			continue
+		}
+		if x.listed > listed {
+			latest, listed = *a, x.listed
+		}
+		x.activity = nil
+	}
+	return latest, listed > 0
 }
 
 // List returns what is playing, in the order it was first listed.

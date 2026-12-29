@@ -27,6 +27,8 @@ func (p *Playback) timeline(w http.ResponseWriter, r *plexapi.Request) error {
 	id := cmp.Or(r.SessionID, r.ClientID+":"+ratingKey)
 	next := report{kind: progressed, itemID: itemID, ticks: max(0, positionMs) * ticksPerMs}
 
+	// The stream may be listed under another ID, as a browser's media requests carry no session identifier.
+	stream, superseded := p.Sessions.Supersede(r.ClientID, ratingKey, id)
 	if state == "stopped" {
 		p.Sessions.Unlist(id)
 		next.kind = stopped
@@ -38,6 +40,10 @@ func (p *Playback) timeline(w http.ResponseWriter, r *plexapi.Request) error {
 	}
 	next.paused = state == "paused"
 	existing, listed := p.Sessions.Activity(id)
+	if superseded {
+		existing.Title, existing.Mode = stream.Title, stream.Mode
+		existing.DurationMs = cmp.Or(existing.DurationMs, stream.DurationMs)
+	}
 	p.Sessions.Playing(Activity{
 		SessionID: id, RatingKey: ratingKey, ItemID: itemID, Title: cmp.Or(existing.Title, "Item "+ratingKey),
 		ClientID: r.ClientID, Product: cmp.Or(r.Product, "Plex"), Platform: cmp.Or(r.Platform, "Unknown"),
