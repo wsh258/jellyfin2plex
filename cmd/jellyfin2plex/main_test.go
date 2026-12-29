@@ -50,6 +50,19 @@ func TestServeIdentityAndStop(t *testing.T) {
 			t.Errorf("Accept %q: %s", accept, body)
 		}
 	}
+	// Unclaimed, so no token gets any further.
+	for method, want := range map[string]int{"GET": http.StatusUnauthorized, "OPTIONS": http.StatusOK} {
+		req, _ := http.NewRequest(method, "http://127.0.0.1:"+strconv.Itoa(port)+"/library/sections", nil)
+		req.Header.Set("X-Plex-Token", "anything")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Error(method, res.Status)
+		}
+	}
 	http.DefaultClient.CloseIdleConnections()
 
 	cancel()

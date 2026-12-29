@@ -26,4 +26,11 @@
 
 ## Hand over
 
-_Not started._
+- `auth.New(st, registrar, log)` is the API's `Auth`; its `Watch(token)` returns a still-allowed check (for 4's session URLs).
+- 3a: replace `plextv.NoLibraries{}` in `main`; `Sections(ctx)` is called at each publish (claim, start, 30 min).
+- 5: hook presence into `Registrar.activate` and `Unclaim`; call `SyncSharedTokens` and `EnsureCertificate(true)`.
+  The pubsub host list (`getPubsubServers`) is not ported.
+- 6: `StartPINLogin`, `Status()` (holds the PIN), `Unclaim`; `ErrClaimed`/`ErrCancelled` for refusals.
+- Tests use `plextv/plextvtest` (in-memory plex.tv) under `testing/synctest`.
+- e2e with `Dockerfile.go`: claimed through the fake. Tests send `TOKENS.server`; `auth.test.mjs` leaves the share off
+  (files run in parallel). The TypeScript image stays unclaimed.

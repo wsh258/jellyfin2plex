@@ -1,6 +1,7 @@
 package plexapi
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"time"
 
 	"github.com/sam-truscott/jellyfin2plex/internal/config"
 	"github.com/sam-truscott/jellyfin2plex/internal/server"
@@ -17,6 +19,9 @@ import (
 // Authenticator says whether a token may use the server.
 type Authenticator interface {
 	Authenticate(ctx context.Context, token, remoteIP string) bool
+	// Watch returns a report of whether a token which was let in still is, for access which outlives its
+	// request.
+	Watch(token string) func() bool
 }
 
 // RefuseAll is an Authenticator which lets nobody in.
@@ -24,6 +29,9 @@ type RefuseAll struct{}
 
 // Authenticate implements Authenticator.
 func (RefuseAll) Authenticate(context.Context, string, string) bool { return false }
+
+// Watch implements Authenticator.
+func (RefuseAll) Watch(string) func() bool { return func() bool { return false } }
 
 // Options are what the API needs.
 type Options struct {
@@ -36,6 +44,8 @@ type Options struct {
 	Sections func(context.Context) []store.Section
 	// Transcodes counts the playback sessions which are not direct play; nil is none.
 	Transcodes func() int
+	// EventKeepalive is how often an event stream is written to and its access looked at; 0 is 20s.
+	EventKeepalive time.Duration
 }
 
 // HandlerFunc answers a request. An error wrapping server.ErrBadRequest becomes a 400, any other a 500.
@@ -65,6 +75,7 @@ func New(o Options) *API {
 	if o.Transcodes == nil {
 		o.Transcodes = func() int { return 0 }
 	}
+	o.EventKeepalive = cmp.Or(o.EventKeepalive, eventKeepalive)
 	a := &API{Options: o}
 	a.serverRoutes()
 	return a

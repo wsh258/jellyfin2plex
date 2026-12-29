@@ -26,6 +26,10 @@ type onlyToken string
 
 func (t onlyToken) Authenticate(_ context.Context, token, _ string) bool { return token == string(t) }
 
+func (t onlyToken) Watch(token string) func() bool {
+	return func() bool { return token == string(t) }
+}
+
 type buffer struct{ strings.Builder }
 
 func newAPI(t *testing.T, o Options) *API {

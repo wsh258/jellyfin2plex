@@ -14,9 +14,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sam-truscott/jellyfin2plex/internal/auth"
 	"github.com/sam-truscott/jellyfin2plex/internal/config"
 	"github.com/sam-truscott/jellyfin2plex/internal/logx"
 	"github.com/sam-truscott/jellyfin2plex/internal/plexapi"
+	"github.com/sam-truscott/jellyfin2plex/internal/plextv"
 	"github.com/sam-truscott/jellyfin2plex/internal/server"
 	"github.com/sam-truscott/jellyfin2plex/internal/store"
 )
@@ -58,11 +60,19 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer, ready f
 	}
 
 	state := st.State()
-	api := plexapi.New(plexapi.Options{
+	var (
+		srv    *server.Server
+		access *auth.Access
+	)
+	registrar := plextv.New(plextv.Options{
 		Config: cfg, Store: st, Log: log,
-		Auth: plexapi.RefuseAll{}, // until plex.tv and access control arrive
+		Libraries:      plextv.NoLibraries{}, // until the libraries arrive
+		SetCertificate: func(certPEM, keyPEM string) error { return srv.SetCertificate(certPEM, keyPEM) },
+		Unclaimed:      func() { access.Reset() },
 	})
-	srv, err := server.New(server.Options{
+	access = auth.New(st, registrar, log)
+	api := plexapi.New(plexapi.Options{Config: cfg, Store: st, Log: log, Auth: access})
+	srv, err = server.New(server.Options{
 		Handler:      api,
 		Log:          log,
 		CertPEM:      state.Certificate.CertPEM,
@@ -84,12 +94,14 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer, ready f
 
 	failed := make(chan error, 1)
 	go func() { failed <- srv.Serve(listener) }()
+	registrar.Start() // once srv can be given a certificate
 	select {
 	case err = <-failed:
 	case <-ctx.Done():
 		log.Info("Shutting down")
 		srv.Close()
 	}
+	registrar.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}

@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import { before, describe, test } from 'node:test';
 import { promisify } from 'node:util';
+import { TOKENS } from './fakeplextv.mjs';
 
 const PLEX = process.env.PLEX_URL;
 const JELLYFIN = process.env.JELLYFIN_URL;
@@ -22,6 +23,7 @@ function plexUrl(path, params = {}, client = 'ps5', session = '') {
   const url = new URL(path, PLEX);
   const all = {
     ...params,
+    'X-Plex-Token': TOKENS.server,
     'X-Plex-Client-Identifier': `e2e-${client}`,
     'X-Plex-Product': CLIENTS[client].product,
     'X-Plex-Platform': CLIENTS[client].platform,

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"log/slog"
 	"net/http"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +40,7 @@ func (a *API) serverRoutes() {
 	a.Handle(`/clients/profiles`, a.clientProfiles)
 	a.Handle(`/accounts(?:/[0-9]+)?`, a.accounts)
 	a.Handle(`/devices(?:/[^/]+)?`, a.devices)
+	a.Handle(`/:/eventsource/notifications`, a.events)
 
 	// Endpoints which clients probe and for which there is nothing to say.
 	nothing := func(w http.ResponseWriter, r *Request) error { return Send(w, r.Request, Container{}) }
@@ -80,14 +80,6 @@ func myPlexStates(claimed bool) (mapping, signIn string) {
 	return "unknown", "none"
 }
 
-// nodeArch is the processor as Node.js named it, which is what clients have been told.
-func nodeArch() string {
-	if runtime.GOARCH == "amd64" {
-		return "x64"
-	}
-	return runtime.GOARCH
-}
-
 func (a *API) serverAttributes() serverAttributes {
 	state := a.Store.State()
 	claimed := state.Claimed()
@@ -104,7 +96,7 @@ func (a *API) serverAttributes() serverAttributes {
 		MyPlexSigninState:             signIn,
 		MyPlexUsername:                state.Account.OwnerUsername,
 		Platform:                      "Linux",
-		PlatformVersion:               nodeArch(),
+		PlatformVersion:               config.Arch(),
 		ReadOnlyLibraries:             true,
 		StreamingBrainABRVersion:      3,
 		StreamingBrainVersion:         2,

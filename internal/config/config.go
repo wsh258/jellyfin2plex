@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -126,4 +127,12 @@ func logLevel(value string) slog.Level {
 		return slog.LevelError
 	}
 	return slog.LevelInfo
+}
+
+// Arch is the processor as Node.js named it, which is what clients and plex.tv have been told.
+func Arch() string {
+	if runtime.GOARCH == "amd64" {
+		return "x64"
+	}
+	return runtime.GOARCH
 }
