@@ -1,9 +1,5 @@
-node_modules
-dist
-data
-.env
-.git
-*.log
-*.crt
-*.key
-e2e
+# The image is built from the Go module alone.
+*
+!go.mod
+!cmd
+!internal

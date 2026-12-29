@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jellyfin2Plex Admin</title>
+<link rel="stylesheet" href="/admin.css">
+</head>
+<body>
+<header>
+  <h1>Jellyfin2Plex <span id="claimBadge" class="badge">Loading...</span></h1>
+  <button id="btnRefresh" type="button" class="secondary">Refresh status</button>
+</header>
+
+<div id="tokenBox" class="card" hidden>
+  <h2>Admin token</h2>
+  <p>Enter the value of <code>ADMIN_TOKEN</code>. If you did not set one, it was generated on first start: read
+  the <code>admin-token</code> file in the data directory (<code>/data</code> in Docker), or see the log of that
+  first start.</p>
+  <div class="row">
+    <input id="adminToken" type="password" placeholder="Admin token" autocomplete="off">
+    <button id="btnToken" type="button">Confirm</button>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Claim with your Plex account</h2>
+  <p>Claiming lets Plex apps find this server through plex.tv and trust its <code>*.plex.direct</code>
+  certificate.</p>
+  <div class="row">
+    <button id="btnOauth" type="button">Claim with Plex login</button>
+    <button id="btnUnclaim" type="button" class="secondary" hidden>Unclaim server</button>
+  </div>
+  <div id="pinBox" class="msg" hidden>
+    <span id="pinText"></span>
+    <a id="pinLink" target="_blank" rel="noreferrer noopener" hidden>Open the Plex sign-in page</a>
+  </div>
+  <div id="actionMsg" class="msg" hidden></div>
+</div>
+
+<div class="grid">
+  <div class="card"><h2>Plex server status</h2><dl id="plexInfo"></dl></div>
+  <div class="card"><h2>Jellyfin server status</h2><dl id="jfInfo"></dl></div>
+</div>
+
+<div class="card">
+  <h2>Mapped libraries</h2>
+  <table>
+    <thead><tr><th>ID</th><th>Plex name</th><th>Type</th><th>Jellyfin library</th></tr></thead>
+    <tbody id="secBody"></tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2>Current playback sessions</h2>
+  <table>
+    <thead><tr><th>Title</th><th>Client</th><th>Mode</th><th>State</th><th>Progress</th></tr></thead>
+    <tbody id="sessBody"></tbody>
+  </table>
+</div>
+
+<script src="/admin.js"></script>
+</body>
+</html>

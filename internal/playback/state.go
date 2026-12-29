@@ -1,0 +1,90 @@
+package playback
+
+import (
+	"cmp"
+	"net/http"
+	"strings"
+
+	"github.com/sam-truscott/jellyfin2plex/internal/library"
+	"github.com/sam-truscott/jellyfin2plex/internal/plexapi"
+	"github.com/sam-truscott/jellyfin2plex/internal/store"
+)
+
+const ticksPerMs = 10_000
+
+// timeline lists what a client says it is playing, and passes its progress on to Jellyfin.
+func (p *Playback) timeline(w http.ResponseWriter, r *plexapi.Request) error {
+	ratingKey := strings.TrimSpace(r.Query.Get("ratingKey")) // a known one is then short
+	if ratingKey == "" {
+		return ok(w)
+	}
+	itemID, known := p.Store.JellyfinID(ratingKey)
+	if !known || !p.Jellyfin.CanAccess(r.Context(), itemID) {
+		return ok(w)
+	}
+	state := strings.ToLower(r.Query.Get("state"))
+	positionMs := int64(parseInt(r.Query.Get("time")))
+	id := cmp.Or(r.SessionID, r.ClientID+":"+ratingKey)
+	next := report{kind: progressed, itemID: itemID, ticks: max(0, positionMs) * ticksPerMs}
+
+	if state == "stopped" {
+		p.Sessions.Unlist(id)
+		next.kind = stopped
+		p.reports.add(Key(id), next)
+		return ok(w)
+	}
+	if state != "paused" && state != "buffering" {
+		state = "playing"
+	}
+	next.paused = state == "paused"
+	existing, listed := p.Sessions.Activity(id)
+	p.Sessions.Playing(Activity{
+		SessionID: id, RatingKey: ratingKey, ItemID: itemID, Title: cmp.Or(existing.Title, "Item "+ratingKey),
+		ClientID: r.ClientID, Product: cmp.Or(r.Product, "Plex"), Platform: cmp.Or(r.Platform, "Unknown"),
+		State: state, Mode: cmp.Or(existing.Mode, DirectPlay), PositionMs: positionMs,
+		DurationMs: cmp.Or(int64(parseInt(r.Query.Get("duration"))), existing.DurationMs),
+	})
+	if !listed {
+		p.reports.add(Key(id), report{kind: started, itemID: itemID})
+	}
+	p.reports.add(Key(id), next)
+	return ok(w)
+}
+
+// scrobble marks an item as watched or, for unscrobble, as unwatched.
+func (p *Playback) scrobble(w http.ResponseWriter, r *plexapi.Request) error {
+	key := r.Query.Get("key")
+	if key == "" {
+		return fail(w, http.StatusBadRequest, "Missing key")
+	}
+	if id, known := p.Store.JellyfinID(key); known && p.Jellyfin.CanAccess(r.Context(), id) {
+		if err := p.Jellyfin.MarkPlayed(r.Context(), id, r.Match[1] == ""); err != nil {
+			p.Log.Warn("Failed to mark an item", "ratingKey", clip(key), "err", sanitizeURLs(err.Error()))
+		}
+	}
+	return ok(w)
+}
+
+// selectTracks records which audio and subtitle tracks are wanted of a part.
+func (p *Playback) selectTracks(w http.ResponseWriter, r *plexapi.Request) error {
+	partID := r.Match[1]
+	id, known := p.Store.JellyfinID(partID)
+	if !known || !p.Jellyfin.CanAccess(r.Context(), id) {
+		return fail(w, http.StatusNotFound, "Part not found")
+	}
+	var patch store.TrackSelection
+	if raw, given := param(r, "audioStreamID"); given {
+		if _, index, ok := library.ParseStreamID(raw); ok {
+			patch.AudioStreamIndex = &index
+		}
+	}
+	if raw, given := param(r, "subtitleStreamID"); given {
+		if raw == "" || raw == "0" || raw == "-1" {
+			patch.SubtitleStreamIndex = new(-1)
+		} else if _, index, ok := library.ParseStreamID(raw); ok {
+			patch.SubtitleStreamIndex = &index
+		}
+	}
+	p.Store.SetTrackSelection(partID, patch)
+	return ok(w)
+}

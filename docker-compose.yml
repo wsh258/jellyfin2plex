@@ -3,31 +3,29 @@ services:
     image: ghcr.io/sam-truscott/jellyfin2plex:latest
     container_name: jellyfin2plex
     restart: unless-stopped
+    # The image runs as uid 65532 and has no shell. It needs no capabilities and writes only to /data.
     security_opt:
       - no-new-privileges:true
-    # Only for the entrypoint, which starts as root: CHOWN to take over the data directory, SETUID and
-    # SETGID to switch to the unprivileged user. The service itself holds no capabilities.
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
+    read_only: true
     # Host mode is recommended on Linux: it detects the host LAN IP and supports GDM discovery (UDP 32414)
     network_mode: host
-    # For Docker Desktop on Windows/macOS, or bridge mode, comment out the line above, uncomment the lines below and set ADVERTISE_IP=<host LAN IP> in .env
+    # For Docker Desktop on Windows/macOS, or bridge mode, comment out the line above, uncomment the lines
+    # below and set ADVERTISE_IP=<host LAN IP> in .env
     # ports:
     #   - "32400:32400/tcp"
     #   - "32401:32401/tcp"
     #   - "32414:32414/udp"
     env_file:
       - .env
-    environment:
-      - DATA_DIR=/data
     volumes:
-      - ./data:/data
+      - data:/data
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  data:
