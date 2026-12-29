@@ -23,3 +23,7 @@ profile format that 4a left out. PUT/POST on parts (404 since 4a) is track selec
 - Unlike the TypeScript, timeline reports are sent in order for each session by a bounded background sender
   which keeps only the latest waiting position; warm-ups are limited to 4 at once. No wiring changed.
 - `FuzzCleanSubtitle` was run for 45 s with `go test` in Docker directly (`dev.sh` cannot take `-fuzz`).
+- R4 checked against Jellyfin 12.4: it stops an encoding 1 to 2 minutes after the last request, so the 30 minute
+  idle limit costs no transcoding. Its playlist URIs are relative, also with a base URL or behind a proxy.
+- R4 left open: a direct play response already being sent outlives a withdrawn token (as in the TypeScript); segments
+  being fetched or sent, up to 128 MiB each, are outside the cache's limit, which only allowed clients can exploit.

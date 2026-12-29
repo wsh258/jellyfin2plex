@@ -23,9 +23,9 @@ type segmentKey struct {
 const initIndex = -1
 
 type cached struct {
-	key  segmentKey
-	data []byte
-	at   time.Time
+	key    segmentKey
+	data   []byte
+	expiry *time.Timer
 }
 
 // flight is a fetch in progress, which any number of requests may be waiting for.
@@ -55,6 +55,7 @@ func newSegmentCache(limit int) *segmentCache {
 
 func (c *segmentCache) remove(e *list.Element) {
 	entry := c.order.Remove(e).(*cached)
+	entry.expiry.Stop()
 	delete(c.entries, entry.key)
 	c.bytes -= len(entry.data)
 }
@@ -65,12 +66,9 @@ func (c *segmentCache) get(ctx context.Context, key segmentKey,
 	fetch func(context.Context) ([]byte, error)) ([]byte, error) {
 	c.mu.Lock()
 	if e := c.entries[key]; e != nil {
-		if entry := e.Value.(*cached); time.Since(entry.at) < segmentTTL {
-			c.order.MoveToBack(e)
-			c.mu.Unlock()
-			return entry.data, nil
-		}
-		c.remove(e)
+		c.order.MoveToBack(e)
+		c.mu.Unlock()
+		return e.Value.(*cached).data, nil
 	}
 	f := c.flights[key]
 	if f == nil {
@@ -122,8 +120,18 @@ func (c *segmentCache) put(key segmentKey, data []byte) {
 	for c.bytes+len(data) > c.limit {
 		c.remove(c.order.Front())
 	}
-	c.entries[key] = c.order.PushBack(&cached{key, data, time.Now()})
+	entry := &cached{key: key, data: data}
+	e := c.order.PushBack(entry)
+	c.entries[key] = e
 	c.bytes += len(data)
+	// Freed when it expires, as a player which is paused or gone keeps its session for much longer.
+	entry.expiry = time.AfterFunc(segmentTTL, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.entries[key] == e {
+			c.remove(e)
+		}
+	})
 }
 
 // drop forgets what is held for a stream.

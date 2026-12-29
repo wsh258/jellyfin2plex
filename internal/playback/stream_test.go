@@ -422,6 +422,31 @@ func TestSegmentCacheIsBoundedAcrossStreams(t *testing.T) {
 	}
 }
 
+func TestExpiredSegmentsAreFreed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newSegmentCache(100)
+		d := &dashStream{}
+		d.ctx, d.cancel = context.WithCancel(t.Context())
+		defer d.cancel()
+		c.mu.Lock()
+		c.put(segmentKey{d, 0}, make([]byte, 40))
+		c.mu.Unlock()
+		time.Sleep(segmentTTL / 2)
+		c.mu.Lock()
+		c.put(segmentKey{d, 0}, make([]byte, 50)) // the timer of the one replaced must not free this one
+		c.mu.Unlock()
+		for _, want := range []int{50, 0} {
+			time.Sleep(segmentTTL * 2 / 3)
+			synctest.Wait()
+			c.mu.Lock()
+			if c.bytes != want || len(c.entries) != c.order.Len() || (len(c.entries) == 0) != (want == 0) {
+				t.Error(c.bytes, len(c.entries), "want", want)
+			}
+			c.mu.Unlock()
+		}
+	})
+}
+
 func TestSegmentFetchesAreShared(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newSegmentCache(100)
