@@ -32,6 +32,8 @@ func (l *Library) Register(api *plexapi.API) {
 	api.Handle(`/library/metadata/([^/]+)`, l.metadata)
 	api.Handle(`/hubs/metadata/([^/]+)(?:/(?:related|postplay))?`, l.related)
 	api.Handle(`/photo/:/transcode`, l.photo)
+	l.registerHubs(api)
+	l.registerQueues(api)
 }
 
 func notFound(w http.ResponseWriter, message string) error {

@@ -61,7 +61,7 @@ and the last lines of logs only.
 | 2b plex.tv and access | [stage-2b](stage-2b.md) | Sonnet, high | done |
 | R2 Review of stage 2 | [review](review.md) | Opus | done |
 | 3a Libraries and metadata | [stage-3a](stage-3a.md) | Sonnet, medium | done |
-| 3b Hubs, search, queues | [stage-3b](stage-3b.md) | Sonnet, medium | todo |
+| 3b Hubs, search, queues | [stage-3b](stage-3b.md) | Sonnet, medium | done |
 | 4a Decisions and direct play | [stage-4a](stage-4a.md) | Sonnet, high | todo |
 | 4b HLS and DASH | [stage-4b](stage-4b.md) | Sonnet, high | todo |
 | 4c Subtitles and watch state | [stage-4c](stage-4c.md) | Sonnet, high | todo |

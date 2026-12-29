@@ -24,6 +24,8 @@ type Library struct {
 	mu          sync.Mutex
 	refreshed   time.Time
 	discovering *discovery
+
+	queues playQueues
 }
 
 type discovery struct {

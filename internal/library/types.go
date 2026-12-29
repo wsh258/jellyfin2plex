@@ -27,12 +27,16 @@ type MediaList struct {
 
 // Hub is a titled row of items.
 type Hub struct {
+	HubKey        string       `xml:"hubKey,attr,omitempty" json:"hubKey,omitempty"`
+	Key           string       `xml:"key,attr,omitempty" json:"key,omitempty"`
 	Title         string       `xml:"title,attr" json:"title"`
 	Type          string       `xml:"type,attr" json:"type"`
 	HubIdentifier string       `xml:"hubIdentifier,attr" json:"hubIdentifier"`
-	Context       string       `xml:"context,attr" json:"context"`
+	Context       string       `xml:"context,attr,omitempty" json:"context,omitempty"`
 	Size          int          `xml:"size,attr" json:"size"`
 	More          plexapi.Flag `xml:"more,attr" json:"more"`
+	Style         string       `xml:"style,attr,omitempty" json:"style,omitempty"`
+	Promoted      plexapi.Flag `xml:"promoted,attr,omitempty" json:"promoted,omitempty"`
 	Metadata      []Metadata   `xml:"Metadata" json:"Metadata,omitzero"`
 }
 
@@ -60,6 +64,7 @@ type Metadata struct {
 	AddedAt               int64    `xml:"addedAt,attr" json:"addedAt"`
 	UpdatedAt             int64    `xml:"updatedAt,attr" json:"updatedAt"`
 	Studio                string   `xml:"studio,attr,omitempty" json:"studio,omitempty"`
+	PlayQueueItemID       int      `xml:"playQueueItemID,attr,omitempty" json:"playQueueItemID,omitempty"`
 
 	LibrarySectionID    int    `xml:"librarySectionID,attr,omitempty" json:"librarySectionID,omitempty"`
 	LibrarySectionKey   string `xml:"librarySectionKey,attr,omitempty" json:"librarySectionKey,omitempty"`

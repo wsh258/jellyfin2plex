@@ -11,4 +11,6 @@ playlists.
 
 ## Hand over
 
-_Not started._
+- Hubs and search are in `library/hubs.go`, play queues and empty playlists in `library/playqueues.go`.
+- `l.watching` is Continue Watching; its Jellyfin answers are cached for 5s, so 4c must invalidate on writes.
+- Search uses `Query` with no `ParentID`. Queues: 200 at most, in memory.
