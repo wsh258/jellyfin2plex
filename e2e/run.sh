@@ -83,7 +83,7 @@ quietly docker run --rm --network "$network" "$RUNNER_IMAGE" node -e '
 '
 
 echo "== Starting jellyfin2plex"
-# Restricted as docker-compose.yml restricts it.
+# Restricted as the Compose example in README.md restricts it.
 docker run --detach --name "$proxy" --network "$network" --network-alias jellyfin2plex \
   --security-opt no-new-privileges:true --cap-drop ALL --read-only \
   --env JELLYFIN_URL=http://jellyfin:8096 --env JELLYFIN_API_KEY="$api_key" --env JELLYFIN_USERNAME=viewer \
