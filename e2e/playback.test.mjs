@@ -128,6 +128,21 @@ describe('library', () => {
     assert.equal(episode.index, 1);
   });
 
+  test('XML is the default, with elements named by type', async () => {
+    const xml = async (path) => {
+      const res = await get(plexUrl(path));
+      assert.equal(res.status, 200, path);
+      assert.match(res.headers.get('content-type'), /^text\/xml/);
+      const body = res.body.toString();
+      assert.match(body, /^<\?xml version="1\.0" encoding="UTF-8"\?>\s*<MediaContainer /);
+      return body;
+    };
+    assert.match(await xml('/library/sections'), /<Directory [^>]*title="Movies"/);
+    const movie = await xml(playPath('Direct'));
+    assert.match(movie, /<Video [^>]*title="Direct"/);
+    assert.match(movie, /<Media [^>]*>\s*<Part [^>]*key="/);
+  });
+
   test('search finds a movie', async () => {
     const { Hub } = await plex('/hubs/search', { query: 'Remux' });
     assert.ok(Hub.some((hub) => hub.Metadata?.some((item) => item.title === 'Remux')));

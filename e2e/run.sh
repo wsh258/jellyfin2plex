@@ -4,6 +4,7 @@
 #   JELLYFIN_IMAGE    another Jellyfin version to test against
 #   PROXY_DOCKERFILE  the Dockerfile of the proxy under test
 #   TESTS             a --test-name-pattern, to run only the matching suites and tests
+#   FILES             the test files to run
 #   STATS=1           report the proxy's image size and memory use, idle and under test
 #   KEEP=1            leave everything running afterwards
 set -euo pipefail
@@ -11,6 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 JELLYFIN_IMAGE=${JELLYFIN_IMAGE:-jellyfin/jellyfin:12.4}
 PROXY_DOCKERFILE=${PROXY_DOCKERFILE:-Dockerfile}
+FILES=${FILES:-transport.test.mjs playback.test.mjs}
 PROXY_IMAGE=jellyfin2plex:e2e
 RUNNER_IMAGE=jellyfin2plex-e2e-runner
 id=j2p-e2e-$$
@@ -106,7 +108,7 @@ echo "== Running tests"
 if ! output=$(docker run --rm --network "$network" \
   --env PLEX_URL=http://jellyfin2plex:32400 --env JELLYFIN_URL=http://jellyfin:8096 \
   --env API_KEY="$api_key" --env USER_ID="$user_id" \
-  "$RUNNER_IMAGE" node --test --test-reporter=spec ${TESTS:+"--test-name-pattern=$TESTS"} playback.test.mjs 2>&1); then
+  "$RUNNER_IMAGE" node --test --test-reporter=spec ${TESTS:+"--test-name-pattern=$TESTS"} $FILES 2>&1); then
   tail -n 80 <<<"$output"
   exit 1
 fi

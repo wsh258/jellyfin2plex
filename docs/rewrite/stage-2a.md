@@ -19,4 +19,12 @@
 
 ## Hand over
 
-_Not started._
+- `plexapi.New(Options{...Auth,Sections,Transcodes})`. 2b: `Authenticate(ctx,token,ip)` replaces `RefuseAll` in `main`.
+- Add routes before serving: `Handle(regexp, func(w, *Request) error)`, or `HandlePublic(regexp, h, "GET", "HEAD")`.
+  First match wins (refresh and artwork before the item catch-all). `r.Match` is still encoded: `server.Decode`.
+- Answer with `Send(w, r.Request, struct)`; `json:",omitzero"` keeps `[]`; items set `XMLName` from `ElementName`.
+- Streams flush with `http.NewResponseController`. `server.Server` has `SetCertificate`, `HasRealCert` for 2b.
+- Ported for 2b and 6: `server.SameOrigin`, `ParseTarget`, `AddressBuckets`, `Bucket.Refill` (caller locks).
+- Left out: event stream (2b), `/status/sessions` (4a), `/playlists` and `/playQueues` (3b).
+- e2e: `FILES=` picks test files; `transport.test.mjs` passes on Go now. `dev.sh` args also go to `go vet`,
+  so `-count` or `-timeout` fail there.
