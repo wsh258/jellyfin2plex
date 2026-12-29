@@ -32,6 +32,9 @@ func (p *Playback) timeline(w http.ResponseWriter, r *plexapi.Request) error {
 	if state == "stopped" {
 		p.Sessions.Unlist(id)
 		next.kind = stopped
+		var before *reported
+		next.as, before = p.Sessions.Report(id, r.ClientID, itemID, true)
+		p.leave(id, before)
 		p.reports.add(Key(id), next)
 		return ok(w)
 	}
@@ -50,11 +53,21 @@ func (p *Playback) timeline(w http.ResponseWriter, r *plexapi.Request) error {
 		State: state, Mode: cmp.Or(existing.Mode, DirectPlay), PositionMs: positionMs,
 		DurationMs: cmp.Or(int64(parseInt(r.Query.Get("duration"))), existing.DurationMs),
 	})
-	if !listed {
-		p.reports.add(Key(id), report{kind: started, itemID: itemID})
+	as, before := p.Sessions.Report(id, r.ClientID, itemID, false)
+	p.leave(id, before)
+	next.as = as
+	if !listed || before != nil {
+		p.reports.add(Key(id), report{kind: started, itemID: itemID, as: as})
 	}
 	p.reports.add(Key(id), next)
 	return ok(w)
+}
+
+// leave ends an earlier report of a session, if there is one to end.
+func (p *Playback) leave(id string, before *reported) {
+	if before != nil {
+		p.reports.add(Key(id), report{kind: left, itemID: before.itemID, as: before.as})
+	}
 }
 
 // scrobble marks an item as watched or, for unscrobble, as unwatched.

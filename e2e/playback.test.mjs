@@ -292,6 +292,29 @@ describe('watch state reaches Jellyfin', () => {
     });
   });
 
+  test('a transcoding is shown as one, with its details', async () => {
+    const session = 'dashboard';
+    await decide('Legacy', 'web', 'dash', session);
+    const report = (state) =>
+      plex('/:/timeline',
+        { ratingKey: movies.Legacy.ratingKey, state, time: 1000, duration: 30_000 }, 'web', session);
+    // As a browser does, ask for the stream without the session identifier which the timeline carries.
+    const mpdUrl = plexUrl('/video/:/transcode/universal/start.mpd', { path: playPath('Legacy') }, 'web');
+    const mpd = (await get(mpdUrl)).body.toString();
+    const base = mpd.match(/initialization="([^"$]+)\$RepresentationID\$/)[1];
+    for (const name of ['0/header', '0/0.m4s']) {
+      assert.equal((await get(new URL(base + name, mpdUrl).href)).status, 200, name);
+    }
+    await eventually('Jellyfin lists the transcoding', async () => {
+      await report('playing');
+      const res = await get(`${JELLYFIN}/Sessions`, { Authorization: `MediaBrowser Token="${API_KEY}"` });
+      const playing = JSON.parse(res.body).filter((s) => s.NowPlayingItem?.Name === 'Legacy');
+      assert.deepEqual(playing.map((s) => s.PlayState.PlayMethod), ['Transcode']);
+      assert.ok(playing[0].TranscodingInfo, 'no transcoding details');
+    });
+    await report('stopped');
+  });
+
   test('scrobble and unscrobble mark it watched and unwatched', async () => {
     for (const [endpoint, played] of [['scrobble', true], ['unscrobble', false]]) {
       await plex(`/:/${endpoint}`, { key: movies.Direct.ratingKey, identifier: 'com.plexapp.plugins.library' });

@@ -34,6 +34,11 @@ type encoding struct {
 	jf                      *jellyfin.Client
 	signature               string
 	deviceID, playSessionID string
+	clientID                string
+}
+
+func (e *encoding) transcoding() (clientID, deviceID, playSessionID string) {
+	return e.clientID, e.deviceID, e.playSessionID
 }
 
 func (e *encoding) stop() {
@@ -301,7 +306,7 @@ func (p *Playback) startHLS(w http.ResponseWriter, r *plexapi.Request) error {
 		}
 		return fail(w, http.StatusBadGateway, "Failed to start HLS stream")
 	}
-	stream := &hlsStream{encoding{p.Jellyfin, s.item.ID + "?" + params.Encode(), deviceID, playSessionID}}
+	stream := &hlsStream{encoding{p.Jellyfin, s.item.ID + "?" + params.Encode(), deviceID, playSessionID, r.ClientID}}
 	if !p.Sessions.Attach(s.token, stream) {
 		return fail(w, http.StatusNotFound, "Transcode session not found")
 	}
@@ -433,7 +438,7 @@ func (p *Playback) startDASH(w http.ResponseWriter, r *plexapi.Request) error {
 	}
 
 	stream := &dashStream{
-		encoding: encoding{p.Jellyfin, signature, deviceID, deviceID},
+		encoding: encoding{p.Jellyfin, signature, deviceID, deviceID, r.ClientID},
 		cache:    p.segments, itemID: s.item.ID, mpd: m.mpd(), init: init, segments: segments,
 	}
 	stream.ctx, stream.cancel = context.WithCancel(context.Background())

@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"cmp"
 	"regexp"
 	"slices"
 	"strconv"
@@ -34,7 +35,7 @@ func TestTimelineSavesWatchState(t *testing.T) {
 	report := func(path, rest string) string {
 		return "POST " + path + ` {"ItemId":"` + mp4ID + `","MediaSourceId":"` + mp4ID + `",` + rest + "}"
 	}
-	session := `"PlaySessionId":"` + Key("c:"+key) + `"`
+	session := `"PlaySessionId":"` + Key("c:"+key) + `","PlayMethod":"DirectPlay"`
 	position := func(ticks int) string {
 		return "POST /UserItems/" + mp4ID + `/UserData?userId=u {"PlaybackPositionTicks":` + strconv.Itoa(ticks) + "}"
 	}
@@ -114,6 +115,55 @@ func TestTimelineStopClearsTheStreamListing(t *testing.T) {
 		t.Error("still listed", list)
 	}
 	f.written()
+}
+
+// A transcoding is reported under its own IDs, or Jellyfin takes it for direct play.
+func TestTimelineReportsATranscoding(t *testing.T) {
+	f := newFixture(t)
+	key := strconv.Itoa(f.store.RatingKey(mp4ID))
+	timeline := func(state string) []string {
+		t.Helper()
+		res, body := f.request(t, "GET", "/:/timeline?ratingKey="+key+"&time=1000&X-Plex-Session-Identifier=tab&state="+state)
+		if res.StatusCode != 200 {
+			t.Fatal(res.StatusCode, body)
+		}
+		// Only the reports matter here, not the resume positions saved beside them.
+		return slices.DeleteFunc(f.written(), func(w string) bool { return strings.Contains(w, "/UserData?") })
+	}
+	check := func(got []string, device string, want ...string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		for i, path := range want {
+			if !strings.HasPrefix(got[i], "POST "+path+" ") {
+				t.Errorf("got %q, want %s", got[i], path)
+			}
+		}
+		last := got[len(got)-1]
+		method := `"PlayMethod":"Transcode"`
+		if device == "" {
+			method = `"PlayMethod":"DirectPlay"`
+		}
+		if !strings.Contains(last, `"PlaySessionId":"`+cmp.Or(device, "tab")+`",`+method) {
+			t.Error(last)
+		}
+	}
+	// The client says that it is buffering before it asks for the stream.
+	check(timeline("buffering"), "", "/Sessions/Playing", "/Sessions/Playing/Progress")
+
+	// As from a browser, without the session identifier.
+	res, body := f.request(t, "GET", "/video/:/transcode/universal/start.mpd?path=/library/metadata/"+key)
+	if res.StatusCode != 200 {
+		t.Fatal(res.StatusCode, body)
+	}
+	device := "j2p-dash-" + Key("c-"+key)
+	check(timeline("playing"), device, "/Sessions/Playing/Stopped", "/Sessions/Playing", "/Sessions/Playing/Progress")
+	check(timeline("playing"), device, "/Sessions/Playing/Progress")
+
+	// The stream may be ended before the client says that it has stopped.
+	f.play.Sessions.Stop("c-" + key)
+	check(timeline("stopped"), device, "/Sessions/Playing/Stopped")
 }
 
 func TestScrobble(t *testing.T) {

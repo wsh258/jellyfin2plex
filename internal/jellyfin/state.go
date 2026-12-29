@@ -31,6 +31,11 @@ func (c *Client) Subtitle(ctx context.Context, id, mediaSourceID string, index i
 
 // write sends a change, with body as JSON unless nil.
 func (c *Client) write(ctx context.Context, method, path string, params url.Values, body any) error {
+	return c.writeAs(ctx, "", method, path, params, body)
+}
+
+// writeAs is write made under a device ID, or under the client's own if "".
+func (c *Client) writeAs(ctx context.Context, deviceID, method, path string, params url.Values, body any) error {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var reader io.Reader
@@ -44,6 +49,9 @@ func (c *Client) write(ctx context.Context, method, path string, params url.Valu
 	req, err := c.newRequest(ctx, method, path, params, reader)
 	if err != nil {
 		return err
+	}
+	if deviceID != "" {
+		req.Header.Set("Authorization", c.authorization(deviceID))
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -63,40 +71,58 @@ func (c *Client) write(ctx context.Context, method, path string, params url.Valu
 // watched forgets the answers which a change of watch state makes stale.
 func (c *Client) watched() { c.Invalidate("/Users/", "/Shows/NextUp") }
 
+// Playback is how one player's playback is reported. Jellyfin shows the details of a transcoding only for
+// reports which carry the device and play session IDs it was asked for with.
+type Playback struct {
+	DeviceID      string // "" for the client's own
+	PlaySessionID string
+	Transcoding   bool
+}
+
 type playbackReport struct {
 	ItemID        string `json:"ItemId"`
 	MediaSourceID string `json:"MediaSourceId"`
 	PositionTicks *int64 `json:"PositionTicks,omitempty"`
 	IsPaused      *bool  `json:"IsPaused,omitempty"`
 	PlaySessionID string `json:"PlaySessionId"`
+	PlayMethod    string `json:"PlayMethod"`
+}
+
+func (c *Client) report(ctx context.Context, path, id string, ticks *int64, paused *bool, as Playback) error {
+	method := "DirectPlay"
+	if as.Transcoding {
+		method = "Transcode"
+	}
+	return c.writeAs(ctx, as.DeviceID, http.MethodPost, path, nil, playbackReport{ItemID: id, MediaSourceID: id,
+		PositionTicks: ticks, IsPaused: paused, PlaySessionID: as.PlaySessionID, PlayMethod: method})
 }
 
 // ReportStart says that an item has begun to play.
-func (c *Client) ReportStart(ctx context.Context, id, playSessionID string) error {
-	return c.write(ctx, http.MethodPost, "/Sessions/Playing", nil,
-		playbackReport{ItemID: id, MediaSourceID: id, PlaySessionID: playSessionID})
+func (c *Client) ReportStart(ctx context.Context, id string, as Playback) error {
+	return c.report(ctx, "/Sessions/Playing", id, nil, nil, as)
 }
 
 // ReportProgress says how far an item has played, and saves that as where to resume it.
-func (c *Client) ReportProgress(ctx context.Context, id string, ticks int64, paused bool, playSessionID string) error {
+func (c *Client) ReportProgress(ctx context.Context, id string, ticks int64, paused bool, as Playback) error {
 	ticks = max(0, ticks)
-	err := c.write(ctx, http.MethodPost, "/Sessions/Playing/Progress", nil, playbackReport{ItemID: id,
-		MediaSourceID: id, PositionTicks: &ticks, IsPaused: &paused, PlaySessionID: playSessionID})
-	if err != nil {
+	if err := c.report(ctx, "/Sessions/Playing/Progress", id, &ticks, &paused, as); err != nil {
 		return err
 	}
 	return c.saveResumePosition(ctx, id, ticks, false)
 }
 
 // ReportStopped says where an item stopped playing, and saves that as where to resume it.
-func (c *Client) ReportStopped(ctx context.Context, id string, ticks int64, playSessionID string) error {
+func (c *Client) ReportStopped(ctx context.Context, id string, ticks int64, as Playback) error {
 	ticks = max(0, ticks)
-	err := c.write(ctx, http.MethodPost, "/Sessions/Playing/Stopped", nil,
-		playbackReport{ItemID: id, MediaSourceID: id, PositionTicks: &ticks, PlaySessionID: playSessionID})
-	if err != nil {
+	if err := c.report(ctx, "/Sessions/Playing/Stopped", id, &ticks, nil, as); err != nil {
 		return err
 	}
 	return c.saveResumePosition(ctx, id, ticks, true)
+}
+
+// ReportLeft ends what was reported one way, as playback goes on to be reported another. It saves nothing.
+func (c *Client) ReportLeft(ctx context.Context, id string, as Playback) error {
+	return c.report(ctx, "/Sessions/Playing/Stopped", id, nil, nil, as)
 }
 
 // saveResumePosition writes the user's resume position directly: Jellyfin accepts the playback reports

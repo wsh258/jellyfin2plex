@@ -24,6 +24,7 @@ const (
 	started reportKind = iota
 	progressed
 	stopped
+	left // ends what was reported another way
 )
 
 type report struct {
@@ -31,6 +32,7 @@ type report struct {
 	itemID string
 	ticks  int64
 	paused bool
+	as     jellyfin.Playback
 }
 
 // reporter passes watch state to Jellyfin after the client has been answered: in order for each session,
@@ -62,7 +64,7 @@ func (q *reporter) add(session string, next report) {
 		return
 	}
 	if n := len(queue); n > 0 && (n >= maxWaiting ||
-		next.kind == progressed && queue[n-1].kind == progressed && queue[n-1].itemID == next.itemID) {
+		next.kind == progressed && queue[n-1].kind == progressed && queue[n-1].itemID == next.itemID && queue[n-1].as == next.as) {
 		queue[n-1] = next
 	} else {
 		queue = append(queue, next)
@@ -90,11 +92,13 @@ func (q *reporter) send(session string) {
 		var err error
 		switch next.kind {
 		case started:
-			err = q.jf.ReportStart(q.ctx, next.itemID, session)
+			err = q.jf.ReportStart(q.ctx, next.itemID, next.as)
 		case progressed:
-			err = q.jf.ReportProgress(q.ctx, next.itemID, next.ticks, next.paused, session)
+			err = q.jf.ReportProgress(q.ctx, next.itemID, next.ticks, next.paused, next.as)
 		case stopped:
-			err = q.jf.ReportStopped(q.ctx, next.itemID, next.ticks, session)
+			err = q.jf.ReportStopped(q.ctx, next.itemID, next.ticks, next.as)
+		case left:
+			err = q.jf.ReportLeft(q.ctx, next.itemID, next.as)
 		}
 		if err != nil {
 			q.log.Warn("Failed to pass watch state to Jellyfin", "err", sanitizeURLs(err.Error()))

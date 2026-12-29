@@ -75,9 +75,13 @@ func (c *Client) newRequest(ctx context.Context, method, path string, params url
 		return nil, fmt.Errorf("Jellyfin %s %s: invalid request", method, path)
 	}
 	req.Header.Set("X-Emby-Token", c.apiKey)
-	req.Header.Set("Authorization", `MediaBrowser Client="Jellyfin2Plex", Device="Server", `+
-		`DeviceId="jellyfin2plex", Version="1.0.0", Token="`+c.apiKey+`"`)
+	req.Header.Set("Authorization", c.authorization("jellyfin2plex"))
 	return req, nil
+}
+
+func (c *Client) authorization(deviceID string) string {
+	return `MediaBrowser Client="Jellyfin2Plex", Device="Server", DeviceId="` + deviceID +
+		`", Version="1.0.0", Token="` + c.apiKey + `"`
 }
 
 // do sends a request. Its errors name the path but never the query.

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sam-truscott/jellyfin2plex/internal/jellyfin"
 )
 
 const (
@@ -77,6 +79,18 @@ type session struct {
 	state    State
 	asset    *grant
 	used     time.Time
+	reported *reported // to Jellyfin, until playback stops
+}
+
+// reported is how a session's playback was last reported.
+type reported struct {
+	itemID string
+	as     jellyfin.Playback
+}
+
+// transcoder is a State for which Jellyfin transcodes.
+type transcoder interface {
+	transcoding() (clientID, deviceID, playSessionID string)
 }
 
 // Sessions are the playback sessions. Any allowed client may see and control every one of them. It is
@@ -376,6 +390,49 @@ func (s *Sessions) Supersede(clientID, ratingKey, id string) (Activity, bool) {
 		x.activity = nil
 	}
 	return latest, listed > 0
+}
+
+// Report returns how to report to Jellyfin what a session is playing: as the transcoding which streams it,
+// if there is one, and otherwise as direct play. It also returns the earlier report which this one does not
+// replace, if any. last says that playback has stopped.
+func (s *Sessions) Report(id, clientID, itemID string, last bool) (jellyfin.Playback, *reported) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.byKey[Key(id)]
+	as := jellyfin.Playback{PlaySessionID: Key(id)}
+	found := false
+	// The stream may belong to another session, as a browser's media requests carry no session identifier.
+	var latest time.Time
+	for _, other := range s.byKey {
+		t, ok := other.state.(transcoder)
+		if !ok || other.itemID != itemID {
+			continue
+		}
+		client, deviceID, playSessionID := t.transcoding()
+		if other == x || client == clientID && other.used.After(latest) {
+			as = jellyfin.Playback{DeviceID: deviceID, PlaySessionID: playSessionID, Transcoding: true}
+			found, latest = true, other.used
+		}
+		if other == x {
+			break
+		}
+	}
+	if x == nil {
+		return as, nil
+	}
+	before := x.reported
+	// A client may end its stream before saying that it has stopped.
+	if last && !found && before != nil && before.itemID == itemID {
+		as = before.as
+	}
+	x.reported = &reported{itemID, as}
+	if last {
+		x.reported = nil
+	}
+	if before != nil && before.as.DeviceID == as.DeviceID && before.as.PlaySessionID == as.PlaySessionID {
+		before = nil
+	}
+	return as, before
 }
 
 // List returns what is playing, in the order it was first listed.
