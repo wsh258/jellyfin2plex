@@ -6,3 +6,4 @@ data
 *.log
 *.crt
 *.key
+e2e

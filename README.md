@@ -264,6 +264,7 @@ src/
 ├── config.ts       # Loading and parsing of environment variables and .env
 └── store.ts        # Persistent storage in /data (state, ID mappings, track selection memory, virtual libraries)
 tests/              # Unit tests using Node's built-in test runner
+e2e/                # End-to-end test against a real Jellyfin server, run in Docker
 ```
 
 ### Local development and testing
@@ -283,7 +284,13 @@ npm run dev   # Runs TypeScript natively with Node 22
 npm start     # Runs the compiled output, dist/src/index.js
 ```
 
-Every push to `main` and every pull request triggers GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), which runs `npm test`.
+#### End-to-end test
+
+`./e2e/run.sh` needs only Docker. It generates a few short videos, sets up a real Jellyfin server with them, starts the image built from this checkout and drives it with a scripted client which identifies itself as the PS5, web and Android apps. It covers browsing and search, direct play, DASH and HLS conversion (decoded with ffmpeg), seeking, subtitles and watch state. It does not use `plex.tv`, so claiming, certificates and sharing are not covered, and it is no substitute for trying a real Plex app.
+
+Set `JELLYFIN_IMAGE` to try another Jellyfin version (`JELLYFIN_IMAGE=jellyfin/jellyfin:10.11.11 ./e2e/run.sh`), or `KEEP=1` to leave the containers running afterwards.
+
+Every push to `main` and every pull request triggers GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), which runs `npm test`, builds the Docker image and runs the end-to-end test against Jellyfin 10.11 and 12.4.
 
 ---
 
