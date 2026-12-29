@@ -71,7 +71,7 @@ func (l *Library) mapAll(items []jellyfin.Item, section *store.Section, o MapOpt
 func (l *Library) mapEach(r *plexapi.Request, items []jellyfin.Item) ([]Metadata, error) {
 	out := make([]Metadata, len(items))
 	for i, item := range items {
-		section, err := l.sectionFor(r.Context(), item)
+		section, err := l.SectionFor(r.Context(), item)
 		if err != nil {
 			return nil, err
 		}
@@ -453,7 +453,7 @@ func (l *Library) describe(r *plexapi.Request, id string) (Metadata, *store.Sect
 	if err != nil {
 		return Metadata{}, nil, err
 	}
-	sec, err := l.sectionFor(ctx, item)
+	sec, err := l.SectionFor(ctx, item)
 	if err != nil {
 		return Metadata{}, nil, err
 	}
@@ -531,7 +531,7 @@ func (l *Library) parent(r *plexapi.Request) (jellyfin.Item, *store.Section, boo
 	if err != nil {
 		return item, nil, false, err
 	}
-	sec, err := l.sectionFor(r.Context(), item)
+	sec, err := l.SectionFor(r.Context(), item)
 	return item, sec, err == nil, err
 }
 

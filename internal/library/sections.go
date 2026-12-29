@@ -140,8 +140,8 @@ func (l *Library) discover(ctx context.Context) ([]store.Section, error) {
 	return l.store.SyncSections(found)
 }
 
-// sectionFor finds the section an item belongs to, or nil if there are none.
-func (l *Library) sectionFor(ctx context.Context, item jellyfin.Item) (*store.Section, error) {
+// SectionFor finds the section an item belongs to, or nil if there are none.
+func (l *Library) SectionFor(ctx context.Context, item jellyfin.Item) (*store.Section, error) {
 	sections, err := l.Refresh(ctx, false)
 	if err != nil {
 		return nil, err

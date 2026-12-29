@@ -160,21 +160,26 @@ type Media struct {
 	VideoProfile          string       `xml:"videoProfile,attr,omitempty" json:"videoProfile,omitempty"`
 	OptimizedForStreaming int          `xml:"optimizedForStreaming,attr" json:"optimizedForStreaming"`
 	HasVoiceActivity      plexapi.Flag `xml:"hasVoiceActivity,attr" json:"hasVoiceActivity"`
+	Selected              plexapi.Flag `xml:"selected,attr,omitempty" json:"selected,omitempty"`
+	Protocol              string       `xml:"protocol,attr,omitempty" json:"protocol,omitempty"`
 	Part                  []Part       `xml:"Part" json:"Part"`
 }
 
 // Part is a file of a Media.
 type Part struct {
 	ID                    int          `xml:"id,attr" json:"id"`
-	Key                   string       `xml:"key,attr" json:"key"`
+	Key                   string       `xml:"key,attr,omitempty" json:"key,omitempty"` // none when transcoding
 	Duration              int64        `xml:"duration,attr,omitempty" json:"duration,omitempty"`
-	File                  string       `xml:"file,attr" json:"file"`
-	Size                  int64        `xml:"size,attr" json:"size"`
+	File                  string       `xml:"file,attr,omitempty" json:"file,omitempty"`
+	Size                  int64        `xml:"size,attr,omitempty" json:"size,omitempty"`
 	Container             string       `xml:"container,attr" json:"container"`
 	VideoProfile          string       `xml:"videoProfile,attr,omitempty" json:"videoProfile,omitempty"`
 	AudioProfile          string       `xml:"audioProfile,attr,omitempty" json:"audioProfile,omitempty"`
 	Has64bitOffsets       plexapi.Flag `xml:"has64bitOffsets,attr" json:"has64bitOffsets"`
 	OptimizedForStreaming plexapi.Flag `xml:"optimizedForStreaming,attr" json:"optimizedForStreaming"`
+	Selected              plexapi.Flag `xml:"selected,attr,omitempty" json:"selected,omitempty"`
+	Protocol              string       `xml:"protocol,attr,omitempty" json:"protocol,omitempty"`
+	Decision              string       `xml:"decision,attr,omitempty" json:"decision,omitempty"`
 	Stream                []Stream     `xml:"Stream" json:"Stream,omitzero"`
 }
 
@@ -215,6 +220,11 @@ type Stream struct {
 	ExtendedDisplayTitle string `xml:"extendedDisplayTitle,attr" json:"extendedDisplayTitle"`
 	Key                  string `xml:"key,attr,omitempty" json:"key,omitempty"`
 	Format               string `xml:"format,attr,omitempty" json:"format,omitempty"`
+
+	// Set only in a playback decision.
+	Decision string       `xml:"decision,attr,omitempty" json:"decision,omitempty"`
+	Location string       `xml:"location,attr,omitempty" json:"location,omitempty"`
+	Burn     plexapi.Flag `xml:"burn,attr,omitempty" json:"burn,omitempty"`
 }
 
 type sectionList struct {

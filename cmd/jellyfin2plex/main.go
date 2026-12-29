@@ -19,6 +19,7 @@ import (
 	"github.com/sam-truscott/jellyfin2plex/internal/jellyfin"
 	"github.com/sam-truscott/jellyfin2plex/internal/library"
 	"github.com/sam-truscott/jellyfin2plex/internal/logx"
+	"github.com/sam-truscott/jellyfin2plex/internal/playback"
 	"github.com/sam-truscott/jellyfin2plex/internal/plexapi"
 	"github.com/sam-truscott/jellyfin2plex/internal/plextv"
 	"github.com/sam-truscott/jellyfin2plex/internal/server"
@@ -61,7 +62,8 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer, ready f
 		return err
 	}
 
-	lib := library.New(jellyfin.New(cfg.JellyfinURL, cfg.JellyfinAPIKey, cfg.JellyfinUsername, log), st, log)
+	jf := jellyfin.New(cfg.JellyfinURL, cfg.JellyfinAPIKey, cfg.JellyfinUsername, log)
+	lib := library.New(jf, st, log)
 	lib.Connect(ctx)
 
 	state := st.State()
@@ -76,9 +78,14 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer, ready f
 		Unclaimed:      func() { access.Reset() },
 	})
 	access = auth.New(st, registrar, log)
+	play := playback.New(playback.Options{Store: st, Jellyfin: jf, Library: lib, Log: log, Watch: access.Watch,
+		ASSSidecar: func() bool { return cfg.ASSSubtitleMode == config.ASSSidecar }})
+	defer play.Close()
 	api := plexapi.New(plexapi.Options{Config: cfg, Store: st, Log: log, Auth: access,
-		Sections: func(ctx context.Context) ([]store.Section, error) { return lib.Refresh(ctx, false) }})
+		Sections:   func(ctx context.Context) ([]store.Section, error) { return lib.Refresh(ctx, false) },
+		Transcodes: play.Transcodes})
 	lib.Register(api)
+	play.Register(api)
 	srv, err = server.New(server.Options{
 		Handler:      api,
 		Log:          log,
