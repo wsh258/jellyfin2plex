@@ -1,6 +1,6 @@
 services:
   jellyfin2plex:
-    build: .
+    image: ghcr.io/sam-truscott/jellyfin2plex:latest
     container_name: jellyfin2plex
     restart: unless-stopped
     security_opt:

@@ -73,11 +73,13 @@ cp .env.example .env
 
 2. Edit `.env` and fill in the required `JELLYFIN_URL` (e.g. `http://192.168.1.100:8096`) and `JELLYFIN_API_KEY` (generate it in the Jellyfin dashboard under API Keys).
 
-3. Build and start the container in the background:
+3. Pull the image and start the container in the background:
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
+
+> **Image**: CI publishes `ghcr.io/sam-truscott/jellyfin2plex` for `amd64` and `arm64` from `main`, once the tests pass. To build from your checkout instead, run `docker build -t ghcr.io/sam-truscott/jellyfin2plex:latest .` before `docker compose up -d`.
 
 > **Network modes**:
 > - **Linux / software router / NAS (recommended)**: `docker-compose.yml` uses `network_mode: host` by default. This allows the host's LAN IP to be detected automatically, supports UDP `32414` GDM LAN discovery, and avoids the overhead of port forwarding.
@@ -87,7 +89,7 @@ docker compose up -d --build
 
 > **The service does not run as root**: the container starts as root only to give the data directory to the unprivileged `node` user (uid and gid 1000), then runs Node as that user. On the host, `./data` therefore belongs to uid 1000, and you may need `sudo` to read or back it up. (With rootless Docker or user namespaces it appears as the corresponding subordinate uid.)
 >
-> **Upgrading**: if you cloned `wsh258/jellyfin2plex`, first run `git remote set-url origin https://github.com/sam-truscott/jellyfin2plex.git`. Then run `git pull`, then `docker compose up -d --build`. Root-owned data from earlier versions is taken over automatically; no manual `chown` is needed. Use the new `docker-compose.yml` as it is, or keep the `CHOWN`, `SETGID` and `SETUID` capabilities if you drop the others.
+> **Upgrading**: if you cloned `wsh258/jellyfin2plex`, first run `git remote set-url origin https://github.com/sam-truscott/jellyfin2plex.git`. Then run `git pull`, `docker compose pull` and `docker compose up -d`. Root-owned data from earlier versions is taken over automatically; no manual `chown` is needed. Use the new `docker-compose.yml` as it is, or keep the `CHOWN`, `SETGID` and `SETUID` capabilities if you drop the others.
 >
 > - To run as another user, set `user: "<uid>:<gid>"` in `docker-compose.yml`. Nothing is then chowned, so run `sudo chown -R <uid>:<gid> ./data` first; the container stops with a message if it cannot write to the directory or read its files.
 > - `PLEX_PORT` and `ADMIN_PORT` must be 1024 or higher with host networking.
