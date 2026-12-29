@@ -14,8 +14,8 @@ This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex
 ## Contents
 
 - [Core features](#core-features)
-- [Playback and subtitle strategy](#playback-and-subtitle-strategy)
 - [Quick start (Docker Compose)](#quick-start-docker-compose)
+- [Playback and subtitle strategy](#playback-and-subtitle-strategy)
 - [PS5 connection and DNS troubleshooting](#ps5-connection-and-dns-troubleshooting)
 - [Sharing and the Jellyfin user](#sharing-and-the-jellyfin-user)
 - [Web admin panel](#web-admin-panel)
@@ -61,26 +61,6 @@ This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex
 
 ---
 
-## Playback and subtitle strategy
-
-| Scenario | PS5 / HTML TV | Plex Web | Android / iOS / Infuse |
-| --- | --- | --- | --- |
-| **Local compatible MP4 (`H.264/HEVC + AAC`)** | Direct Play | Direct Play or DASH, depending on codec | Direct Play |
-| **Local MKV / incompatible audio or video** | Jellyfin hardware transcode → demuxed DASH (near-instant seeking) | Jellyfin transcode → DASH / HLS | Direct Play or local compatibility transcode |
-| **Embedded SRT / TEXT subtitles** | SRT by default from `/transcode/universal/subtitles` (or as specified by `profileExtra`) | ASS by default (libjass rendering supported) | Demuxed from the container during Direct Play (no time spent on full-file extraction) |
-| **Styled ASS / SSA subtitles** | `sidecar` cleaned SRT by default (optional `burn`) | `ASS` soft subtitles or server-side burn-in | Native clients keep ASS and render it directly |
-| **PGS / VOBSUB image subtitles** | Server-side burn-in | Server-side burn-in | Decoded directly by native clients |
-
----
-
-## `.strm` files
-
-`.strm` files are not specifically supported. Such an item is handled like any other, using only what Jellyfin reports about it, and all streaming and transcoding goes through Jellyfin. If Jellyfin has no stream information or duration for it, playback may fail or start in the wrong mode.
-
-Versions which did support them kept a probe cache, `strm-probe.json`, in the data directory. It is deleted at start-up, as it may hold URLs with credentials in them. The `STRM_MODE`, `MAX_TRANSCODES` and `TRANSCODE_DIR` settings are no longer read.
-
----
-
 ## Quick start (Docker Compose)
 
 1. Clone the repository and copy the environment variable template:
@@ -122,6 +102,26 @@ docker compose up -d --build
    - **Claimed** (shows your Plex username)
    - **PubSub online** (shows `Connected`)
    - **plex.direct certificate** (shows `Ready (*.xxxx.plex.direct)`)
+
+---
+
+## `.strm` files
+
+`.strm` files are not specifically supported. Such an item is handled like any other, using only what Jellyfin reports about it, and all streaming and transcoding goes through Jellyfin. If Jellyfin has no stream information or duration for it, playback may fail or start in the wrong mode.
+
+Versions which did support them kept a probe cache, `strm-probe.json`, in the data directory. It is deleted at start-up, as it may hold URLs with credentials in them. The `STRM_MODE`, `MAX_TRANSCODES` and `TRANSCODE_DIR` settings are no longer read.
+
+---
+
+## Playback and subtitle strategy
+
+| Scenario | PS5 / HTML TV | Plex Web | Android / iOS / Infuse |
+| --- | --- | --- | --- |
+| **Local compatible MP4 (`H.264/HEVC + AAC`)** | Direct Play | Direct Play or DASH, depending on codec | Direct Play |
+| **Local MKV / incompatible audio or video** | Jellyfin hardware transcode → demuxed DASH (near-instant seeking) | Jellyfin transcode → DASH / HLS | Direct Play or local compatibility transcode |
+| **Embedded SRT / TEXT subtitles** | SRT by default from `/transcode/universal/subtitles` (or as specified by `profileExtra`) | ASS by default (libjass rendering supported) | Demuxed from the container during Direct Play (no time spent on full-file extraction) |
+| **Styled ASS / SSA subtitles** | `sidecar` cleaned SRT by default (optional `burn`) | `ASS` soft subtitles or server-side burn-in | Native clients keep ASS and render it directly |
+| **PGS / VOBSUB image subtitles** | Server-side burn-in | Server-side burn-in | Decoded directly by native clients |
 
 ---
 
