@@ -2,7 +2,7 @@
 # and rebuilt images, but never moves to a new minor or Alpine version by itself. The tag is not a
 # digest, so it is not byte-for-byte reproducible. Raise it by hand, as the minor stops being updated.
 # Build stage
-FROM node:22.24-alpine3.25 AS builder
+FROM --platform=$BUILDPLATFORM node:22.24-alpine3.25 AS builder
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci --ignore-scripts
