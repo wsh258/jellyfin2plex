@@ -80,6 +80,7 @@ services:
       JELLYFIN_URL: http://192.168.1.100:8096
       JELLYFIN_API_KEY: your_jellyfin_api_key_here
       JELLYFIN_USERNAME: plex
+      PLEX_SERVER_NAME: Jellyfin2Plex
     volumes:
       - data:/data
     logging:
