@@ -85,7 +85,7 @@ services:
       JELLYFIN_URL: http://192.168.1.100:8096
       JELLYFIN_API_KEY: your_jellyfin_api_key_here
       # Recommended: a dedicated non-admin Jellyfin user. Needed to share the server.
-      # JELLYFIN_USERNAME: plex
+      JELLYFIN_USERNAME: plex
     volumes:
       - ./data:/data
     logging:
