@@ -184,11 +184,14 @@ func (w *recorder) ReadFrom(r io.Reader) (int64, error) {
 // Unwrap lets http.ResponseController reach the connection, to flush a stream.
 func (w *recorder) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// Flush implements http.Flusher.
-func (w *recorder) Flush() {
+// FlushError is what http.ResponseController calls. A stream learns from it that its client has gone.
+func (w *recorder) FlushError() error {
 	w.started = true
-	http.NewResponseController(w.ResponseWriter).Flush()
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
+
+// Flush implements http.Flusher.
+func (w *recorder) Flush() { w.FlushError() }
 
 func (w *recorder) fail(status int) {
 	if w.started {

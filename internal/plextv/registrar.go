@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sam-truscott/jellyfin2plex/internal/config"
+	"github.com/sam-truscott/jellyfin2plex/internal/logx"
 	"github.com/sam-truscott/jellyfin2plex/internal/store"
 )
 
@@ -347,7 +348,7 @@ func (r *Registrar) publish(ctx context.Context) {
 		return
 	}
 	if err != nil {
-		r.lastPublishError = err.Error()
+		r.lastPublishError = logx.RedactText(err.Error()) // shown in the admin page
 	} else {
 		r.publishedURIs, r.lastPublishAt, r.lastPublishError = uris, time.Now(), ""
 	}

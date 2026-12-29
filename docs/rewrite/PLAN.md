@@ -59,7 +59,7 @@ and the last lines of logs only.
 | 1 Skeleton | [stage-1](stage-1.md) | Sonnet, medium | done |
 | 2a Server and responses | [stage-2a](stage-2a.md) | Sonnet, high | done |
 | 2b plex.tv and access | [stage-2b](stage-2b.md) | Sonnet, high | done |
-| R2 Review of stage 2 | [review](review.md) | Opus | todo |
+| R2 Review of stage 2 | [review](review.md) | Opus | done |
 | 3a Libraries and metadata | [stage-3a](stage-3a.md) | Sonnet, medium | todo |
 | 3b Hubs, search, queues | [stage-3b](stage-3b.md) | Sonnet, medium | todo |
 | 4a Decisions and direct play | [stage-4a](stage-4a.md) | Sonnet, high | todo |

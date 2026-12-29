@@ -64,3 +64,14 @@ func TestEventStreamNeedsAToken(t *testing.T) {
 		t.Error(w.Code)
 	}
 }
+
+type brokenWriter struct{ *httptest.ResponseRecorder }
+
+func (brokenWriter) FlushError() error { return io.ErrClosedPipe }
+
+func TestAStreamLearnsThatItsClientHasGone(t *testing.T) {
+	w := &recorder{ResponseWriter: brokenWriter{httptest.NewRecorder()}}
+	if err := http.NewResponseController(w).Flush(); err != io.ErrClosedPipe {
+		t.Error(err)
+	}
+}

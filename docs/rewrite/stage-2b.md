@@ -34,3 +34,5 @@
 - Tests use `plextv/plextvtest` (in-memory plex.tv) under `testing/synctest`.
 - e2e with `Dockerfile.go`: claimed through the fake. Tests send `TOKENS.server`; `auth.test.mjs` leaves the share off
   (files run in parallel). The TypeScript image stays unclaimed.
+- R2 left open, as in TypeScript: clients which never read responses are not dropped; a new share may get one 401 while
+  a sync runs; a restart during a certificate request delays the next by 24h. 6: redact `Claim`/`StartPINLogin` errors.

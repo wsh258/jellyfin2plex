@@ -667,3 +667,15 @@ func TestACertificateWhichIsNotOursOrNeverReadyIsRefused(t *testing.T) {
 		}
 	})
 }
+
+func TestThePublishErrorShownHoldsNoToken(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.fake.On("publish", answer(plextvtest.Reply{Err: errors.New("bad Location https://plex.tv/?X-Plex-Token=hunter2")}))
+		f.claim(t, "claim-a")
+		shown := f.Status().LastPublishError
+		if !strings.Contains(shown, "bad Location") || strings.Contains(shown, "hunter2") {
+			t.Error(shown)
+		}
+	})
+}
