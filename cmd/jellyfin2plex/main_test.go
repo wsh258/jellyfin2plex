@@ -14,7 +14,8 @@ import (
 func TestServeIdentityAndStop(t *testing.T) {
 	values := map[string]string{
 		"JELLYFIN_URL": "http://jf", "JELLYFIN_API_KEY": "key", "JELLYFIN_USERNAME": "viewer",
-		"PLEX_PORT": "0", "DATA_DIR": t.TempDir(),
+		"PLEX_PORT": "0", "DATA_DIR": t.TempDir(), "ADMIN_PORT": strconv.Itoa(freePort(t)),
+		"ENABLE_GDM": "false",
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -50,6 +51,17 @@ func TestServeIdentityAndStop(t *testing.T) {
 			t.Errorf("Accept %q: %s", accept, body)
 		}
 	}
+	// The admin page is on its own port, and not on the Plex one.
+	for at, want := range map[string]int{values["ADMIN_PORT"]: http.StatusOK, strconv.Itoa(port): http.StatusUnauthorized} {
+		res, err := http.Get("http://127.0.0.1:" + at + "/admin.js")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Error("admin page on", at, res.Status)
+		}
+	}
 	// Unclaimed, so no token gets any further.
 	for method, want := range map[string]int{"GET": http.StatusUnauthorized, "OPTIONS": http.StatusOK} {
 		req, _ := http.NewRequest(method, "http://127.0.0.1:"+strconv.Itoa(port)+"/library/sections", nil)
@@ -77,6 +89,15 @@ func TestServeIdentityAndStop(t *testing.T) {
 	if healthcheck(port) == nil {
 		t.Error("healthy after stopping")
 	}
+}
+
+func freePort(t *testing.T) int {
+	l, err := net.Listen("tcp4", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
 }
 
 func TestRunRequiresSettings(t *testing.T) {

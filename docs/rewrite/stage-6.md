@@ -18,4 +18,8 @@ an earlier hand over says.
 
 ## Hand over
 
-_Not started._
+- `internal/admin`: page in `static/`, routes `/api/status`, `/api/pin/start`, `/api/unclaim`; wired in `main`.
+- Manual claim-code entry, republish, certificate, library refresh and settings are gone: README must say so.
+  `PLEX_CLAIM` still claims with a code.
+- The token is `ADMIN_TOKEN`, else `DATA_DIR/admin-token` (logged once). `ADMIN_PORT=0` disables.
+- No Go test runs `admin.js`; e2e runs with `ADMIN_PORT=0`.

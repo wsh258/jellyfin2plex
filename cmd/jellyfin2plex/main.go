@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sam-truscott/jellyfin2plex/internal/admin"
 	"github.com/sam-truscott/jellyfin2plex/internal/auth"
 	"github.com/sam-truscott/jellyfin2plex/internal/config"
 	"github.com/sam-truscott/jellyfin2plex/internal/jellyfin"
@@ -97,6 +98,20 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer, ready f
 	if err != nil {
 		return err
 	}
+	// Before anything is served, so that a port in use or an unusable token ends the start.
+	var (
+		adminToken    string
+		adminListener net.Listener
+	)
+	if cfg.AdminPort != 0 {
+		if adminToken, err = admin.ResolveToken(cfg.DataDir, cfg.AdminToken, log); err != nil {
+			return err
+		}
+		if adminListener, err = net.Listen("tcp4", ":"+strconv.Itoa(cfg.AdminPort)); err != nil {
+			return fmt.Errorf("admin page: %w", err)
+		}
+		defer adminListener.Close()
+	}
 	listener, err := net.Listen("tcp4", ":"+strconv.Itoa(cfg.PlexPort))
 	if err != nil {
 		return err
@@ -107,11 +122,12 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer, ready f
 		ready(listener.Addr())
 	}
 
-	failed := make(chan error, 1)
+	failed := make(chan error, 2) // one for each server
 	go func() { failed <- srv.Serve(listener) }()
 	registrar.Start() // once srv can be given a certificate
+	var gdm *plextv.GDM
 	if cfg.EnableGDM {
-		gdm, err := plextv.StartGDM(plextv.GDMOptions{Name: cfg.PlexServerName,
+		gdm, err = plextv.StartGDM(plextv.GDMOptions{Name: cfg.PlexServerName,
 			Port: cmp.Or(cfg.AdvertisePort, cfg.PlexPort), MachineIdentifier: state.MachineIdentifier, Log: log})
 		if err != nil {
 			log.Warn("GDM LAN discovery is unavailable", "err", err)
@@ -119,12 +135,23 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer, ready f
 			defer gdm.Close()
 		}
 	}
+	if adminListener != nil {
+		adminServer := admin.NewServer(admin.New(admin.Options{
+			Token: adminToken, Config: cfg, Log: log, Store: st, Registrar: registrar, Jellyfin: jf,
+			Sessions:  play.Sessions.List,
+			GDMActive: func() bool { return gdm != nil && gdm.Active() },
+			RealCert:  srv.HasRealCert,
+		}))
+		defer adminServer.Close()
+		go func() { failed <- adminServer.Serve(admin.Limit(adminListener)) }()
+		log.Info("Admin page listening", "address", adminListener.Addr().String())
+	}
 	select {
 	case err = <-failed:
 	case <-ctx.Done():
 		log.Info("Shutting down")
-		srv.Close()
 	}
+	srv.Close()
 	registrar.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil

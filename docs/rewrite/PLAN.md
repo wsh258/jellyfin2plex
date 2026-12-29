@@ -67,7 +67,7 @@ and the last lines of logs only.
 | 4c Subtitles and watch state | [stage-4c](stage-4c.md) | Sonnet, high | done |
 | R4 Review of stage 4 | [review](review.md) | Opus | done |
 | 5 Presence and discovery | [stage-5](stage-5.md) | Sonnet, medium | done |
-| 6 Admin page | [stage-6](stage-6.md) | Sonnet, medium | todo |
+| 6 Admin page | [stage-6](stage-6.md) | Sonnet, medium | done |
 | 7 Harden and switch over | [stage-7](stage-7.md) | Sonnet, medium | todo |
 
 After R4, the user checks playback with Plex Web on a real account.
