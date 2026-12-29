@@ -63,15 +63,39 @@ This is a fork of [wsh258/jellyfin2plex](https://github.com/wsh258/jellyfin2plex
 
 ## Quick start (Docker Compose)
 
-1. Clone the repository and copy the environment variable template:
+1. In a new, empty directory, create a Compose file (for example `compose.yaml`) like this:
 
-```bash
-git clone https://github.com/sam-truscott/jellyfin2plex.git
-cd jellyfin2plex
-cp .env.example .env
+```yaml
+services:
+  jellyfin2plex:
+    image: ghcr.io/sam-truscott/jellyfin2plex:latest
+    container_name: jellyfin2plex
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    # Needed only while the container starts, to set up /data and drop root
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    network_mode: host
+    environment:
+      JELLYFIN_URL: http://192.168.1.100:8096
+      JELLYFIN_API_KEY: your_jellyfin_api_key_here
+      # Recommended: a dedicated non-admin Jellyfin user. Needed to share the server.
+      # JELLYFIN_USERNAME: plex
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 ```
 
-2. Edit `.env` and fill in the required `JELLYFIN_URL` (e.g. `http://192.168.1.100:8096`) and `JELLYFIN_API_KEY` (generate it in the Jellyfin dashboard under API Keys).
+2. Set `JELLYFIN_URL` to your Jellyfin server and `JELLYFIN_API_KEY` to a key generated in the Jellyfin dashboard under API Keys. Any of the [environment variables](#environment-variables) can be added under `environment`.
 
 3. Pull the image and start the container in the background:
 
@@ -79,26 +103,28 @@ cp .env.example .env
 docker compose up -d
 ```
 
-> **Image**: CI publishes `ghcr.io/sam-truscott/jellyfin2plex` for `amd64` and `arm64` from `main`, once the tests pass. To build from your checkout instead, run `docker build -t ghcr.io/sam-truscott/jellyfin2plex:latest .` before `docker compose up -d`.
+> **Image**: CI publishes `ghcr.io/sam-truscott/jellyfin2plex` for `amd64` and `arm64` from `main`, once the tests pass. To build from source instead, clone this repository and run `docker build -t ghcr.io/sam-truscott/jellyfin2plex:latest .` before `docker compose up -d`.
 
 > **Network modes**:
-> - **Linux / software router / NAS (recommended)**: `docker-compose.yml` uses `network_mode: host` by default. This allows the host's LAN IP to be detected automatically, supports UDP `32414` GDM LAN discovery, and avoids the overhead of port forwarding.
-> - **Windows / macOS Docker Desktop or bridge mode**: edit `docker-compose.yml`, comment out `network_mode: host` and uncomment `ports` (`32400/tcp`, `32401/tcp`, `32414/udp`). Also set `ADVERTISE_IP=your host's LAN IP` explicitly in `.env` (e.g. `192.168.1.100`).
+> - **Linux / software router / NAS (recommended)**: the example uses `network_mode: host`. This allows the host's LAN IP to be detected automatically, supports UDP `32414` GDM LAN discovery, and avoids the overhead of port forwarding.
+> - **Windows / macOS Docker Desktop or bridge mode**: replace `network_mode: host` with `ports: ["32400:32400/tcp", "32401:32401/tcp", "32414:32414/udp"]`. Also set `ADVERTISE_IP` under `environment` to your host's LAN IP (e.g. `192.168.1.100`).
 
-> **Persistent data volume (`/data`)**: `docker-compose.yml` mounts `./data:/data` by default. It holds the claim state (`state.json`), rating key mappings (`idmap.json`) and the generated admin token (`admin-token`), so your configuration survives upgrading and rebuilding the container. These files, and the TLS key `plex.key`, are readable by their owner only, and files left open by earlier versions are tightened at start-up. A data directory which the service creates is private too; the permissions of an existing directory are not changed.
+> **Persistent data volume (`/data`)**: the example mounts `./data:/data`. It holds the claim state (`state.json`), rating key mappings (`idmap.json`) and the generated admin token (`admin-token`), so your configuration survives upgrading and rebuilding the container. These files, and the TLS key `plex.key`, are readable by their owner only, and files left open by earlier versions are tightened at start-up. A data directory which the service creates is private too; the permissions of an existing directory are not changed.
 
 > **The service does not run as root**: the container starts as root only to give the data directory to the unprivileged `node` user (uid and gid 1000), then runs Node as that user. On the host, `./data` therefore belongs to uid 1000, and you may need `sudo` to read or back it up. (With rootless Docker or user namespaces it appears as the corresponding subordinate uid.)
 >
-> **Upgrading**: if you cloned `wsh258/jellyfin2plex`, first run `git remote set-url origin https://github.com/sam-truscott/jellyfin2plex.git`. Then run `git pull`, `docker compose pull` and `docker compose up -d`. Root-owned data from earlier versions is taken over automatically; no manual `chown` is needed. Use the new `docker-compose.yml` as it is, or keep the `CHOWN`, `SETGID` and `SETUID` capabilities if you drop the others.
+> **Upgrading**: run `docker compose pull`, then `docker compose up -d`. Root-owned data from earlier versions is taken over automatically; no manual `chown` is needed.
 >
-> - To run as another user, set `user: "<uid>:<gid>"` in `docker-compose.yml`. Nothing is then chowned, so run `sudo chown -R <uid>:<gid> ./data` first; the container stops with a message if it cannot write to the directory or read its files.
+> If you run from a clone of `wsh258/jellyfin2plex`, first run `git remote set-url origin https://github.com/sam-truscott/jellyfin2plex.git` and `git pull`. Your `.env` and `./data` carry on working.
+>
+> - To run as another user, set `user: "<uid>:<gid>"` in the Compose file. Nothing is then chowned, so run `sudo chown -R <uid>:<gid> ./data` first; the container stops with a message if it cannot write to the directory or read its files.
 > - `PLEX_PORT` and `ADMIN_PORT` must be 1024 or higher with host networking.
 
 4. Open the admin panel and **claim the server with your Plex account** (required for PS5):
    - In a browser, go to `http://<host IP>:32401`;
-   - Enter the admin token when asked. It is `ADMIN_TOKEN` if you set it; otherwise a random token is generated on first start, printed once in the log and saved to `data/admin-token` (in Docker: `docker compose exec -u node jellyfin2plex cat /data/admin-token`; leave out `-u node` if you set `user:` in `docker-compose.yml`. Without it, `exec` runs as root, which is not allowed to read the file);
+   - Enter the admin token when asked. It is `ADMIN_TOKEN` if you set it; otherwise a random token is generated on first start, printed once in the log and saved to `data/admin-token` (in Docker: `docker compose exec -u node jellyfin2plex cat /data/admin-token`; leave out `-u node` if you set `user:` in the Compose file. Without it, `exec` runs as root, which is not allowed to read the file);
    - Click **Claim with Plex login (OAuth PIN)**, then sign in and authorise on the `app.plex.tv` page that opens;
-   - Alternatively, get a `claim-xxxx` code from `https://plex.tv/claim` (valid for 4 minutes), then either enter it in the admin panel or set it as `PLEX_CLAIM` in `.env` and restart.
+   - Alternatively, get a `claim-xxxx` code from `https://plex.tv/claim` (valid for 4 minutes), then either enter it in the admin panel or set it as `PLEX_CLAIM` under `environment` and run `docker compose up -d` again.
 
 5. Wait about 15–30 seconds, then confirm in the admin panel that all three of these are green / ready:
    - **Claimed** (shows your Plex username)
