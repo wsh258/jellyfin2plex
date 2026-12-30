@@ -10,6 +10,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { handleMediaProviders } from '../src/plex/routes/server.js';
 import type { PlexRequestContext } from '../src/plex/auth.js';
 import type { PlexDeps } from '../src/plex/types.js';
+import { buildPlexContext } from '../src/plex/auth.js';
+
 
 
 
@@ -55,4 +57,16 @@ test('/media/providers tells clients where to send the timeline', async (t) => {
     deps as unknown as PlexDeps,
   );
   assert.match(body, /"key":"\/:\/timeline"[^}]*"type":"timeline"/);
+});
+
+function contextFrom(t: TestContext, address: string, env: Record<string, string> = {}) {
+  const config = loadConfig({ JELLYFIN_URL: 'http://jf.test', JELLYFIN_API_KEY: 'k', DATA_DIR: tempDir(t), ...env });
+  const req = { url: '/library/sections', headers: {}, socket: { remoteAddress: address } };
+  return buildPlexContext(req as unknown as IncomingMessage, config, new Store(config.dataDir));
+}
+
+test('ALLOW_UNAUTHENTICATED_LAN does not open an unclaimed server to the internet', (t) => {
+  const env = { ALLOW_UNAUTHENTICATED_LAN: 'true' };
+  assert.equal(contextFrom(t, '8.8.8.8', env).authenticated, false);
+  assert.equal(contextFrom(t, '192.168.1.50', env).authenticated, true);
 });
