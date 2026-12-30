@@ -8,6 +8,7 @@ import { test, type TestContext } from 'node:test';
 import { convertedAudioBitrate, decideWithLimits, scaledSize, videoShare } from '../src/plex/playback/limits.js';
 import { createAdminHandler, type AdminContext } from '../src/admin/ui.js';
 import {
+  cleanSubtitleText,
   disposePlaybackManagers,
   handleTranscodeSessionAsset,
   hlsUrlSigner,
@@ -217,4 +218,12 @@ test('asset URLs carry a random token and a signature, not the session ID', asyn
   };
   assert.equal(await status('abc', 'stream'), 404);
   assert.equal(await status(issueAssetToken('abc', 'item-2'), 'stream'), 404);
+});
+
+test('cleaning a hostile subtitle takes linear time', () => {
+  const started = performance.now();
+  cleanSubtitleText('{\\'.repeat(128 * 1024), 'srt');
+  cleanSubtitleText(`00:00:01.000 --> 00:00:02.000${' '.repeat(256 * 1024)}x`, 'vtt');
+  assert.ok(performance.now() - started < 2000);
+  assert.equal(cleanSubtitleText('{\\an8}Hello\\Nthere', 'srt').trim(), 'Hello\nthere');
 });

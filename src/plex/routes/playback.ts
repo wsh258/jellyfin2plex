@@ -101,6 +101,9 @@ const sessionDecisions = new Map<string, StoredPlayDecision>();
 // Generous because a paused player which sends no ping makes no requests at all.
 const ASSET_IDLE_MS = 30 * 60 * 1000;
 const SIGNATURE_PARAM = 'j2pSig';
+// ASS files can embed fonts, so this is far above any plain subtitle.
+const SUBTITLE_MAX_BYTES = 32 * 1024 * 1024;
+
 // What Jellyfin's HLS output references, relative to /videos/{itemId}/.
 const HLS_ASSET_PATHS = [
   /^(?:main|live)\.m3u8$/,
@@ -325,10 +328,12 @@ export function subtitleContentType(format: SoftSubtitleFormat): string {
  */
 export function cleanSubtitleText(raw: string, format: SoftSubtitleFormat): string {
   if (format === 'ass') return raw;
+  // Subtitles come from untrusted media, so every pattern here has to run in linear time: a match must not
+  // be able to start at each of many positions and then scan the same long run again.
   let cleaned = raw
     .replace(/^\uFEFF/, '')
     .replace(/\r\n?/g, '\n')
-    .replace(/\{\\[^}]*\}/g, '')
+    .replace(/\{\\[^{}]*\}/g, '')
     .replace(/\\N/g, '\n')
     .replace(/\\n/g, '\n')
     .replace(/\\h/g, ' ');
@@ -339,8 +344,8 @@ export function cleanSubtitleText(raw: string, format: SoftSubtitleFormat): stri
       .map((line) =>
         line.includes('-->')
           ? line
-              .replace(/\s+region:[^\s]+/gi, '')
-              .replace(/\s+line:\d+%/gi, '')
+              .replace(/(?<!\s)\s+region:[^\s]+/gi, '')
+              .replace(/(?<!\s)\s+line:\d+%/gi, '')
               .trimEnd()
           : line,
       )
@@ -349,6 +354,25 @@ export function cleanSubtitleText(raw: string, format: SoftSubtitleFormat): stri
       .replace(/^(WEBVTT[^\n]*)\n(?!\n)/, '$1\n\n');
   }
   return cleaned;
+}
+
+/** The body as text, or undefined once it proves longer than a subtitle may be. */
+async function readSubtitleText(upstream: Response): Promise<string | undefined> {
+  if (!upstream.body) return '';
+  const reader = upstream.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return new TextDecoder().decode(Buffer.concat(chunks, length));
+    length += value.length;
+    if (length > SUBTITLE_MAX_BYTES) {
+      await reader.cancel().catch(() => {});
+      log.warn('Refused an oversized subtitle', { limitBytes: SUBTITLE_MAX_BYTES });
+      return undefined;
+    }
+    chunks.push(value);
+  }
 }
 
 function getSelectedStreams(item: JellyfinItem, source: JellyfinMediaSource, ratingKey: string, deps: PlexDeps) {
@@ -2297,7 +2321,11 @@ export async function handleStreamSubtitle(
       sendHttpError(res, upstream.status);
       return;
     }
-    const rawText = await upstream.text();
+    const rawText = await readSubtitleText(upstream);
+    if (rawText === undefined) {
+      sendHttpError(res, 502, 'Subtitle too large');
+      return;
+    }
     const cleaned = cleanSubtitleText(rawText, ext);
     const buf = Buffer.from(cleaned, 'utf8');
     log.info('Serving subtitle', {
@@ -2440,7 +2468,11 @@ export async function handleTranscodeSubtitles(
       sendHttpError(res, upstream.status);
       return;
     }
-    const rawText = await upstream.text();
+    const rawText = await readSubtitleText(upstream);
+    if (rawText === undefined) {
+      sendHttpError(res, 502, 'Subtitle too large');
+      return;
+    }
     const cleaned = cleanSubtitleText(rawText, finalExt);
     const buf = Buffer.from(cleaned, 'utf8');
     log.info('Serving subtitle', {
