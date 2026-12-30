@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isBiliSection } from '../bilibili/ids.js';
 import { isLiveSection } from '../live/ids.js';
 import { createLogger } from '../logger.js';
+import { answerFailure, BadRequestError, parseRequestUrl } from '../net/requestTarget.js';
 import { authenticateRequest, buildPlexContext } from './auth.js';
 import {
   handleContinueWatching,
@@ -73,14 +74,17 @@ export function createPlexHandler(options: PlexRouterOptions): (req: IncomingMes
 
   return (req: IncomingMessage, res: ServerResponse) => {
     void dispatch(req, res, deps, handleAdmin).catch((err) => {
+      if (err instanceof BadRequestError) {
+        log.debug('Bad request', { method: req.method, err: err.message });
+        answerFailure(res, 400);
+        return;
+      }
       log.error('Unhandled request error', {
         method: req.method,
         url: req.url,
         err: err instanceof Error ? err.message : String(err),
       });
-      if (!res.headersSent) {
-        sendHttpError(res, 500, 'Internal Server Error');
-      }
+      answerFailure(res, 500);
     });
   };
 }
@@ -92,6 +96,7 @@ async function dispatch(
   handleAdmin?: (req: IncomingMessage, res: ServerResponse, pathname: string) => Promise<boolean>,
 ): Promise<void> {
   setPlexCorsHeaders(req, res);
+  parseRequestUrl(req); // Malformed requests are refused before anything else, preflights included.
 
   if (req.method === 'OPTIONS') {
     res.statusCode = 200;
@@ -124,7 +129,10 @@ async function dispatch(
   }
 
   // Allow active transcode session segments even if a native player omits X-Plex-Token on segment fetches.
-  const isTranscodeSegment = /^\/(?:video|music|audio)\/:\/transcode\/universal\/session\/[^/]+\/.+$/.test(pathname);
+  // The session component is a random token made here, checked by handleTranscodeSessionAsset.
+  const isTranscodeSegment =
+    (method === 'GET' || method === 'HEAD') &&
+    /^\/(?:video|music|audio)\/:\/transcode\/universal\/session\/[^/]+\/.+$/.test(pathname);
   if (!isTranscodeSegment) {
     const ok = await authenticateRequest(ctx, deps);
     if (!ok) {

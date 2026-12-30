@@ -21,6 +21,13 @@ export interface DecisionInput {
   profileName: string;
   preferAssSidecar?: boolean;
   isRemoteStrm?: boolean;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  maxWidth?: number;
+  maxHeight?: number;
+  bitDepth?: number;
+  maxBitDepth?: number;
+  maxAudioChannels?: number;
 }
 
 export interface PlaybackDecision {
@@ -40,6 +47,11 @@ export interface PlaybackDecision {
   transcodeDecisionText?: string;
   burnSubtitles: boolean;
   reasons: string[];
+  /** Set, with maxHeight, only if the picture has to be scaled down. */
+  maxWidth?: number;
+  maxHeight?: number;
+  maxAudioChannels?: number;
+  maxVideoBitrateKbps?: number;
 }
 
 export function classifyClient(
@@ -134,6 +146,29 @@ export function decidePlayback(input: DecisionInput): PlaybackDecision {
     reasons.push(`Source bitrate ${input.sourceBitrateKbps} kbps exceeds limit ${input.maxVideoBitrateKbps} kbps.`);
   }
 
+  // The height has some slack: 1920x1088 is how some 1080p films are stored.
+  const oversized = Boolean(
+    input.maxWidth &&
+      input.maxHeight &&
+      ((input.sourceWidth ?? 0) > input.maxWidth || (input.sourceHeight ?? 0) > input.maxHeight + 8),
+  );
+  if (oversized) {
+    directPlayOk = false;
+    reasons.push(
+      `Source resolution ${input.sourceWidth}x${input.sourceHeight} exceeds limit ${input.maxWidth}x${input.maxHeight}.`,
+    );
+  }
+  const tooDeep = Boolean(input.maxBitDepth && (input.bitDepth ?? 0) > input.maxBitDepth);
+  if (tooDeep) {
+    directPlayOk = false;
+    reasons.push(`Video bit depth ${input.bitDepth} exceeds limit ${input.maxBitDepth}.`);
+  }
+  const tooManyChannels = Boolean(input.maxAudioChannels && input.audioChannels > input.maxAudioChannels);
+  if (tooManyChannels) {
+    directPlayOk = false;
+    reasons.push(`Audio channels ${input.audioChannels} exceed limit ${input.maxAudioChannels}.`);
+  }
+
   if (directPlayOk) {
     if (clientKind === 'playstation') {
       if (container !== 'mp4') {
@@ -201,10 +236,12 @@ export function decidePlayback(input: DecisionInput): PlaybackDecision {
     (clientKind === 'web'
       ? videoCodec === 'h264'
       : ['h264', 'hevc'].includes(videoCodec)) &&
-    !bitrateExceeded;
+    !bitrateExceeded &&
+    !oversized &&
+    !tooDeep;
 
   const targetProtocol = input.protocol === 'dash' ? 'dash' : input.protocol === 'http' ? 'http' : 'hls';
-  const canCopyAudio =
+  const codecCopyable =
     targetProtocol === 'hls'
       ? clientKind === 'web'
         ? audioCodec === 'aac'
@@ -214,6 +251,8 @@ export function decidePlayback(input: DecisionInput): PlaybackDecision {
         : clientKind === 'playstation'
           ? ['aac', 'ac3', 'eac3'].includes(audioCodec)
           : ['aac', 'ac3', 'eac3', 'dca', 'flac', 'opus'].includes(audioCodec);
+
+  const canCopyAudio = codecCopyable && !tooManyChannels;
 
   const targetContainer = targetProtocol === 'dash' ? 'mp4' : targetProtocol === 'http' ? 'mkv' : 'mpegts';
   const targetVideoCodec = canCopyVideo ? videoCodec : 'h264';
@@ -236,5 +275,9 @@ export function decidePlayback(input: DecisionInput): PlaybackDecision {
     transcodeDecisionText: 'Direct play not available; Conversion OK.',
     burnSubtitles,
     reasons,
+    maxWidth: oversized ? input.maxWidth : undefined,
+    maxHeight: oversized ? input.maxHeight : undefined,
+    maxAudioChannels: input.maxAudioChannels,
+    maxVideoBitrateKbps: input.maxVideoBitrateKbps,
   };
 }

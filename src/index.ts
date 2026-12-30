@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { handleAdminRequest } from './admin/ui.js';
+import { createAdminHandler, handleAdminRequest } from './admin/ui.js';
 import { BilibiliClient } from './bilibili/client.js';
 import { LiveAggregatorClient } from './live/client.js';
 import { loadConfig } from './config.js';
@@ -100,16 +100,7 @@ async function main(): Promise<void> {
 
   let adminServer: http.Server | null = null;
   if (config.adminPort > 0) {
-    adminServer = http.createServer((req, res) => {
-      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
-      const pathname = url.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
-      void handleAdminRequest(req, res, pathname, '', adminCtx).then((handled) => {
-        if (!handled && !res.headersSent) {
-          res.statusCode = 404;
-          res.end('Not Found');
-        }
-      });
-    });
+    adminServer = http.createServer(createAdminHandler(adminCtx));
     await new Promise<void>((resolve, reject) => {
       adminServer!.once('error', reject);
       adminServer!.listen(config.adminPort, '0.0.0.0', () => {
@@ -117,6 +108,8 @@ async function main(): Promise<void> {
         resolve();
       });
     });
+    // An unheard 'error' after startup (e.g. a failed accept) would end the process.
+    adminServer.on('error', (err) => log.error('Admin server error', { err: err.message }));
     log.info('Admin Web UI listening', { url: `http://0.0.0.0:${config.adminPort}` });
   }
 

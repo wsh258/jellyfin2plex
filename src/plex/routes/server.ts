@@ -203,7 +203,8 @@ export async function handleMediaProviders(
           { flavor: 'universal', key: '/playlists', type: 'playlist' },
           { flavor: 'universal', key: '/playQueues', type: 'playqueue' },
           { key: '/library/collections', type: 'collection' },
-          { scrobbleKey: '/:/scrobble', type: 'watched', unscrobbleKey: '/:/unscrobble' },
+          // Plex Web reports no progress unless told where to send it.
+          { key: '/:/timeline', scrobbleKey: '/:/scrobble', type: 'timeline', unscrobbleKey: '/:/unscrobble' },
         ],
       },
     ],
@@ -401,7 +402,7 @@ export function handlePrefs(req: IncomingMessage, res: ServerResponse, deps: Ple
       summary: '',
       type: 'text',
       default: '',
-      value: deps.config.transcodeDir,
+      value: '', // The real directory is a server path, which clients have no use for.
       hidden: false,
       advanced: true,
       group: 'transcoder',

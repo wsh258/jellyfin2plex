@@ -41,6 +41,12 @@ function resolveJellyfinAssetUrl(rawUri: string, baseVideoUrl: string, apiKey: s
   return full.toString();
 }
 
+/** The picture size a master playlist names, if it names one. */
+export function extractMasterSize(masterM3u8: string): { width: number; height: number } | undefined {
+  const m = masterM3u8.match(/RESOLUTION=(\d+)x(\d+)/i);
+  return m ? { width: Number(m[1]), height: Number(m[2]) } : undefined;
+}
+
 export function parseJellyfinHlsPlaylist(mainM3u8: string, baseVideoUrl: string, apiKey: string): ParsedHlsPlaylist {
   const lines = mainM3u8.split(/\r?\n/);
   let initUrl = '';

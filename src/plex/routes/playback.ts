@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
@@ -24,6 +25,7 @@ import {
   makeStreamId,
   mapJellyfinItemToPlex,
   mapJellyfinStreamsToPlex,
+  videoResolutionLabel,
   normalizeAudioCodec,
   normalizeContainer,
   normalizeSubtitleCodec,
@@ -33,13 +35,22 @@ import {
 } from '../mapper.js';
 import { buildSplitDashMpd, DashManager, isFfmpegAvailable, sanitizeSessionId } from '../playback/dashManager.js';
 import { LocalHlsManager } from '../playback/localHlsManager.js';
-import { classifyClient, decidePlayback, type ClientKind, type PlaybackDecision } from '../playback/decision.js';
+import { classifyClient, type ClientKind, type DecisionInput, type PlaybackDecision } from '../playback/decision.js';
 import {
   buildTimelineDashMpd,
   extractMasterCodecs,
   JellyfinDashManager,
   parseJellyfinHlsPlaylist,
+  extractMasterSize,
 } from '../playback/jellyfinDash.js';
+import {
+  convertedAudioBitrate,
+  decideWithLimits,
+  lowerLimit,
+  scaledSize,
+  videoShare,
+  type AskedLimits,
+} from '../playback/limits.js';
 import {
   enrichStrmItemIfNeeded,
   invalidateDirectStrmUrl,
@@ -62,6 +73,15 @@ interface HlsProxySession {
   upstreamMasterUrl: string;
   apiKey: string;
   lastAccess: number;
+  stopEncoding: () => Promise<void>;
+}
+
+/** The unguessable path component under which one session's assets are served without a Plex token. */
+interface AssetGrant {
+  token: string;
+  sessionId: string;
+  itemKey: string;
+  lastAccess: number;
 }
 
 interface StoredPlayDecision {
@@ -78,6 +98,23 @@ interface StoredPlayDecision {
 
 const hlsSessions = new Map<string, HlsProxySession>();
 const sessionDecisions = new Map<string, StoredPlayDecision>();
+// Generous because a paused player which sends no ping makes no requests at all.
+const ASSET_IDLE_MS = 30 * 60 * 1000;
+const SIGNATURE_PARAM = 'j2pSig';
+// ASS files can embed fonts, so this is far above any plain subtitle.
+const SUBTITLE_MAX_BYTES = 32 * 1024 * 1024;
+
+// What Jellyfin's HLS output references, relative to /videos/{itemId}/.
+const HLS_ASSET_PATHS = [
+  /^(?:main|live)\.m3u8$/,
+  /^hls1?\/[A-Za-z0-9_-]+\/(?:-1|\d+)\.(?:ts|mp4|m4s|aac|m4a|mp3)$/,
+  /^[A-Za-z0-9_-]+\/Subtitles\/\d+\/(?:subtitles\.m3u8|[Ss]tream\.vtt)$/,
+  /^Trickplay\/\d+\/(?:tiles\.m3u8|\d+\.jpg)$/,
+];
+const urlSigningKey = crypto.randomBytes(32);
+const assetGrants = new Map<string, AssetGrant>();
+const assetTokensBySession = new Map<string, string>();
+let sweepTimer: NodeJS.Timeout | null = null;
 let sharedJellyfinDash: JellyfinDashManager | null = null;
 let sharedBilibiliDash: BilibiliDashManager | null = null;
 let sharedLiveRemux: LiveRemuxManager | null = null;
@@ -120,6 +157,12 @@ export function getLocalHlsManager(transcodeDir?: string): LocalHlsManager {
 }
 
 export function disposePlaybackManagers(): void {
+  if (sweepTimer) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
+  assetGrants.clear();
+  assetTokensBySession.clear();
   sharedJellyfinDash?.dispose();
   sharedJellyfinDash = null;
   sharedBilibiliDash?.dispose();
@@ -132,6 +175,75 @@ export function disposePlaybackManagers(): void {
   sharedLocalHls = null;
   hlsSessions.clear();
   sessionDecisions.clear();
+}
+
+/** Stops everything served under a token, so that nothing is left which its URLs could reach. */
+function stopAssets(token: string): Promise<void> {
+  getJellyfinDashManager().stopSession(token);
+  getBilibiliDashManager().stopSession(token);
+  getLiveRemuxManager().stopSession(token);
+  getLocalDashManager().stopSession(token);
+  getLocalHlsManager().stopSession(token);
+  const hls = hlsSessions.get(token);
+  hlsSessions.delete(token);
+  return hls ? hls.stopEncoding().catch(() => {}) : Promise.resolve();
+}
+
+function revokeAssetToken(token: string): Promise<void> {
+  const grant = assetGrants.get(token);
+  if (grant) {
+    assetGrants.delete(token);
+    if (assetTokensBySession.get(grant.sessionId) === token) assetTokensBySession.delete(grant.sessionId);
+  }
+  return stopAssets(token);
+}
+
+/**
+ * The token for a session's asset URLs, replaced when the session moves on to another item. The playback
+ * managers know the session by it; the client's own session ID, which may be easy to guess, is in no URL.
+ */
+export function issueAssetToken(sessionId: string, itemKey: string): string {
+  if (!sweepTimer) {
+    sweepTimer = setInterval(() => {
+      for (const [token, grant] of assetGrants) {
+        if (Date.now() - grant.lastAccess > ASSET_IDLE_MS) void revokeAssetToken(token);
+      }
+    }, 60_000);
+    sweepTimer.unref?.();
+  }
+  const previous = assetTokensBySession.get(sessionId);
+  const grant = previous ? assetGrants.get(previous) : undefined;
+  if (grant && grant.itemKey === itemKey) {
+    grant.lastAccess = Date.now();
+    return grant.token;
+  }
+  if (previous) void revokeAssetToken(previous);
+  const token = crypto.randomBytes(16).toString('hex');
+  assetGrants.set(token, { token, sessionId, itemKey, lastAccess: Date.now() });
+  assetTokensBySession.set(sessionId, token);
+  return token;
+}
+
+/** The query as it is signed and forwarded: no secrets, Plex client parameters or signature. */
+function canonicalAssetQuery(params: URLSearchParams): string {
+  const qs = new URLSearchParams(params);
+  for (const key of Array.from(qs.keys())) {
+    if (/^(?:api_?key|static|x-plex-.*)$/i.test(key) || key === SIGNATURE_PARAM) qs.delete(key);
+  }
+  return qs.toString();
+}
+
+function signHlsAsset(token: string, assetPath: string, query: string): string {
+  return crypto.createHmac('sha256', urlSigningKey).update([token, assetPath, query].join('\n')).digest('base64url');
+}
+
+/** Appends a signature, so that only the exact URLs handed out in a playlist can be fetched. */
+export function hlsUrlSigner(token: string): (assetPath: string, query: string) => string {
+  return (assetPath, query) => {
+    const canonical = canonicalAssetQuery(new URLSearchParams(query));
+    const signature = `${SIGNATURE_PARAM}=${signHlsAsset(token, assetPath, canonical)}`;
+    return `${assetPath}?${canonical ? `${canonical}&` : ''}${signature}`;
+  };
 }
 
 function preferAssSidecar(deps: PlexDeps): boolean {
@@ -216,10 +328,12 @@ export function subtitleContentType(format: SoftSubtitleFormat): string {
  */
 export function cleanSubtitleText(raw: string, format: SoftSubtitleFormat): string {
   if (format === 'ass') return raw;
+  // Subtitles come from untrusted media, so every pattern here has to run in linear time: a match must not
+  // be able to start at each of many positions and then scan the same long run again.
   let cleaned = raw
     .replace(/^\uFEFF/, '')
     .replace(/\r\n?/g, '\n')
-    .replace(/\{\\[^}]*\}/g, '')
+    .replace(/\{\\[^{}]*\}/g, '')
     .replace(/\\N/g, '\n')
     .replace(/\\n/g, '\n')
     .replace(/\\h/g, ' ');
@@ -230,8 +344,8 @@ export function cleanSubtitleText(raw: string, format: SoftSubtitleFormat): stri
       .map((line) =>
         line.includes('-->')
           ? line
-              .replace(/\s+region:[^\s]+/gi, '')
-              .replace(/\s+line:\d+%/gi, '')
+              .replace(/(?<!\s)\s+region:[^\s]+/gi, '')
+              .replace(/(?<!\s)\s+line:\d+%/gi, '')
               .trimEnd()
           : line,
       )
@@ -240,6 +354,25 @@ export function cleanSubtitleText(raw: string, format: SoftSubtitleFormat): stri
       .replace(/^(WEBVTT[^\n]*)\n(?!\n)/, '$1\n\n');
   }
   return cleaned;
+}
+
+/** The body as text, or undefined once it proves longer than a subtitle may be. */
+async function readSubtitleText(upstream: Response): Promise<string | undefined> {
+  if (!upstream.body) return '';
+  const reader = upstream.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return new TextDecoder().decode(Buffer.concat(chunks, length));
+    length += value.length;
+    if (length > SUBTITLE_MAX_BYTES) {
+      await reader.cancel().catch(() => {});
+      log.warn('Refused an oversized subtitle', { limitBytes: SUBTITLE_MAX_BYTES });
+      return undefined;
+    }
+    chunks.push(value);
+  }
 }
 
 function getSelectedStreams(item: JellyfinItem, source: JellyfinMediaSource, ratingKey: string, deps: PlexDeps) {
@@ -267,6 +400,50 @@ function parseRatingKeyFromPlayPath(rawPath: string): string | null {
   if (m) return m[1];
   if (/^\d+$/.test(decoded) || /^[0-9a-f]{32}$/i.test(decoded)) return decoded;
   return null;
+}
+
+/** The video bitrate limit a request names, in kbps. */
+function askedBitrateKbps(ctx: PlexRequestContext): number | undefined {
+  const raw = ctx.url.searchParams.get('maxVideoBitrate') ?? ctx.url.searchParams.get('videoBitrate');
+  return raw ? Number.parseInt(raw, 10) || undefined : undefined;
+}
+
+function askedLimits(ctx: PlexRequestContext): AskedLimits {
+  const params = ctx.url.searchParams;
+  return {
+    profileExtra: ctx.profileExtra,
+    videoResolution: params.get('videoResolution') ?? params.get('maxVideoResolution') ?? undefined,
+    maxAudioChannels: Number.parseInt(params.get('maxAudioChannels') ?? '', 10) || undefined,
+  };
+}
+
+/**
+ * The decision a stream is started by: the one already made, unless it left the video as it is and the start
+ * request names limits which need it converted.
+ */
+function decisionAtStart(
+  stored: PlaybackDecision | undefined,
+  input: DecisionInput,
+  asked: AskedLimits,
+): PlaybackDecision {
+  if (stored?.videoDecision === 'transcode') return stored;
+  const fresh = decideWithLimits(input, asked);
+  return stored && fresh.videoDecision !== 'transcode' ? stored : fresh;
+}
+
+/** Asks Jellyfin to keep to the decision: not to copy what is to be converted, and to scale down. */
+function limitStream(
+  params: Record<string, string | number | boolean | undefined>,
+  decision: PlaybackDecision,
+  transcodeVideo: boolean,
+  transcodeAudio: boolean,
+): void {
+  if (transcodeVideo) params.AllowVideoStreamCopy = false;
+  if (transcodeAudio) params.AllowAudioStreamCopy = false;
+  if (decision.maxWidth) {
+    params.MaxWidth = decision.maxWidth;
+    params.MaxHeight = decision.maxHeight;
+  }
 }
 
 async function resolvePlayItem(ctx: PlexRequestContext, deps: PlexDeps): Promise<{
@@ -306,7 +483,12 @@ function pipeWebStream(res: ServerResponse, webBody: ReadableStream<Uint8Array> 
  * Strips api_key from Jellyfin playlist URLs and rewrites relative HLS links
  * so clients always fetch through our proxy endpoint with NO leaked Jellyfin secret.
  */
-export function rewriteHlsPlaylist(content: string, sessionId: string, subDirPrefix = ''): string {
+export function rewriteHlsPlaylist(
+  content: string,
+  sessionId: string,
+  subDirPrefix = '',
+  sign?: (assetPath: string, query: string) => string,
+): string {
   const safeId = encodeURIComponent(sessionId);
   return content
     .split(/\r?\n/)
@@ -316,23 +498,34 @@ export function rewriteHlsPlaylist(content: string, sessionId: string, subDirPre
       if (trimmed.startsWith('#')) {
         // Rewrite URI="..." inside tags like #EXT-X-MAP:URI="..."
         return line.replace(/URI="([^"]+)"/g, (_match, uri: string) => {
-          const clean = stripApiKeyFromPath(uri, subDirPrefix);
+          const clean = stripApiKeyFromPath(uri, subDirPrefix, sign);
           return `URI="/video/:/transcode/universal/session/${safeId}/${clean}"`;
         });
       }
-      const clean = stripApiKeyFromPath(trimmed, subDirPrefix);
+      const clean = stripApiKeyFromPath(trimmed, subDirPrefix, sign);
       return `/video/:/transcode/universal/session/${safeId}/${clean}`;
     })
     .join('\n');
 }
 
-function stripApiKeyFromPath(rawUri: string, subDirPrefix: string): string {
+function stripApiKeyFromPath(
+  rawUri: string,
+  subDirPrefix: string,
+  sign?: (assetPath: string, query: string) => string,
+): string {
   const [rawPath, rawQuery] = rawUri.split('?');
   const normalizedPath = rawPath.replace(/^\/+/, '');
   const fullPath =
     subDirPrefix && !normalizedPath.startsWith(subDirPrefix) && !normalizedPath.includes('/')
       ? `${subDirPrefix}${normalizedPath}`
       : normalizedPath;
+  if (sign) {
+    // Resolve ./ and ../ here: the signature has to cover the path the client will actually request.
+    const assetPath = /(^|\/)\.\.?(\/|$)/.test(normalizedPath)
+      ? new URL(`${subDirPrefix}${normalizedPath}`, 'http://playlist/').pathname.slice(1)
+      : fullPath;
+    return sign(assetPath, rawQuery ?? '');
+  }
   if (!rawQuery) return fullPath;
   const qs = new URLSearchParams(rawQuery);
   qs.delete('api_key');
@@ -504,11 +697,12 @@ export async function handleDecision(
         const playUrl = await deps.bilibili.getPlayUrl(parsed.bvid, cid, prefQn);
         const { video, audio } = selectBiliDashStreams(playUrl, maxVideoBitrateKbps, prefQn);
         if (video) {
+          const assetId = issueAssetToken(sessionId, rawRatingKey);
           const effDurationMs = playUrl.timelength > 0 ? playUrl.timelength : durationMs;
-          const mpd = buildBiliDashMpd({ sessionId, durationMs: effDurationMs, video, audio });
+          const mpd = buildBiliDashMpd({ sessionId: assetId, durationMs: effDurationMs, video, audio });
           const signature = `bili:${parsed.bvid}:${cid}:${prefQn}:${video.id}:${video.codecid}:${audio?.id ?? 0}:${maxVideoBitrateKbps ?? 0}`;
           getBilibiliDashManager().registerSession({
-            sessionId,
+            sessionId: assetId,
             signature,
             bvid: parsed.bvid,
             aid: detail.aid,
@@ -649,11 +843,13 @@ export async function handleDecision(
   const protoParam = (ctx.url.searchParams.get('protocol') ?? 'hls').toLowerCase();
   const protocol: 'http' | 'hls' | 'dash' =
     protoParam === 'dash' ? 'dash' : protoParam === 'http' ? 'http' : 'hls';
-  const maxBitrateRaw = ctx.url.searchParams.get('maxVideoBitrate') ?? ctx.url.searchParams.get('videoBitrate');
-  const maxVideoBitrateKbps = maxBitrateRaw ? Number.parseInt(maxBitrateRaw, 10) || undefined : undefined;
+  const maxVideoBitrateKbps = askedBitrateKbps(ctx);
   const clientKind = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName);
 
-  const decision = decidePlayback({
+  const decision = decideWithLimits({
+    sourceWidth: video?.Width,
+    sourceHeight: video?.Height,
+    bitDepth: video?.BitDepth,
     container,
     videoCodec,
     audioCodec,
@@ -672,7 +868,7 @@ export async function handleDecision(
     profileName: ctx.profileName,
     preferAssSidecar: preferAssSidecar(deps),
     isRemoteStrm: isRemoteStrmSource(source),
-  });
+  }, askedLimits(ctx));
 
   const exposeEmbeddedSubtitleKeys = clientKind !== 'native';
   const metaNode = mapJellyfinItemToPlex(item, deps.store, sec, {
@@ -719,6 +915,12 @@ export async function handleDecision(
       mediaNode.protocol = decision.targetProtocol;
       mediaNode.videoCodec = decision.targetVideoCodec;
       mediaNode.audioCodec = decision.targetAudioCodec;
+      if (decision.maxWidth) {
+        const size = scaledSize(decision, video?.Width ?? 0, video?.Height ?? 0);
+        mediaNode.width = size.width;
+        mediaNode.height = size.height;
+        mediaNode.videoResolution = videoResolutionLabel(size.width, size.height);
+      }
 
       partNode.container = decision.targetContainer;
       partNode.protocol = decision.targetProtocol;
@@ -740,6 +942,7 @@ export async function handleDecision(
           st.codec = decision.targetVideoCodec;
           st.decision = decision.videoDecision;
           st.location = 'segments-video';
+          if (decision.maxWidth) Object.assign(st, scaledSize(decision, video?.Width ?? 0, video?.Height ?? 0));
         } else if (st.streamType === 2 && st.selected) {
           st.codec = decision.targetAudioCodec;
           st.decision = decision.audioDecision;
@@ -1067,17 +1270,18 @@ export async function handleStartHLS(
     const sessionId = resolveLiveSessionId(ctx, rawRatingKey);
     const signature = `live:hls:${parsed.platform}:${parsed.roomId}`;
     const mgr = getLiveRemuxManager(deps.config.transcodeDir);
+    const assetId = issueAssetToken(sessionId, rawRatingKey);
     try {
       let master: string;
-      if (mgr.hasReusableSession(sessionId, signature, 'hls')) {
-        master = buildLiveHlsMasterPlaylist(sessionId);
+      if (mgr.hasReusableSession(assetId, signature, 'hls')) {
+        master = buildLiveHlsMasterPlaylist(assetId);
       } else {
         const { detail, streams } = await deps.live.resolveStreams(parsed.platform, parsed.roomId);
         if (!detail.status || streams.length === 0) {
           sendHttpError(res, 503, '主播当前未开播或暂无可用流');
           return;
         }
-        master = await mgr.startOrReuseHls(sessionId, signature, streams);
+        master = await mgr.startOrReuseHls(assetId, signature, streams);
         deps.activeSessions.set(sessionId, {
           sessionId,
           ratingKey: rawRatingKey,
@@ -1126,7 +1330,8 @@ export async function handleStartHLS(
   const { ratingKey, item, source } = resolved;
   const sessionId = sanitizeSessionId(ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
   const deviceId = `j2p-${sanitizeSessionId(ctx.clientId)}`;
-  const playSessionId = `j2p-${sessionId}`;
+  const assetId = issueAssetToken(sessionId, item.Id);
+  const playSessionId = `j2p-${assetId}`;
   const mediaSourceId = source.Id ?? item.Id;
 
   const { streams, audio, audioRelativeIndex, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
@@ -1143,17 +1348,19 @@ export async function handleStartHLS(
     undefined;
 
   const stored = sessionDecisions.get(sessionId) ?? sessionDecisions.get(`${ctx.clientId}:${ratingKey}`);
-  const effectiveDecision =
-    stored && stored.ratingKey === ratingKey && stored.decision.targetProtocol === 'hls'
-      ? stored.decision
-      : decidePlayback({
+  const effectiveDecision = decisionAtStart(
+    stored && stored.ratingKey === ratingKey && stored.decision.targetProtocol === 'hls' ? stored.decision : undefined,
+    {
+          sourceWidth: video?.Width,
+          sourceHeight: video?.Height,
+          bitDepth: video?.BitDepth,
           container,
           videoCodec,
           audioCodec,
           audioChannels,
           selectedSubtitleCodec: selectedSub ? normalizeSubtitleCodec(selectedSub.Codec) : undefined,
           selectedSubtitleIsExternal: Boolean(selectedSub?.IsExternal),
-          directPlayRequested: ctx.url.searchParams.get('directPlay') !== '0',
+          directPlayRequested: false,
           directStreamRequested: ctx.url.searchParams.get('directStream') !== '0',
           protocol: 'hls',
           subtitlesMode: (ctx.url.searchParams.get('subtitles') ?? 'auto').toLowerCase(),
@@ -1165,7 +1372,9 @@ export async function handleStartHLS(
           profileName: ctx.profileName,
           preferAssSidecar: preferAssSidecar(deps),
           isRemoteStrm: isRemoteStrmSource(source),
-        });
+    },
+    askedLimits(ctx),
+  );
 
   const subIndex = stored?.subtitleStreamIndex ?? selectedSub?.Index;
   const audioIdx = stored?.audioStreamIndex ?? audio?.Index;
@@ -1187,7 +1396,7 @@ export async function handleStartHLS(
     const mgr = getLocalHlsManager(deps.config.transcodeDir);
     const launch = (inputUrl: string) =>
       mgr.startOrReuse({
-        sessionId,
+        sessionId: assetId,
         signature,
         inputUrl,
         inputHeaders: source.RequiredHttpHeaders,
@@ -1271,15 +1480,16 @@ export async function handleStartHLS(
     MediaSourceId: mediaSourceId,
     DeviceId: deviceId,
     PlaySessionId: playSessionId,
-    VideoCodec: burnSub ? 'h264' : 'h264,hevc',
-    AudioCodec: burnSub ? 'aac' : 'aac,ac3,eac3',
+    VideoCodec: transcodeVideo ? 'h264' : 'h264,hevc',
+    AudioCodec: transcodeAudio ? 'aac' : 'aac,ac3,eac3',
     SegmentContainer: 'mp4',
     MinSegments: 1,
     BreakOnNonKeyFrames: burnSub,
-    TranscodingMaxAudioChannels: 6,
-    VideoBitrate: (Number.parseInt(ctx.url.searchParams.get('videoBitrate') ?? '12000', 10) || 12000) * 1000,
+    TranscodingMaxAudioChannels: Math.min(effectiveDecision.maxAudioChannels ?? 6, 6),
+    VideoBitrate: (lowerLimit(askedBitrateKbps(ctx) ?? 12000, effectiveDecision.maxVideoBitrateKbps) ?? 12000) * 1000,
     AudioBitrate: 384000,
   };
+  limitStream(masterParams, effectiveDecision, transcodeVideo, transcodeAudio);
 
   if (audio) masterParams.AudioStreamIndex = audio.Index;
   if (subIndex !== undefined && subIndex >= 0) {
@@ -1312,8 +1522,9 @@ export async function handleStartHLS(
       await startLocalStrmHls();
       return;
     }
-    hlsSessions.set(sessionId, {
+    hlsSessions.set(assetId, {
       sessionId,
+      stopEncoding: () => deps.jellyfin.stopActiveEncoding(deviceId, playSessionId),
       jellyfinId: item.Id,
       mediaSourceId,
       deviceId,
@@ -1339,7 +1550,7 @@ export async function handleStartHLS(
       mode: 'hls',
     });
 
-    const rewritten = rewriteHlsPlaylist(masterText, sessionId, '');
+    const rewritten = rewriteHlsPlaylist(masterText, assetId, '', hlsUrlSigner(assetId));
     const buf = Buffer.from(rewritten, 'utf8');
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -1370,17 +1581,18 @@ export async function handleStartDASH(
     const sessionId = resolveLiveSessionId(ctx, rawRatingKey);
     const signature = `live:dash:${parsed.platform}:${parsed.roomId}`;
     const mgr = getLiveRemuxManager(deps.config.transcodeDir);
+    const assetId = issueAssetToken(sessionId, rawRatingKey);
     try {
       let mpd: string;
-      if (mgr.hasReusableSession(sessionId, signature, 'dash')) {
-        mpd = mgr.getRewrittenMpd(sessionId) ?? '';
+      if (mgr.hasReusableSession(assetId, signature, 'dash')) {
+        mpd = mgr.getRewrittenMpd(assetId) ?? '';
       } else {
         const { detail, streams } = await deps.live.resolveStreams(parsed.platform, parsed.roomId);
         if (!detail.status || streams.length === 0) {
           sendHttpError(res, 503, '主播当前未开播或暂无可用流');
           return;
         }
-        mpd = await mgr.startOrReuseDash(sessionId, signature, streams);
+        mpd = await mgr.startOrReuseDash(assetId, signature, streams);
         deps.activeSessions.set(sessionId, {
           sessionId,
           ratingKey: rawRatingKey,
@@ -1443,11 +1655,12 @@ export async function handleStartDASH(
       const durationMs = playUrl.timelength > 0 ? playUrl.timelength : Math.max(1000, detail.durationSec * 1000);
       const signature = `bili:${parsed.bvid}:${cid}:${prefQn}:${video.id}:${video.codecid}:${audio?.id ?? 0}:${maxBitrateKbps ?? 0}`;
       const biliDash = getBilibiliDashManager();
-      let mpd = biliDash.getReusableMpd(sessionId, signature);
+      const assetId = issueAssetToken(sessionId, rawRatingKey);
+      let mpd = biliDash.getReusableMpd(assetId, signature);
       if (!mpd) {
-        mpd = buildBiliDashMpd({ sessionId, durationMs, video, audio });
+        mpd = buildBiliDashMpd({ sessionId: assetId, durationMs, video, audio });
         biliDash.registerSession({
-          sessionId,
+          sessionId: assetId,
           signature,
           bvid: parsed.bvid,
           aid: detail.aid,
@@ -1500,6 +1713,7 @@ export async function handleStartDASH(
   }
   const { ratingKey, item, source } = resolved;
   const sessionId = sanitizeSessionId(ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
+  const assetId = issueAssetToken(sessionId, item.Id);
   const { streams, audio, audioRelativeIndex, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
   const video = streams.find((s) => s.Type === 'Video');
 
@@ -1516,17 +1730,19 @@ export async function handleStartDASH(
     undefined;
 
   const stored = sessionDecisions.get(sessionId) ?? sessionDecisions.get(`${ctx.clientId}:${ratingKey}`);
-  const effectiveDecision =
-    stored && stored.ratingKey === ratingKey
-      ? stored.decision
-      : decidePlayback({
+  const effectiveDecision = decisionAtStart(
+    stored && stored.ratingKey === ratingKey ? stored.decision : undefined,
+    {
+          sourceWidth: video?.Width,
+          sourceHeight: video?.Height,
+          bitDepth: video?.BitDepth,
           container,
           videoCodec,
           audioCodec,
           audioChannels,
           selectedSubtitleCodec: selectedSub ? normalizeSubtitleCodec(selectedSub.Codec) : undefined,
           selectedSubtitleIsExternal: Boolean(selectedSub?.IsExternal),
-          directPlayRequested: ctx.url.searchParams.get('directPlay') !== '0',
+          directPlayRequested: false,
           directStreamRequested: ctx.url.searchParams.get('directStream') !== '0',
           protocol: 'dash',
           subtitlesMode: (ctx.url.searchParams.get('subtitles') ?? 'auto').toLowerCase(),
@@ -1538,15 +1754,22 @@ export async function handleStartDASH(
           profileName: ctx.profileName,
           preferAssSidecar: preferAssSidecar(deps),
           isRemoteStrm: isRemoteStrmSource(source),
-        });
+    },
+    askedLimits(ctx),
+  );
 
   const subIndex = stored?.subtitleStreamIndex ?? selectedSub?.Index;
   const audioIdx = stored?.audioStreamIndex ?? audio?.Index;
   const burnSub = Boolean(effectiveDecision.burnSubtitles && subIndex !== undefined && subIndex >= 0);
   const transcodeVideo = burnSub || effectiveDecision.videoDecision === 'transcode';
   const transcodeAudio = burnSub || effectiveDecision.audioDecision === 'transcode';
-  const videoBitrateBps = Math.min(Math.max((maxBitrateKbps ?? 12000) * 1000, 1_500_000), 20_000_000);
   const isRemoteStrm = isRemoteStrmSource(source);
+  let videoBitrateBps = Math.min(Math.max((maxBitrateKbps ?? 12000) * 1000, 64_000), 20_000_000);
+  const limitKbps = isRemoteStrm ? undefined : lowerLimit(maxBitrateKbps, effectiveDecision.maxVideoBitrateKbps);
+  const limitBps = limitKbps ? limitKbps * 1000 : undefined;
+  const audioBitrateBps = transcodeAudio ? convertedAudioBitrate(limitBps) : audio?.BitRate ?? 192_000;
+  if (transcodeVideo) videoBitrateBps = videoShare(videoBitrateBps, limitBps, audioBitrateBps);
+  const outChannels = Math.min(audioChannels, effectiveDecision.maxAudioChannels ?? 6, 6);
 
   const startLocalStrmDash = async (): Promise<void> => {
     const directUrl = await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders);
@@ -1555,7 +1778,7 @@ export async function handleStartDASH(
     const segmentDurationSec = 6;
     const localDash = getLocalDashManager(deps.config.transcodeDir);
     localDash.startSession({
-      sessionId,
+      sessionId: assetId,
       signature: localSig,
       buildInputUrl: () => directUrl,
       inputHeaders: source.RequiredHttpHeaders,
@@ -1572,7 +1795,7 @@ export async function handleStartDASH(
       videoBitrateKbps: maxBitrateKbps,
     });
     const localMpd = buildSplitDashMpd({
-      sessionId,
+      sessionId: assetId,
       durationMs,
       segmentDurationSec,
       width,
@@ -1630,10 +1853,11 @@ export async function handleStartDASH(
     }
   }
 
-  const signature = `jfdash:${item.Id}:${transcodeVideo}:${transcodeAudio}:${burnSub}:${audioIdx ?? -1}:${subIndex ?? -1}:${videoBitrateBps}`;
+  const limitsKey = `${effectiveDecision.maxWidth ?? 0}x${effectiveDecision.maxHeight ?? 0}:${outChannels}:${limitBps ?? 0}`;
+  const signature = `jfdash:${item.Id}:${transcodeVideo}:${transcodeAudio}:${burnSub}:${audioIdx ?? -1}:${subIndex ?? -1}:${videoBitrateBps}:${limitsKey}`;
 
   const dashMgr = getJellyfinDashManager();
-  const reusedMpd = dashMgr.getReusableSession(sessionId, signature);
+  const reusedMpd = dashMgr.getReusableSession(assetId, signature);
   if (reusedMpd) {
     const buf = Buffer.from(reusedMpd, 'utf8');
     res.statusCode = 200;
@@ -1644,8 +1868,8 @@ export async function handleStartDASH(
     return;
   }
 
-  const deviceId = `j2p-dash-${sessionId}`;
-  const playSessionId = `j2p-dash-${sessionId}`;
+  const deviceId = `j2p-dash-${assetId}`;
+  const playSessionId = `j2p-dash-${assetId}`;
   const mediaSourceId = source.Id ?? item.Id;
 
   const hlsParams: Record<string, string | number | boolean | undefined> = {
@@ -1659,8 +1883,10 @@ export async function handleStartDASH(
     BreakOnNonKeyFrames: transcodeVideo,
     TranscodingMaxAudioChannels: 6,
     VideoBitrate: videoBitrateBps,
-    AudioBitrate: 384000,
+    AudioBitrate: transcodeAudio ? audioBitrateBps : 384000,
   };
+  hlsParams.TranscodingMaxAudioChannels = Math.min(effectiveDecision.maxAudioChannels ?? 6, 6);
+  limitStream(hlsParams, effectiveDecision, transcodeVideo, transcodeAudio);
   if (audioIdx !== undefined) hlsParams.AudioStreamIndex = audioIdx;
   if (burnSub && subIndex !== undefined && subIndex >= 0) {
     hlsParams.SubtitleStreamIndex = subIndex;
@@ -1672,10 +1898,11 @@ export async function handleStartDASH(
 
   let mpd: string;
   try {
-    const [masterRes, mainRes] = await Promise.all([
-      fetch(masterUrl, { headers: deps.jellyfin.authHeaders() }),
-      fetch(mainUrl, { headers: deps.jellyfin.authHeaders() }),
-    ]);
+    // One after the other: asked at once, Jellyfin can fail the first transcode it is ever asked for, as
+    // both requests create its marker file.
+    const masterRes = await fetch(masterUrl, { headers: deps.jellyfin.authHeaders() });
+    const masterText = masterRes.ok ? await masterRes.text() : '';
+    const mainRes = await fetch(mainUrl, { headers: deps.jellyfin.authHeaders() });
     if (!mainRes.ok) {
       if (isRemoteStrm && isFfmpegAvailable() && source.Path) {
         log.warn('Jellyfin DASH playlist failed for STRM, falling back to local ffmpeg DASH', {
@@ -1688,7 +1915,6 @@ export async function handleStartDASH(
       sendHttpError(res, mainRes.status, 'Jellyfin HLS playlist failed');
       return;
     }
-    const masterText = masterRes.ok ? await masterRes.text() : '';
     const mainText = await mainRes.text();
     const codecs = extractMasterCodecs(masterText);
     const parsed = parseJellyfinHlsPlaylist(mainText, `${deps.jellyfin.baseUrl}/videos/${item.Id}`, deps.jellyfin.apiKey);
@@ -1710,23 +1936,28 @@ export async function handleStartDASH(
             ? 'ec-3'
             : 'mp4a.40.2');
 
+    // At a low bitrate Jellyfin makes the picture smaller than it was asked to.
+    const size = (transcodeVideo && extractMasterSize(masterText)) || scaledSize(effectiveDecision, width, height);
+
     mpd = buildTimelineDashMpd({
-      sessionId,
+      sessionId: assetId,
       durationMs,
       segments: parsed.segments,
-      width,
-      height,
+      width: size.width,
+      height: size.height,
       videoCodecStr,
       audioCodecStr,
       hasAudio: Boolean(audio),
-      audioChannels: Math.min(audioChannels, 6),
+      audioChannels: outChannels,
       audioSampleRate: transcodeAudio ? 48000 : audioSampleRate,
-      videoBitrateBps: transcodeVideo ? videoBitrateBps : source.Bitrate ?? 6_000_000,
-      audioBitrateBps: transcodeAudio ? 256_000 : audio?.BitRate ?? 192_000,
+      videoBitrateBps: transcodeVideo
+        ? videoBitrateBps
+        : videoShare(source.Bitrate ?? 6_000_000, limitBps, audioBitrateBps),
+      audioBitrateBps,
     });
 
     dashMgr.registerSession({
-      sessionId,
+      sessionId: assetId,
       signature,
       deviceId,
       playSessionId,
@@ -1784,10 +2015,22 @@ export async function handleTranscodeSessionAsset(
   res: ServerResponse,
   ctx: PlexRequestContext,
   deps: PlexDeps,
-  rawSessionId: string,
+  assetToken: string,
   restPath: string,
 ): Promise<void> {
-  const sessionId = sanitizeSessionId(rawSessionId);
+  // No legitimate asset path needs percent-encoding, so refusing "%" covers every encoded separator.
+  if (/[%\\]/.test(restPath) || restPath.split('/').some((part) => part === '' || part === '.' || part === '..')) {
+    sendHttpError(res, 404);
+    return;
+  }
+  const grant = assetGrants.get(assetToken);
+  if (!grant) {
+    sendHttpError(res, 404, 'Transcode session not found');
+    return;
+  }
+  grant.lastAccess = Date.now();
+  // The playback managers know the session by its token.
+  const sessionId = grant.token;
 
   // 0a. Live streaming remuxed DASH assets
   if (restPath.startsWith('live/')) {
@@ -1901,14 +2144,21 @@ export async function handleTranscodeSessionAsset(
 
   // 2. HLS proxy (main.m3u8, hls1/main/0.mp4, etc.)
   const hls = hlsSessions.get(sessionId);
-  if (!hls) {
+  if (!hls || !HLS_ASSET_PATHS.some((pattern) => pattern.test(restPath))) {
     sendHttpError(res, 404, 'Transcode session not found');
+    return;
+  }
+  const query = canonicalAssetQuery(ctx.url.searchParams);
+  const given = Buffer.from(ctx.url.searchParams.get(SIGNATURE_PARAM) ?? '');
+  const expected = Buffer.from(signHlsAsset(sessionId, restPath, query));
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+    sendHttpError(res, 404, 'Transcode asset not found');
     return;
   }
   hls.lastAccess = Date.now();
 
-  const safeRest = restPath.replace(/^\/+/, '');
-  const qs = new URLSearchParams(ctx.url.searchParams);
+  const safeRest = restPath;
+  const qs = new URLSearchParams(query);
   qs.set('api_key', hls.apiKey);
   const upstreamUrl = `${hls.upstreamBaseUrl}/${safeRest}?${qs.toString()}`;
 
@@ -1921,7 +2171,7 @@ export async function handleTranscodeSessionAsset(
     if (safeRest.endsWith('.m3u8')) {
       const text = await upstream.text();
       const subDir = safeRest.includes('/') ? safeRest.slice(0, safeRest.lastIndexOf('/') + 1) : '';
-      const rewritten = rewriteHlsPlaylist(text, sessionId, subDir);
+      const rewritten = rewriteHlsPlaylist(text, sessionId, subDir, hlsUrlSigner(sessionId));
       const buf = Buffer.from(rewritten, 'utf8');
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -1992,7 +2242,11 @@ export function handleTranscodePing(
   ctx: PlexRequestContext,
   _deps: PlexDeps,
 ): void {
-  for (const sessionId of collectTranscodeSessionIds(ctx)) {
+  for (const clientSessionId of collectTranscodeSessionIds(ctx)) {
+    const grant = assetGrants.get(assetTokensBySession.get(clientSessionId) ?? '');
+    if (!grant) continue;
+    grant.lastAccess = Date.now();
+    const sessionId = grant.token;
     getJellyfinDashManager().touch(sessionId);
     getBilibiliDashManager().touch(sessionId);
     getLiveRemuxManager().touch(sessionId);
@@ -2011,16 +2265,8 @@ export async function handleTranscodeStop(
   deps: PlexDeps,
 ): Promise<void> {
   for (const sessionId of collectTranscodeSessionIds(ctx)) {
-    getJellyfinDashManager().stopSession(sessionId);
-    getBilibiliDashManager().stopSession(sessionId);
-    getLiveRemuxManager().stopSession(sessionId);
-    getLocalDashManager().stopSession(sessionId);
-    getLocalHlsManager().stopSession(sessionId);
-    const hls = hlsSessions.get(sessionId);
-    if (hls) {
-      hlsSessions.delete(sessionId);
-      await deps.jellyfin.stopActiveEncoding(hls.deviceId, hls.playSessionId);
-    }
+    const token = assetTokensBySession.get(sessionId);
+    if (token) await revokeAssetToken(token);
     deps.activeSessions.delete(sessionId);
   }
   sendEmptyOk(req, res);
@@ -2075,7 +2321,11 @@ export async function handleStreamSubtitle(
       sendHttpError(res, upstream.status);
       return;
     }
-    const rawText = await upstream.text();
+    const rawText = await readSubtitleText(upstream);
+    if (rawText === undefined) {
+      sendHttpError(res, 502, 'Subtitle too large');
+      return;
+    }
     const cleaned = cleanSubtitleText(rawText, ext);
     const buf = Buffer.from(cleaned, 'utf8');
     log.info('Serving subtitle', {
@@ -2218,7 +2468,11 @@ export async function handleTranscodeSubtitles(
       sendHttpError(res, upstream.status);
       return;
     }
-    const rawText = await upstream.text();
+    const rawText = await readSubtitleText(upstream);
+    if (rawText === undefined) {
+      sendHttpError(res, 502, 'Subtitle too large');
+      return;
+    }
     const cleaned = cleanSubtitleText(rawText, finalExt);
     const buf = Buffer.from(cleaned, 'utf8');
     log.info('Serving subtitle', {
