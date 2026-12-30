@@ -15,6 +15,7 @@ import { buildPlexContext } from '../src/plex/auth.js';
 
 
 
+
 function tempDir(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'j2p-backport-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -69,4 +70,10 @@ test('ALLOW_UNAUTHENTICATED_LAN does not open an unclaimed server to the interne
   const env = { ALLOW_UNAUTHENTICATED_LAN: 'true' };
   assert.equal(contextFrom(t, '8.8.8.8', env).authenticated, false);
   assert.equal(contextFrom(t, '192.168.1.50', env).authenticated, true);
+});
+
+test('carrier-grade NAT addresses are not the LAN', (t) => {
+  for (const address of ['100.64.0.1', '::ffff:100.127.255.254']) {
+    assert.equal(contextFrom(t, address).authenticated, false, address);
+  }
 });
