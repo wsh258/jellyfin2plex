@@ -11,6 +11,9 @@ import { handleMediaProviders } from '../src/plex/routes/server.js';
 import type { PlexRequestContext } from '../src/plex/auth.js';
 import type { PlexDeps } from '../src/plex/types.js';
 import { buildPlexContext } from '../src/plex/auth.js';
+import type { EventEmitter } from 'node:events';
+import { GdmResponder } from '../src/plextv/gdm.js';
+
 
 
 
@@ -76,4 +79,21 @@ test('carrier-grade NAT addresses are not the LAN', (t) => {
   for (const address of ['100.64.0.1', '::ffff:100.127.255.254']) {
     assert.equal(contextFrom(t, address).authenticated, false, address);
   }
+});
+
+test('GDM answers only LAN addresses', (t) => {
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'warn', () => {});
+  const gdm = new GdmResponder({ name: 'n', port: 32400, machineIdentifier: 'm', version: '1' });
+  gdm.start();
+  t.after(() => gdm.stop());
+  const socket = (gdm as unknown as { socket: EventEmitter & { send: () => void } }).socket;
+  const send = t.mock.method(socket, 'send', () => {});
+  const search = (address: string) =>
+    socket.emit('message', Buffer.from('M-SEARCH * HTTP/1.1\r\n\r\n'), { address, port: 5000 });
+  search('8.8.8.8');
+  search('100.64.0.1');
+  assert.equal(send.mock.callCount(), 0);
+  search('192.168.1.50');
+  assert.equal(send.mock.callCount(), 1);
 });
