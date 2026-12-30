@@ -24,6 +24,7 @@ import {
   makeStreamId,
   mapJellyfinItemToPlex,
   mapJellyfinStreamsToPlex,
+  videoResolutionLabel,
   normalizeAudioCodec,
   normalizeContainer,
   normalizeSubtitleCodec,
@@ -33,13 +34,22 @@ import {
 } from '../mapper.js';
 import { buildSplitDashMpd, DashManager, isFfmpegAvailable, sanitizeSessionId } from '../playback/dashManager.js';
 import { LocalHlsManager } from '../playback/localHlsManager.js';
-import { classifyClient, decidePlayback, type ClientKind, type PlaybackDecision } from '../playback/decision.js';
+import { classifyClient, type ClientKind, type DecisionInput, type PlaybackDecision } from '../playback/decision.js';
 import {
   buildTimelineDashMpd,
   extractMasterCodecs,
   JellyfinDashManager,
   parseJellyfinHlsPlaylist,
+  extractMasterSize,
 } from '../playback/jellyfinDash.js';
+import {
+  convertedAudioBitrate,
+  decideWithLimits,
+  lowerLimit,
+  scaledSize,
+  videoShare,
+  type AskedLimits,
+} from '../playback/limits.js';
 import {
   enrichStrmItemIfNeeded,
   invalidateDirectStrmUrl,
@@ -267,6 +277,50 @@ function parseRatingKeyFromPlayPath(rawPath: string): string | null {
   if (m) return m[1];
   if (/^\d+$/.test(decoded) || /^[0-9a-f]{32}$/i.test(decoded)) return decoded;
   return null;
+}
+
+/** The video bitrate limit a request names, in kbps. */
+function askedBitrateKbps(ctx: PlexRequestContext): number | undefined {
+  const raw = ctx.url.searchParams.get('maxVideoBitrate') ?? ctx.url.searchParams.get('videoBitrate');
+  return raw ? Number.parseInt(raw, 10) || undefined : undefined;
+}
+
+function askedLimits(ctx: PlexRequestContext): AskedLimits {
+  const params = ctx.url.searchParams;
+  return {
+    profileExtra: ctx.profileExtra,
+    videoResolution: params.get('videoResolution') ?? params.get('maxVideoResolution') ?? undefined,
+    maxAudioChannels: Number.parseInt(params.get('maxAudioChannels') ?? '', 10) || undefined,
+  };
+}
+
+/**
+ * The decision a stream is started by: the one already made, unless it left the video as it is and the start
+ * request names limits which need it converted.
+ */
+function decisionAtStart(
+  stored: PlaybackDecision | undefined,
+  input: DecisionInput,
+  asked: AskedLimits,
+): PlaybackDecision {
+  if (stored?.videoDecision === 'transcode') return stored;
+  const fresh = decideWithLimits(input, asked);
+  return stored && fresh.videoDecision !== 'transcode' ? stored : fresh;
+}
+
+/** Asks Jellyfin to keep to the decision: not to copy what is to be converted, and to scale down. */
+function limitStream(
+  params: Record<string, string | number | boolean | undefined>,
+  decision: PlaybackDecision,
+  transcodeVideo: boolean,
+  transcodeAudio: boolean,
+): void {
+  if (transcodeVideo) params.AllowVideoStreamCopy = false;
+  if (transcodeAudio) params.AllowAudioStreamCopy = false;
+  if (decision.maxWidth) {
+    params.MaxWidth = decision.maxWidth;
+    params.MaxHeight = decision.maxHeight;
+  }
 }
 
 async function resolvePlayItem(ctx: PlexRequestContext, deps: PlexDeps): Promise<{
@@ -649,11 +703,13 @@ export async function handleDecision(
   const protoParam = (ctx.url.searchParams.get('protocol') ?? 'hls').toLowerCase();
   const protocol: 'http' | 'hls' | 'dash' =
     protoParam === 'dash' ? 'dash' : protoParam === 'http' ? 'http' : 'hls';
-  const maxBitrateRaw = ctx.url.searchParams.get('maxVideoBitrate') ?? ctx.url.searchParams.get('videoBitrate');
-  const maxVideoBitrateKbps = maxBitrateRaw ? Number.parseInt(maxBitrateRaw, 10) || undefined : undefined;
+  const maxVideoBitrateKbps = askedBitrateKbps(ctx);
   const clientKind = classifyClient(ctx.platform, ctx.product, ctx.device, ctx.profileName);
 
-  const decision = decidePlayback({
+  const decision = decideWithLimits({
+    sourceWidth: video?.Width,
+    sourceHeight: video?.Height,
+    bitDepth: video?.BitDepth,
     container,
     videoCodec,
     audioCodec,
@@ -672,7 +728,7 @@ export async function handleDecision(
     profileName: ctx.profileName,
     preferAssSidecar: preferAssSidecar(deps),
     isRemoteStrm: isRemoteStrmSource(source),
-  });
+  }, askedLimits(ctx));
 
   const exposeEmbeddedSubtitleKeys = clientKind !== 'native';
   const metaNode = mapJellyfinItemToPlex(item, deps.store, sec, {
@@ -719,6 +775,12 @@ export async function handleDecision(
       mediaNode.protocol = decision.targetProtocol;
       mediaNode.videoCodec = decision.targetVideoCodec;
       mediaNode.audioCodec = decision.targetAudioCodec;
+      if (decision.maxWidth) {
+        const size = scaledSize(decision, video?.Width ?? 0, video?.Height ?? 0);
+        mediaNode.width = size.width;
+        mediaNode.height = size.height;
+        mediaNode.videoResolution = videoResolutionLabel(size.width, size.height);
+      }
 
       partNode.container = decision.targetContainer;
       partNode.protocol = decision.targetProtocol;
@@ -740,6 +802,7 @@ export async function handleDecision(
           st.codec = decision.targetVideoCodec;
           st.decision = decision.videoDecision;
           st.location = 'segments-video';
+          if (decision.maxWidth) Object.assign(st, scaledSize(decision, video?.Width ?? 0, video?.Height ?? 0));
         } else if (st.streamType === 2 && st.selected) {
           st.codec = decision.targetAudioCodec;
           st.decision = decision.audioDecision;
@@ -1143,17 +1206,19 @@ export async function handleStartHLS(
     undefined;
 
   const stored = sessionDecisions.get(sessionId) ?? sessionDecisions.get(`${ctx.clientId}:${ratingKey}`);
-  const effectiveDecision =
-    stored && stored.ratingKey === ratingKey && stored.decision.targetProtocol === 'hls'
-      ? stored.decision
-      : decidePlayback({
+  const effectiveDecision = decisionAtStart(
+    stored && stored.ratingKey === ratingKey && stored.decision.targetProtocol === 'hls' ? stored.decision : undefined,
+    {
+          sourceWidth: video?.Width,
+          sourceHeight: video?.Height,
+          bitDepth: video?.BitDepth,
           container,
           videoCodec,
           audioCodec,
           audioChannels,
           selectedSubtitleCodec: selectedSub ? normalizeSubtitleCodec(selectedSub.Codec) : undefined,
           selectedSubtitleIsExternal: Boolean(selectedSub?.IsExternal),
-          directPlayRequested: ctx.url.searchParams.get('directPlay') !== '0',
+          directPlayRequested: false,
           directStreamRequested: ctx.url.searchParams.get('directStream') !== '0',
           protocol: 'hls',
           subtitlesMode: (ctx.url.searchParams.get('subtitles') ?? 'auto').toLowerCase(),
@@ -1165,7 +1230,9 @@ export async function handleStartHLS(
           profileName: ctx.profileName,
           preferAssSidecar: preferAssSidecar(deps),
           isRemoteStrm: isRemoteStrmSource(source),
-        });
+    },
+    askedLimits(ctx),
+  );
 
   const subIndex = stored?.subtitleStreamIndex ?? selectedSub?.Index;
   const audioIdx = stored?.audioStreamIndex ?? audio?.Index;
@@ -1271,15 +1338,16 @@ export async function handleStartHLS(
     MediaSourceId: mediaSourceId,
     DeviceId: deviceId,
     PlaySessionId: playSessionId,
-    VideoCodec: burnSub ? 'h264' : 'h264,hevc',
-    AudioCodec: burnSub ? 'aac' : 'aac,ac3,eac3',
+    VideoCodec: transcodeVideo ? 'h264' : 'h264,hevc',
+    AudioCodec: transcodeAudio ? 'aac' : 'aac,ac3,eac3',
     SegmentContainer: 'mp4',
     MinSegments: 1,
     BreakOnNonKeyFrames: burnSub,
-    TranscodingMaxAudioChannels: 6,
-    VideoBitrate: (Number.parseInt(ctx.url.searchParams.get('videoBitrate') ?? '12000', 10) || 12000) * 1000,
+    TranscodingMaxAudioChannels: Math.min(effectiveDecision.maxAudioChannels ?? 6, 6),
+    VideoBitrate: (lowerLimit(askedBitrateKbps(ctx) ?? 12000, effectiveDecision.maxVideoBitrateKbps) ?? 12000) * 1000,
     AudioBitrate: 384000,
   };
+  limitStream(masterParams, effectiveDecision, transcodeVideo, transcodeAudio);
 
   if (audio) masterParams.AudioStreamIndex = audio.Index;
   if (subIndex !== undefined && subIndex >= 0) {
@@ -1516,17 +1584,19 @@ export async function handleStartDASH(
     undefined;
 
   const stored = sessionDecisions.get(sessionId) ?? sessionDecisions.get(`${ctx.clientId}:${ratingKey}`);
-  const effectiveDecision =
-    stored && stored.ratingKey === ratingKey
-      ? stored.decision
-      : decidePlayback({
+  const effectiveDecision = decisionAtStart(
+    stored && stored.ratingKey === ratingKey ? stored.decision : undefined,
+    {
+          sourceWidth: video?.Width,
+          sourceHeight: video?.Height,
+          bitDepth: video?.BitDepth,
           container,
           videoCodec,
           audioCodec,
           audioChannels,
           selectedSubtitleCodec: selectedSub ? normalizeSubtitleCodec(selectedSub.Codec) : undefined,
           selectedSubtitleIsExternal: Boolean(selectedSub?.IsExternal),
-          directPlayRequested: ctx.url.searchParams.get('directPlay') !== '0',
+          directPlayRequested: false,
           directStreamRequested: ctx.url.searchParams.get('directStream') !== '0',
           protocol: 'dash',
           subtitlesMode: (ctx.url.searchParams.get('subtitles') ?? 'auto').toLowerCase(),
@@ -1538,15 +1608,22 @@ export async function handleStartDASH(
           profileName: ctx.profileName,
           preferAssSidecar: preferAssSidecar(deps),
           isRemoteStrm: isRemoteStrmSource(source),
-        });
+    },
+    askedLimits(ctx),
+  );
 
   const subIndex = stored?.subtitleStreamIndex ?? selectedSub?.Index;
   const audioIdx = stored?.audioStreamIndex ?? audio?.Index;
   const burnSub = Boolean(effectiveDecision.burnSubtitles && subIndex !== undefined && subIndex >= 0);
   const transcodeVideo = burnSub || effectiveDecision.videoDecision === 'transcode';
   const transcodeAudio = burnSub || effectiveDecision.audioDecision === 'transcode';
-  const videoBitrateBps = Math.min(Math.max((maxBitrateKbps ?? 12000) * 1000, 1_500_000), 20_000_000);
   const isRemoteStrm = isRemoteStrmSource(source);
+  let videoBitrateBps = Math.min(Math.max((maxBitrateKbps ?? 12000) * 1000, 64_000), 20_000_000);
+  const limitKbps = isRemoteStrm ? undefined : lowerLimit(maxBitrateKbps, effectiveDecision.maxVideoBitrateKbps);
+  const limitBps = limitKbps ? limitKbps * 1000 : undefined;
+  const audioBitrateBps = transcodeAudio ? convertedAudioBitrate(limitBps) : audio?.BitRate ?? 192_000;
+  if (transcodeVideo) videoBitrateBps = videoShare(videoBitrateBps, limitBps, audioBitrateBps);
+  const outChannels = Math.min(audioChannels, effectiveDecision.maxAudioChannels ?? 6, 6);
 
   const startLocalStrmDash = async (): Promise<void> => {
     const directUrl = await resolveDirectStrmUrl(source.Path!, source.RequiredHttpHeaders);
@@ -1630,7 +1707,8 @@ export async function handleStartDASH(
     }
   }
 
-  const signature = `jfdash:${item.Id}:${transcodeVideo}:${transcodeAudio}:${burnSub}:${audioIdx ?? -1}:${subIndex ?? -1}:${videoBitrateBps}`;
+  const limitsKey = `${effectiveDecision.maxWidth ?? 0}x${effectiveDecision.maxHeight ?? 0}:${outChannels}:${limitBps ?? 0}`;
+  const signature = `jfdash:${item.Id}:${transcodeVideo}:${transcodeAudio}:${burnSub}:${audioIdx ?? -1}:${subIndex ?? -1}:${videoBitrateBps}:${limitsKey}`;
 
   const dashMgr = getJellyfinDashManager();
   const reusedMpd = dashMgr.getReusableSession(sessionId, signature);
@@ -1659,8 +1737,10 @@ export async function handleStartDASH(
     BreakOnNonKeyFrames: transcodeVideo,
     TranscodingMaxAudioChannels: 6,
     VideoBitrate: videoBitrateBps,
-    AudioBitrate: 384000,
+    AudioBitrate: transcodeAudio ? audioBitrateBps : 384000,
   };
+  hlsParams.TranscodingMaxAudioChannels = Math.min(effectiveDecision.maxAudioChannels ?? 6, 6);
+  limitStream(hlsParams, effectiveDecision, transcodeVideo, transcodeAudio);
   if (audioIdx !== undefined) hlsParams.AudioStreamIndex = audioIdx;
   if (burnSub && subIndex !== undefined && subIndex >= 0) {
     hlsParams.SubtitleStreamIndex = subIndex;
@@ -1710,19 +1790,24 @@ export async function handleStartDASH(
             ? 'ec-3'
             : 'mp4a.40.2');
 
+    // At a low bitrate Jellyfin makes the picture smaller than it was asked to.
+    const size = (transcodeVideo && extractMasterSize(masterText)) || scaledSize(effectiveDecision, width, height);
+
     mpd = buildTimelineDashMpd({
       sessionId,
       durationMs,
       segments: parsed.segments,
-      width,
-      height,
+      width: size.width,
+      height: size.height,
       videoCodecStr,
       audioCodecStr,
       hasAudio: Boolean(audio),
-      audioChannels: Math.min(audioChannels, 6),
+      audioChannels: outChannels,
       audioSampleRate: transcodeAudio ? 48000 : audioSampleRate,
-      videoBitrateBps: transcodeVideo ? videoBitrateBps : source.Bitrate ?? 6_000_000,
-      audioBitrateBps: transcodeAudio ? 256_000 : audio?.BitRate ?? 192_000,
+      videoBitrateBps: transcodeVideo
+        ? videoBitrateBps
+        : videoShare(source.Bitrate ?? 6_000_000, limitBps, audioBitrateBps),
+      audioBitrateBps,
     });
 
     dashMgr.registerSession({

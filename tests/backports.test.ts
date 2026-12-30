@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { convertedAudioBitrate, decideWithLimits, scaledSize, videoShare } from '../src/plex/playback/limits.js';
 import { loadConfig } from '../src/config.js';
 import { JellyfinClient } from '../src/jellyfin/client.js';
 import { Store } from '../src/store.js';
@@ -96,4 +97,69 @@ test('GDM answers only LAN addresses', (t) => {
   assert.equal(send.mock.callCount(), 0);
   search('192.168.1.50');
   assert.equal(send.mock.callCount(), 1);
+});
+
+const film = {
+  container: 'mkv',
+  videoCodec: 'hevc',
+  audioCodec: 'aac',
+  audioChannels: 6,
+  directPlayRequested: false,
+  directStreamRequested: true,
+  protocol: 'dash' as const,
+  subtitlesMode: 'auto',
+  sourceBitrateKbps: 3000,
+  sourceWidth: 3840,
+  sourceHeight: 2160,
+  bitDepth: 10,
+  platform: 'Generic',
+  product: 'Plex for Smart TVs',
+  device: 'panasonic',
+  profileName: 'Generic',
+};
+
+function limitation(scope: string, name: string, value: number, extra = ''): string {
+  return `add-limitation(scope=${scope}&scopeName=*&type=upperBound&name=${name}&value=${value}${extra})`;
+}
+
+test('videoResolution converts and scales down a larger picture', () => {
+  const decision = decideWithLimits(film, { profileExtra: '', videoResolution: '1920x1080' });
+  assert.equal(decision.videoDecision, 'transcode');
+  assert.deepEqual(scaledSize(decision, 3840, 2160), { width: 1920, height: 1080 });
+});
+
+test('a profile limit on converted video applies only when converting for its protocol', () => {
+  const profileExtra = limitation('videoTranscodeTarget', 'video.bitrate', 4000, '&protocol=dash');
+  // Nothing else asks for a conversion, so the video is copied and the limit does not count.
+  const copied = decideWithLimits(film, { profileExtra });
+  assert.equal(copied.videoDecision, 'copy');
+  assert.equal(copied.maxVideoBitrateKbps, undefined);
+  const converted = decideWithLimits({ ...film, sourceBitrateKbps: 12000, maxVideoBitrateKbps: 8000 }, { profileExtra });
+  assert.equal(converted.maxVideoBitrateKbps, 4000);
+  const hls = decideWithLimits({ ...film, protocol: 'hls', maxVideoBitrateKbps: 2000 }, { profileExtra });
+  assert.equal(hls.maxVideoBitrateKbps, 2000);
+});
+
+test('profile limits on the source codec cover bit depth, size and channels', () => {
+  assert.equal(decideWithLimits(film, { profileExtra: limitation('videoCodec', 'video.bitDepth', 8) }).videoDecision, 'transcode');
+  const narrow = decideWithLimits(film, { profileExtra: limitation('videoCodec', 'video.width', 1280) });
+  assert.deepEqual(scaledSize(narrow, 3840, 2160), { width: 1280, height: 720 });
+  const stereo = decideWithLimits(film, { profileExtra: limitation('videoAudioCodec', 'audio.channels', 2) });
+  assert.equal(stereo.audioDecision, 'transcode');
+  assert.equal(stereo.maxAudioChannels, 2);
+  assert.equal(decideWithLimits(film, { profileExtra: '', maxAudioChannels: 2 }).audioDecision, 'transcode');
+});
+
+test('remote STRM media is not downgraded by client limits', () => {
+  const decision = decideWithLimits(
+    { ...film, isRemoteStrm: true },
+    { profileExtra: limitation('videoCodec', 'video.width', 1280), videoResolution: '1280x720' },
+  );
+  assert.equal(decision.videoDecision, 'copy');
+});
+
+test('a DASH manifest keeps the two bitrates within the limit', () => {
+  const audio = convertedAudioBitrate(4_000_000);
+  assert.equal(videoShare(12_000_000, 4_000_000, audio) + audio, 4_000_000);
+  assert.equal(videoShare(12_000_000, undefined, audio), 12_000_000);
 });
