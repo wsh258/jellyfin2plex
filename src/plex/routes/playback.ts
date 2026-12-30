@@ -1898,10 +1898,11 @@ export async function handleStartDASH(
 
   let mpd: string;
   try {
-    const [masterRes, mainRes] = await Promise.all([
-      fetch(masterUrl, { headers: deps.jellyfin.authHeaders() }),
-      fetch(mainUrl, { headers: deps.jellyfin.authHeaders() }),
-    ]);
+    // One after the other: asked at once, Jellyfin can fail the first transcode it is ever asked for, as
+    // both requests create its marker file.
+    const masterRes = await fetch(masterUrl, { headers: deps.jellyfin.authHeaders() });
+    const masterText = masterRes.ok ? await masterRes.text() : '';
+    const mainRes = await fetch(mainUrl, { headers: deps.jellyfin.authHeaders() });
     if (!mainRes.ok) {
       if (isRemoteStrm && isFfmpegAvailable() && source.Path) {
         log.warn('Jellyfin DASH playlist failed for STRM, falling back to local ffmpeg DASH', {
@@ -1914,7 +1915,6 @@ export async function handleStartDASH(
       sendHttpError(res, mainRes.status, 'Jellyfin HLS playlist failed');
       return;
     }
-    const masterText = masterRes.ok ? await masterRes.text() : '';
     const mainText = await mainRes.text();
     const codecs = extractMasterCodecs(masterText);
     const parsed = parseJellyfinHlsPlaylist(mainText, `${deps.jellyfin.baseUrl}/videos/${item.Id}`, deps.jellyfin.apiKey);
