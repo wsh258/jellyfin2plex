@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
@@ -72,6 +73,15 @@ interface HlsProxySession {
   upstreamMasterUrl: string;
   apiKey: string;
   lastAccess: number;
+  stopEncoding: () => Promise<void>;
+}
+
+/** The unguessable path component under which one session's assets are served without a Plex token. */
+interface AssetGrant {
+  token: string;
+  sessionId: string;
+  itemKey: string;
+  lastAccess: number;
 }
 
 interface StoredPlayDecision {
@@ -88,6 +98,20 @@ interface StoredPlayDecision {
 
 const hlsSessions = new Map<string, HlsProxySession>();
 const sessionDecisions = new Map<string, StoredPlayDecision>();
+// Generous because a paused player which sends no ping makes no requests at all.
+const ASSET_IDLE_MS = 30 * 60 * 1000;
+const SIGNATURE_PARAM = 'j2pSig';
+// What Jellyfin's HLS output references, relative to /videos/{itemId}/.
+const HLS_ASSET_PATHS = [
+  /^(?:main|live)\.m3u8$/,
+  /^hls1?\/[A-Za-z0-9_-]+\/(?:-1|\d+)\.(?:ts|mp4|m4s|aac|m4a|mp3)$/,
+  /^[A-Za-z0-9_-]+\/Subtitles\/\d+\/(?:subtitles\.m3u8|[Ss]tream\.vtt)$/,
+  /^Trickplay\/\d+\/(?:tiles\.m3u8|\d+\.jpg)$/,
+];
+const urlSigningKey = crypto.randomBytes(32);
+const assetGrants = new Map<string, AssetGrant>();
+const assetTokensBySession = new Map<string, string>();
+let sweepTimer: NodeJS.Timeout | null = null;
 let sharedJellyfinDash: JellyfinDashManager | null = null;
 let sharedBilibiliDash: BilibiliDashManager | null = null;
 let sharedLiveRemux: LiveRemuxManager | null = null;
@@ -130,6 +154,12 @@ export function getLocalHlsManager(transcodeDir?: string): LocalHlsManager {
 }
 
 export function disposePlaybackManagers(): void {
+  if (sweepTimer) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
+  assetGrants.clear();
+  assetTokensBySession.clear();
   sharedJellyfinDash?.dispose();
   sharedJellyfinDash = null;
   sharedBilibiliDash?.dispose();
@@ -142,6 +172,75 @@ export function disposePlaybackManagers(): void {
   sharedLocalHls = null;
   hlsSessions.clear();
   sessionDecisions.clear();
+}
+
+/** Stops everything served under a token, so that nothing is left which its URLs could reach. */
+function stopAssets(token: string): Promise<void> {
+  getJellyfinDashManager().stopSession(token);
+  getBilibiliDashManager().stopSession(token);
+  getLiveRemuxManager().stopSession(token);
+  getLocalDashManager().stopSession(token);
+  getLocalHlsManager().stopSession(token);
+  const hls = hlsSessions.get(token);
+  hlsSessions.delete(token);
+  return hls ? hls.stopEncoding().catch(() => {}) : Promise.resolve();
+}
+
+function revokeAssetToken(token: string): Promise<void> {
+  const grant = assetGrants.get(token);
+  if (grant) {
+    assetGrants.delete(token);
+    if (assetTokensBySession.get(grant.sessionId) === token) assetTokensBySession.delete(grant.sessionId);
+  }
+  return stopAssets(token);
+}
+
+/**
+ * The token for a session's asset URLs, replaced when the session moves on to another item. The playback
+ * managers know the session by it; the client's own session ID, which may be easy to guess, is in no URL.
+ */
+export function issueAssetToken(sessionId: string, itemKey: string): string {
+  if (!sweepTimer) {
+    sweepTimer = setInterval(() => {
+      for (const [token, grant] of assetGrants) {
+        if (Date.now() - grant.lastAccess > ASSET_IDLE_MS) void revokeAssetToken(token);
+      }
+    }, 60_000);
+    sweepTimer.unref?.();
+  }
+  const previous = assetTokensBySession.get(sessionId);
+  const grant = previous ? assetGrants.get(previous) : undefined;
+  if (grant && grant.itemKey === itemKey) {
+    grant.lastAccess = Date.now();
+    return grant.token;
+  }
+  if (previous) void revokeAssetToken(previous);
+  const token = crypto.randomBytes(16).toString('hex');
+  assetGrants.set(token, { token, sessionId, itemKey, lastAccess: Date.now() });
+  assetTokensBySession.set(sessionId, token);
+  return token;
+}
+
+/** The query as it is signed and forwarded: no secrets, Plex client parameters or signature. */
+function canonicalAssetQuery(params: URLSearchParams): string {
+  const qs = new URLSearchParams(params);
+  for (const key of Array.from(qs.keys())) {
+    if (/^(?:api_?key|static|x-plex-.*)$/i.test(key) || key === SIGNATURE_PARAM) qs.delete(key);
+  }
+  return qs.toString();
+}
+
+function signHlsAsset(token: string, assetPath: string, query: string): string {
+  return crypto.createHmac('sha256', urlSigningKey).update([token, assetPath, query].join('\n')).digest('base64url');
+}
+
+/** Appends a signature, so that only the exact URLs handed out in a playlist can be fetched. */
+export function hlsUrlSigner(token: string): (assetPath: string, query: string) => string {
+  return (assetPath, query) => {
+    const canonical = canonicalAssetQuery(new URLSearchParams(query));
+    const signature = `${SIGNATURE_PARAM}=${signHlsAsset(token, assetPath, canonical)}`;
+    return `${assetPath}?${canonical ? `${canonical}&` : ''}${signature}`;
+  };
 }
 
 function preferAssSidecar(deps: PlexDeps): boolean {
@@ -360,7 +459,12 @@ function pipeWebStream(res: ServerResponse, webBody: ReadableStream<Uint8Array> 
  * Strips api_key from Jellyfin playlist URLs and rewrites relative HLS links
  * so clients always fetch through our proxy endpoint with NO leaked Jellyfin secret.
  */
-export function rewriteHlsPlaylist(content: string, sessionId: string, subDirPrefix = ''): string {
+export function rewriteHlsPlaylist(
+  content: string,
+  sessionId: string,
+  subDirPrefix = '',
+  sign?: (assetPath: string, query: string) => string,
+): string {
   const safeId = encodeURIComponent(sessionId);
   return content
     .split(/\r?\n/)
@@ -370,23 +474,34 @@ export function rewriteHlsPlaylist(content: string, sessionId: string, subDirPre
       if (trimmed.startsWith('#')) {
         // Rewrite URI="..." inside tags like #EXT-X-MAP:URI="..."
         return line.replace(/URI="([^"]+)"/g, (_match, uri: string) => {
-          const clean = stripApiKeyFromPath(uri, subDirPrefix);
+          const clean = stripApiKeyFromPath(uri, subDirPrefix, sign);
           return `URI="/video/:/transcode/universal/session/${safeId}/${clean}"`;
         });
       }
-      const clean = stripApiKeyFromPath(trimmed, subDirPrefix);
+      const clean = stripApiKeyFromPath(trimmed, subDirPrefix, sign);
       return `/video/:/transcode/universal/session/${safeId}/${clean}`;
     })
     .join('\n');
 }
 
-function stripApiKeyFromPath(rawUri: string, subDirPrefix: string): string {
+function stripApiKeyFromPath(
+  rawUri: string,
+  subDirPrefix: string,
+  sign?: (assetPath: string, query: string) => string,
+): string {
   const [rawPath, rawQuery] = rawUri.split('?');
   const normalizedPath = rawPath.replace(/^\/+/, '');
   const fullPath =
     subDirPrefix && !normalizedPath.startsWith(subDirPrefix) && !normalizedPath.includes('/')
       ? `${subDirPrefix}${normalizedPath}`
       : normalizedPath;
+  if (sign) {
+    // Resolve ./ and ../ here: the signature has to cover the path the client will actually request.
+    const assetPath = /(^|\/)\.\.?(\/|$)/.test(normalizedPath)
+      ? new URL(`${subDirPrefix}${normalizedPath}`, 'http://playlist/').pathname.slice(1)
+      : fullPath;
+    return sign(assetPath, rawQuery ?? '');
+  }
   if (!rawQuery) return fullPath;
   const qs = new URLSearchParams(rawQuery);
   qs.delete('api_key');
@@ -558,11 +673,12 @@ export async function handleDecision(
         const playUrl = await deps.bilibili.getPlayUrl(parsed.bvid, cid, prefQn);
         const { video, audio } = selectBiliDashStreams(playUrl, maxVideoBitrateKbps, prefQn);
         if (video) {
+          const assetId = issueAssetToken(sessionId, rawRatingKey);
           const effDurationMs = playUrl.timelength > 0 ? playUrl.timelength : durationMs;
-          const mpd = buildBiliDashMpd({ sessionId, durationMs: effDurationMs, video, audio });
+          const mpd = buildBiliDashMpd({ sessionId: assetId, durationMs: effDurationMs, video, audio });
           const signature = `bili:${parsed.bvid}:${cid}:${prefQn}:${video.id}:${video.codecid}:${audio?.id ?? 0}:${maxVideoBitrateKbps ?? 0}`;
           getBilibiliDashManager().registerSession({
-            sessionId,
+            sessionId: assetId,
             signature,
             bvid: parsed.bvid,
             aid: detail.aid,
@@ -1130,17 +1246,18 @@ export async function handleStartHLS(
     const sessionId = resolveLiveSessionId(ctx, rawRatingKey);
     const signature = `live:hls:${parsed.platform}:${parsed.roomId}`;
     const mgr = getLiveRemuxManager(deps.config.transcodeDir);
+    const assetId = issueAssetToken(sessionId, rawRatingKey);
     try {
       let master: string;
-      if (mgr.hasReusableSession(sessionId, signature, 'hls')) {
-        master = buildLiveHlsMasterPlaylist(sessionId);
+      if (mgr.hasReusableSession(assetId, signature, 'hls')) {
+        master = buildLiveHlsMasterPlaylist(assetId);
       } else {
         const { detail, streams } = await deps.live.resolveStreams(parsed.platform, parsed.roomId);
         if (!detail.status || streams.length === 0) {
           sendHttpError(res, 503, '主播当前未开播或暂无可用流');
           return;
         }
-        master = await mgr.startOrReuseHls(sessionId, signature, streams);
+        master = await mgr.startOrReuseHls(assetId, signature, streams);
         deps.activeSessions.set(sessionId, {
           sessionId,
           ratingKey: rawRatingKey,
@@ -1189,7 +1306,8 @@ export async function handleStartHLS(
   const { ratingKey, item, source } = resolved;
   const sessionId = sanitizeSessionId(ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
   const deviceId = `j2p-${sanitizeSessionId(ctx.clientId)}`;
-  const playSessionId = `j2p-${sessionId}`;
+  const assetId = issueAssetToken(sessionId, item.Id);
+  const playSessionId = `j2p-${assetId}`;
   const mediaSourceId = source.Id ?? item.Id;
 
   const { streams, audio, audioRelativeIndex, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
@@ -1254,7 +1372,7 @@ export async function handleStartHLS(
     const mgr = getLocalHlsManager(deps.config.transcodeDir);
     const launch = (inputUrl: string) =>
       mgr.startOrReuse({
-        sessionId,
+        sessionId: assetId,
         signature,
         inputUrl,
         inputHeaders: source.RequiredHttpHeaders,
@@ -1380,8 +1498,9 @@ export async function handleStartHLS(
       await startLocalStrmHls();
       return;
     }
-    hlsSessions.set(sessionId, {
+    hlsSessions.set(assetId, {
       sessionId,
+      stopEncoding: () => deps.jellyfin.stopActiveEncoding(deviceId, playSessionId),
       jellyfinId: item.Id,
       mediaSourceId,
       deviceId,
@@ -1407,7 +1526,7 @@ export async function handleStartHLS(
       mode: 'hls',
     });
 
-    const rewritten = rewriteHlsPlaylist(masterText, sessionId, '');
+    const rewritten = rewriteHlsPlaylist(masterText, assetId, '', hlsUrlSigner(assetId));
     const buf = Buffer.from(rewritten, 'utf8');
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -1438,17 +1557,18 @@ export async function handleStartDASH(
     const sessionId = resolveLiveSessionId(ctx, rawRatingKey);
     const signature = `live:dash:${parsed.platform}:${parsed.roomId}`;
     const mgr = getLiveRemuxManager(deps.config.transcodeDir);
+    const assetId = issueAssetToken(sessionId, rawRatingKey);
     try {
       let mpd: string;
-      if (mgr.hasReusableSession(sessionId, signature, 'dash')) {
-        mpd = mgr.getRewrittenMpd(sessionId) ?? '';
+      if (mgr.hasReusableSession(assetId, signature, 'dash')) {
+        mpd = mgr.getRewrittenMpd(assetId) ?? '';
       } else {
         const { detail, streams } = await deps.live.resolveStreams(parsed.platform, parsed.roomId);
         if (!detail.status || streams.length === 0) {
           sendHttpError(res, 503, '主播当前未开播或暂无可用流');
           return;
         }
-        mpd = await mgr.startOrReuseDash(sessionId, signature, streams);
+        mpd = await mgr.startOrReuseDash(assetId, signature, streams);
         deps.activeSessions.set(sessionId, {
           sessionId,
           ratingKey: rawRatingKey,
@@ -1511,11 +1631,12 @@ export async function handleStartDASH(
       const durationMs = playUrl.timelength > 0 ? playUrl.timelength : Math.max(1000, detail.durationSec * 1000);
       const signature = `bili:${parsed.bvid}:${cid}:${prefQn}:${video.id}:${video.codecid}:${audio?.id ?? 0}:${maxBitrateKbps ?? 0}`;
       const biliDash = getBilibiliDashManager();
-      let mpd = biliDash.getReusableMpd(sessionId, signature);
+      const assetId = issueAssetToken(sessionId, rawRatingKey);
+      let mpd = biliDash.getReusableMpd(assetId, signature);
       if (!mpd) {
-        mpd = buildBiliDashMpd({ sessionId, durationMs, video, audio });
+        mpd = buildBiliDashMpd({ sessionId: assetId, durationMs, video, audio });
         biliDash.registerSession({
-          sessionId,
+          sessionId: assetId,
           signature,
           bvid: parsed.bvid,
           aid: detail.aid,
@@ -1568,6 +1689,7 @@ export async function handleStartDASH(
   }
   const { ratingKey, item, source } = resolved;
   const sessionId = sanitizeSessionId(ctx.sessionId || `${ctx.clientId}-${ratingKey}`);
+  const assetId = issueAssetToken(sessionId, item.Id);
   const { streams, audio, audioRelativeIndex, selectedSub } = getSelectedStreams(item, source, ratingKey, deps);
   const video = streams.find((s) => s.Type === 'Video');
 
@@ -1632,7 +1754,7 @@ export async function handleStartDASH(
     const segmentDurationSec = 6;
     const localDash = getLocalDashManager(deps.config.transcodeDir);
     localDash.startSession({
-      sessionId,
+      sessionId: assetId,
       signature: localSig,
       buildInputUrl: () => directUrl,
       inputHeaders: source.RequiredHttpHeaders,
@@ -1649,7 +1771,7 @@ export async function handleStartDASH(
       videoBitrateKbps: maxBitrateKbps,
     });
     const localMpd = buildSplitDashMpd({
-      sessionId,
+      sessionId: assetId,
       durationMs,
       segmentDurationSec,
       width,
@@ -1711,7 +1833,7 @@ export async function handleStartDASH(
   const signature = `jfdash:${item.Id}:${transcodeVideo}:${transcodeAudio}:${burnSub}:${audioIdx ?? -1}:${subIndex ?? -1}:${videoBitrateBps}:${limitsKey}`;
 
   const dashMgr = getJellyfinDashManager();
-  const reusedMpd = dashMgr.getReusableSession(sessionId, signature);
+  const reusedMpd = dashMgr.getReusableSession(assetId, signature);
   if (reusedMpd) {
     const buf = Buffer.from(reusedMpd, 'utf8');
     res.statusCode = 200;
@@ -1722,8 +1844,8 @@ export async function handleStartDASH(
     return;
   }
 
-  const deviceId = `j2p-dash-${sessionId}`;
-  const playSessionId = `j2p-dash-${sessionId}`;
+  const deviceId = `j2p-dash-${assetId}`;
+  const playSessionId = `j2p-dash-${assetId}`;
   const mediaSourceId = source.Id ?? item.Id;
 
   const hlsParams: Record<string, string | number | boolean | undefined> = {
@@ -1794,7 +1916,7 @@ export async function handleStartDASH(
     const size = (transcodeVideo && extractMasterSize(masterText)) || scaledSize(effectiveDecision, width, height);
 
     mpd = buildTimelineDashMpd({
-      sessionId,
+      sessionId: assetId,
       durationMs,
       segments: parsed.segments,
       width: size.width,
@@ -1811,7 +1933,7 @@ export async function handleStartDASH(
     });
 
     dashMgr.registerSession({
-      sessionId,
+      sessionId: assetId,
       signature,
       deviceId,
       playSessionId,
@@ -1869,10 +1991,22 @@ export async function handleTranscodeSessionAsset(
   res: ServerResponse,
   ctx: PlexRequestContext,
   deps: PlexDeps,
-  rawSessionId: string,
+  assetToken: string,
   restPath: string,
 ): Promise<void> {
-  const sessionId = sanitizeSessionId(rawSessionId);
+  // No legitimate asset path needs percent-encoding, so refusing "%" covers every encoded separator.
+  if (/[%\\]/.test(restPath) || restPath.split('/').some((part) => part === '' || part === '.' || part === '..')) {
+    sendHttpError(res, 404);
+    return;
+  }
+  const grant = assetGrants.get(assetToken);
+  if (!grant) {
+    sendHttpError(res, 404, 'Transcode session not found');
+    return;
+  }
+  grant.lastAccess = Date.now();
+  // The playback managers know the session by its token.
+  const sessionId = grant.token;
 
   // 0a. Live streaming remuxed DASH assets
   if (restPath.startsWith('live/')) {
@@ -1986,14 +2120,21 @@ export async function handleTranscodeSessionAsset(
 
   // 2. HLS proxy (main.m3u8, hls1/main/0.mp4, etc.)
   const hls = hlsSessions.get(sessionId);
-  if (!hls) {
+  if (!hls || !HLS_ASSET_PATHS.some((pattern) => pattern.test(restPath))) {
     sendHttpError(res, 404, 'Transcode session not found');
+    return;
+  }
+  const query = canonicalAssetQuery(ctx.url.searchParams);
+  const given = Buffer.from(ctx.url.searchParams.get(SIGNATURE_PARAM) ?? '');
+  const expected = Buffer.from(signHlsAsset(sessionId, restPath, query));
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+    sendHttpError(res, 404, 'Transcode asset not found');
     return;
   }
   hls.lastAccess = Date.now();
 
-  const safeRest = restPath.replace(/^\/+/, '');
-  const qs = new URLSearchParams(ctx.url.searchParams);
+  const safeRest = restPath;
+  const qs = new URLSearchParams(query);
   qs.set('api_key', hls.apiKey);
   const upstreamUrl = `${hls.upstreamBaseUrl}/${safeRest}?${qs.toString()}`;
 
@@ -2006,7 +2147,7 @@ export async function handleTranscodeSessionAsset(
     if (safeRest.endsWith('.m3u8')) {
       const text = await upstream.text();
       const subDir = safeRest.includes('/') ? safeRest.slice(0, safeRest.lastIndexOf('/') + 1) : '';
-      const rewritten = rewriteHlsPlaylist(text, sessionId, subDir);
+      const rewritten = rewriteHlsPlaylist(text, sessionId, subDir, hlsUrlSigner(sessionId));
       const buf = Buffer.from(rewritten, 'utf8');
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -2077,7 +2218,11 @@ export function handleTranscodePing(
   ctx: PlexRequestContext,
   _deps: PlexDeps,
 ): void {
-  for (const sessionId of collectTranscodeSessionIds(ctx)) {
+  for (const clientSessionId of collectTranscodeSessionIds(ctx)) {
+    const grant = assetGrants.get(assetTokensBySession.get(clientSessionId) ?? '');
+    if (!grant) continue;
+    grant.lastAccess = Date.now();
+    const sessionId = grant.token;
     getJellyfinDashManager().touch(sessionId);
     getBilibiliDashManager().touch(sessionId);
     getLiveRemuxManager().touch(sessionId);
@@ -2096,16 +2241,8 @@ export async function handleTranscodeStop(
   deps: PlexDeps,
 ): Promise<void> {
   for (const sessionId of collectTranscodeSessionIds(ctx)) {
-    getJellyfinDashManager().stopSession(sessionId);
-    getBilibiliDashManager().stopSession(sessionId);
-    getLiveRemuxManager().stopSession(sessionId);
-    getLocalDashManager().stopSession(sessionId);
-    getLocalHlsManager().stopSession(sessionId);
-    const hls = hlsSessions.get(sessionId);
-    if (hls) {
-      hlsSessions.delete(sessionId);
-      await deps.jellyfin.stopActiveEncoding(hls.deviceId, hls.playSessionId);
-    }
+    const token = assetTokensBySession.get(sessionId);
+    if (token) await revokeAssetToken(token);
     deps.activeSessions.delete(sessionId);
   }
   sendEmptyOk(req, res);

@@ -7,6 +7,13 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { convertedAudioBitrate, decideWithLimits, scaledSize, videoShare } from '../src/plex/playback/limits.js';
 import { createAdminHandler, type AdminContext } from '../src/admin/ui.js';
+import {
+  disposePlaybackManagers,
+  handleTranscodeSessionAsset,
+  hlsUrlSigner,
+  issueAssetToken,
+  rewriteHlsPlaylist,
+} from '../src/plex/routes/playback.js';
 import { loadConfig } from '../src/config.js';
 import { JellyfinClient } from '../src/jellyfin/client.js';
 import { Store } from '../src/store.js';
@@ -183,4 +190,31 @@ test('a malformed request is refused and does not end the process', async (t) =>
   assert.match(await send('GET /%zz HTTP/1.1\r\nHost: x'), / 400 /);
   assert.match(await send('GET / HTTP/1.1\r\nHost: a b'), / 400 /);
   assert.match(await send('GET // HTTP/1.1\r\nHost: x'), / (200|404|500) /);
+});
+
+test('asset URLs carry a random token and a signature, not the session ID', async (t) => {
+  t.after(() => disposePlaybackManagers());
+  const token = issueAssetToken('abc', 'item-1');
+  assert.match(token, /^[0-9a-f]{32}$/);
+  assert.equal(issueAssetToken('abc', 'item-1'), token);
+  assert.notEqual(issueAssetToken('abc', 'item-2'), token);
+
+  const playlist = rewriteHlsPlaylist('main.m3u8?api_key=secret&x=1', token, '', hlsUrlSigner(token));
+  assert.match(playlist, new RegExp(`session/${token}/main\\.m3u8\\?x=1&j2pSig=`));
+  assert.doesNotMatch(playlist, /secret/);
+
+  const status = async (session: string, rest: string) => {
+    const res = { statusCode: 200, headersSent: false, setHeader() {}, getHeader() {}, end() {} };
+    await handleTranscodeSessionAsset(
+      { method: 'GET', headers: {} } as unknown as IncomingMessage,
+      res as unknown as ServerResponse,
+      { url: new URL('http://x/?static=true') } as PlexRequestContext,
+      { config: {} } as PlexDeps,
+      session,
+      rest,
+    );
+    return res.statusCode;
+  };
+  assert.equal(await status('abc', 'stream'), 404);
+  assert.equal(await status(issueAssetToken('abc', 'item-2'), 'stream'), 404);
 });
