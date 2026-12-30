@@ -6,6 +6,11 @@ import { test, type TestContext } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import { JellyfinClient } from '../src/jellyfin/client.js';
 import { Store } from '../src/store.js';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { handleMediaProviders } from '../src/plex/routes/server.js';
+import type { PlexRequestContext } from '../src/plex/auth.js';
+import type { PlexDeps } from '../src/plex/types.js';
+
 
 
 function tempDir(t: TestContext): string {
@@ -36,4 +41,18 @@ test('playback reports save the resume position for the mapped user', async (t) 
   calls.length = 0;
   await jellyfin.reportPlaybackStopped('i', 'i', 950);
   assert.equal(saved()[0]?.path, '/Users/u1/PlayedItems/i');
+});
+
+test('/media/providers tells clients where to send the timeline', async (t) => {
+  const config = loadConfig({ JELLYFIN_URL: 'http://jf.test', JELLYFIN_API_KEY: 'k', DATA_DIR: tempDir(t) });
+  let body = '';
+  const res = { setHeader() {}, getHeader() {}, end(chunk: Buffer | string) { body = String(chunk); } };
+  const deps = { jellyfin: { refreshSections: async () => [] }, config, store: new Store(config.dataDir), activeSessions: new Map() };
+  await handleMediaProviders(
+    { headers: { accept: 'application/json' }, method: 'GET' } as unknown as IncomingMessage,
+    res as unknown as ServerResponse,
+    {} as PlexRequestContext,
+    deps as unknown as PlexDeps,
+  );
+  assert.match(body, /"key":"\/:\/timeline"[^}]*"type":"timeline"/);
 });
