@@ -31,6 +31,10 @@ interface CacheEntry<T> {
   value: T;
 }
 
+// Jellyfin's default limits on what counts as partly watched, in percent of the running time.
+const MIN_RESUME_PCT = 5;
+const MAX_RESUME_PCT = 90;
+
 export class JellyfinClient {
   readonly baseUrl: string;
   readonly apiKey: string;
@@ -536,6 +540,7 @@ export class JellyfinClient {
         PlaySessionId: playSessionId,
       },
     });
+    await this.saveResumePosition(itemId, positionTicks, false);
     this.invalidateCache(`${this.baseUrl}/Users/`);
     this.invalidateCache(`${this.baseUrl}/Shows/NextUp`);
   }
@@ -561,8 +566,35 @@ export class JellyfinClient {
         PlaySessionId: playSessionId,
       },
     });
+    await this.saveResumePosition(itemId, positionTicks, true);
     this.invalidateCache(`${this.baseUrl}/Users/`);
     this.invalidateCache(`${this.baseUrl}/Shows/NextUp`);
+  }
+
+  /**
+   * Jellyfin accepts the playback reports above but records them against no user when they are made with
+   * an API key, so the mapped user's resume position has to be written directly.
+   */
+  private async saveResumePosition(itemId: string, positionTicks: number, stopped: boolean): Promise<void> {
+    const runTime = (await this.getItem(itemId)).RunTimeTicks;
+    const percent = runTime ? (positionTicks / runTime) * 100 : undefined;
+    const tooEarly = percent !== undefined && percent < MIN_RESUME_PCT;
+    const nearlyOver = percent !== undefined && percent > MAX_RESUME_PCT;
+    // While playing, the first and last moments leave what is stored alone.
+    if (!stopped && (tooEarly || nearlyOver)) return;
+    if (nearlyOver) {
+      await this.markPlayed(itemId, true);
+      return;
+    }
+    const uid = await this.ensureUserId();
+    await this.requestJson(`/UserItems/${encodeURIComponent(itemId)}/UserData`, {
+      method: 'POST',
+      params: { userId: uid },
+      body: {
+        PlaybackPositionTicks: tooEarly ? 0 : Math.max(0, Math.round(positionTicks)),
+        LastPlayedDate: new Date().toISOString(),
+      },
+    });
   }
 
   async markPlayed(itemId: string, played: boolean): Promise<void> {
