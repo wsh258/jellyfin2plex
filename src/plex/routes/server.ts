@@ -402,7 +402,7 @@ export function handlePrefs(req: IncomingMessage, res: ServerResponse, deps: Ple
       summary: '',
       type: 'text',
       default: '',
-      value: deps.config.transcodeDir,
+      value: '', // The real directory is a server path, which clients have no use for.
       hidden: false,
       advanced: true,
       group: 'transcoder',

@@ -15,6 +15,7 @@ import {
   issueAssetToken,
   rewriteHlsPlaylist,
 } from '../src/plex/routes/playback.js';
+import { mapJellyfinItemToPlex } from '../src/plex/mapper.js';
 import { loadConfig } from '../src/config.js';
 import { JellyfinClient } from '../src/jellyfin/client.js';
 import { Store } from '../src/store.js';
@@ -226,4 +227,16 @@ test('cleaning a hostile subtitle takes linear time', () => {
   cleanSubtitleText(`00:00:01.000 --> 00:00:02.000${' '.repeat(256 * 1024)}x`, 'vtt');
   assert.ok(performance.now() - started < 2000);
   assert.equal(cleanSubtitleText('{\\an8}Hello\\Nthere', 'srt').trim(), 'Hello\nthere');
+});
+
+test('Plex clients are not told where media is on the server', (t) => {
+  const item = {
+    Id: 'a'.repeat(32),
+    Name: 'Film',
+    Type: 'Movie',
+    MediaSources: [{ Id: 's', Container: 'strm', Path: 'https://user:secret@cdn.example/film.mkv?sig=1' }],
+  };
+  const node = JSON.stringify(mapJellyfinItemToPlex(item, new Store(tempDir(t)), undefined, { includeMedia: true }));
+  assert.match(node, /"file":"\/media\/\d+\.\w+"/);
+  assert.doesNotMatch(node, /secret|cdn\.example/);
 });
