@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import net from 'node:net';
+import http from 'node:http';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { convertedAudioBitrate, decideWithLimits, scaledSize, videoShare } from '../src/plex/playback/limits.js';
+import { createAdminHandler, type AdminContext } from '../src/admin/ui.js';
 import { loadConfig } from '../src/config.js';
 import { JellyfinClient } from '../src/jellyfin/client.js';
 import { Store } from '../src/store.js';
@@ -162,4 +165,22 @@ test('a DASH manifest keeps the two bitrates within the limit', () => {
   const audio = convertedAudioBitrate(4_000_000);
   assert.equal(videoShare(12_000_000, 4_000_000, audio) + audio, 4_000_000);
   assert.equal(videoShare(12_000_000, undefined, audio), 12_000_000);
+});
+
+test('a malformed request is refused and does not end the process', async (t) => {
+  const server = http.createServer(createAdminHandler({} as AdminContext));
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address() as net.AddressInfo;
+  const send = (head: string) =>
+    new Promise<string>((resolve, reject) => {
+      let reply = '';
+      const socket = net.connect(port, '127.0.0.1', () => socket.end(`${head}\r\nConnection: close\r\n\r\n`));
+      socket.on('data', (chunk) => (reply += chunk));
+      socket.on('end', () => resolve(reply.split('\r\n')[0]));
+      socket.on('error', reject);
+    });
+  assert.match(await send('GET /%zz HTTP/1.1\r\nHost: x'), / 400 /);
+  assert.match(await send('GET / HTTP/1.1\r\nHost: a b'), / 400 /);
+  assert.match(await send('GET // HTTP/1.1\r\nHost: x'), / (200|404|500) /);
 });

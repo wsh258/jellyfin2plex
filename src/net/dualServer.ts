@@ -12,7 +12,11 @@ export interface DualServerOptions {
   certPem?: string;
   keyPem?: string;
   fallbackCommonName?: string;
+  /** How long a new connection may stay silent before it is dropped. */
+  firstByteTimeoutMs?: number;
 }
+
+const FIRST_BYTE_TIMEOUT_MS = 15_000;
 
 /**
  * Single-port HTTP + HTTPS server using TLS ClientHello peeking (first byte 0x16),
@@ -54,20 +58,24 @@ export class DualServer {
     this.tlsServer.keepAliveTimeout = 65_000;
     this.tlsServer.headersTimeout = 66_000;
 
-    this.httpServer.on('clientError', (_err, socket) => {
-      if (!socket.destroyed) socket.destroy();
-    });
+    // No 'clientError' listener: Node's default answers unparsable requests with 400, then closes.
     this.tlsServer.on('tlsClientError', (err, socket) => {
       log.debug('TLS client error', { err: err.message });
       if (!socket.destroyed) socket.destroy();
     });
 
+    const firstByteTimeoutMs = options.firstByteTimeoutMs ?? FIRST_BYTE_TIMEOUT_MS;
     this.netServer = net.createServer((socket) => {
       socket.on('error', () => {
         if (!socket.destroyed) socket.destroy();
       });
 
+      // A plain timer, cleared on the first byte, so that nothing carries over to the HTTP/TLS server.
+      const firstByteTimer = setTimeout(() => socket.destroy(), firstByteTimeoutMs);
+      socket.once('close', () => clearTimeout(firstByteTimer));
+
       const onFirstChunk = (chunk: Buffer) => {
+        clearTimeout(firstByteTimer);
         if (chunk.length === 0) {
           socket.destroy();
           return;
@@ -86,6 +94,8 @@ export class DualServer {
 
       socket.once('data', onFirstChunk);
     });
+    // An unheard 'error' after startup (e.g. a failed accept) would end the process.
+    this.netServer.on('error', (err) => log.error('Server error', { err: err.message }));
   }
 
   updateCert(certPem: string, keyPem: string, isSelfSigned = false): void {

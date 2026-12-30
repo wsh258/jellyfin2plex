@@ -1,6 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import { isPrivateIp, type AppConfig } from '../config.js';
 import { createLogger } from '../logger.js';
+import { parseRequestUrl } from '../net/requestTarget.js';
 import type { Store } from '../store.js';
 import type { PlexDeps } from './types.js';
 
@@ -55,8 +56,7 @@ function parseIntParam(raw: string, fallback: number): number {
 }
 
 export function buildPlexContext(req: IncomingMessage, config: AppConfig, store: Store): PlexRequestContext {
-  const host = req.headers.host ?? `127.0.0.1:${config.plexPort}`;
-  const url = new URL(req.url ?? '/', `http://${host}`);
+  const url = parseRequestUrl(req);
 
   const token = getHeaderOrQuery(req, url, 'X-Plex-Token');
   const remoteIp = req.socket.remoteAddress;
